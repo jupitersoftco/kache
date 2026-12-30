@@ -97,8 +97,8 @@ impl Project {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        wait_for("the daemon socket", Duration::from_secs(30), || {
-            self.cache.join("daemon.sock").exists()
+        wait_for("the daemon lifetime lock", Duration::from_secs(30), || {
+            common::daemon_is_running(&self.cache)
         });
     }
 
@@ -109,6 +109,7 @@ impl Project {
             .current_dir(&self.root)
             .env("RUSTC_WRAPPER", kache_binary())
             .env("CARGO_TARGET_DIR", &self.target)
+            .env("CARGO_BUILD_BUILD_DIR", &self.target)
             .env("CARGO_INCREMENTAL", "0")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("RUSTFLAGS")
@@ -132,19 +133,17 @@ impl Project {
             .collect()
     }
 
-    /// The linked executable under `deps`.
+    /// Locate the actual link output under either Cargo layout.
     fn executable(&self) -> PathBuf {
-        fs::read_dir(self.target.join("debug/deps"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
+        common::cargo_unit_outputs(&self.target.join("debug"))
             .find(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&format!("{CRATE}-")))
+                    .is_some_and(|name| name == CRATE || name.starts_with(&format!("{CRATE}-")))
                     && path.extension().is_none()
                     && path.is_file()
             })
-            .expect("the executable under deps")
+            .expect("the executable in Cargo unit outputs")
     }
 }
 

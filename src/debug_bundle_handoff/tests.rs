@@ -857,6 +857,27 @@ fn a_hyphenated_bin_and_an_example_are_linked_where_cargo_links_them() {
 
 #[cfg(unix)]
 #[test]
+fn per_unit_bundles_are_linked_from_the_profile_only_for_the_matching_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("debug");
+    let unit = "build/my-bin/0123456789abcdef/out";
+    let installed = executable_at(&profile.join(unit), "my_bin", UUID);
+    executable_at(&profile, "my_bin", OTHER_UUID);
+    assert_eq!(uplift_bundle_link(&installed, &UUID).unwrap(), None);
+    executable_at(&profile, "my-bin", UUID);
+    let link = profile.join("my-bin.dSYM");
+    assert_eq!(
+        uplift_bundle_link(&installed, &UUID).unwrap(),
+        Some(link.clone())
+    );
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        Path::new(unit).join("my_bin.dSYM")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn only_an_uplifted_copy_of_the_same_link_is_linked() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("release");

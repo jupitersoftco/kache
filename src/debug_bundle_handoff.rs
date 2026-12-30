@@ -1249,7 +1249,12 @@ fn uplift_bundle_link(installed: &Path, uuid: &[u8; 16]) -> Result<Option<PathBu
         .parent()
         .context("the executable has no parent directory")?;
     let bundle = format!("{file}.dSYM");
-    let (uplift_dir, target) = if dir.file_name().is_some_and(|name| name == "deps") {
+    let mut names = uplifted_names(file);
+    let (uplift_dir, target) = if let Some(unit) = crate::cargo_layout::per_unit_out_dir(dir) {
+        // Cargo 1.100 can put the metadata hash on the directory alone.
+        names.extend(uplift_spellings(file));
+        (unit.profile, dir.strip_prefix(unit.profile)?.join(&bundle))
+    } else if dir.file_name().is_some_and(|name| name == "deps") {
         (
             dir.parent().context("deps has no parent directory")?,
             Path::new("deps").join(&bundle),
@@ -1257,7 +1262,7 @@ fn uplift_bundle_link(installed: &Path, uuid: &[u8; 16]) -> Result<Option<PathBu
     } else {
         (dir, PathBuf::from(&bundle))
     };
-    for name in uplifted_names(file) {
+    for name in names {
         let uplifted = uplift_dir.join(&name);
         let is_file = std::fs::symlink_metadata(&uplifted).is_ok_and(|meta| meta.is_file());
         if !is_file || !has_uuid(&uplifted, uuid) {
@@ -1285,6 +1290,10 @@ fn uplifted_names(file: &str) -> Vec<String> {
     if !is_hash || stem.is_empty() {
         return Vec::new();
     }
+    uplift_spellings(stem)
+}
+
+fn uplift_spellings(stem: &str) -> Vec<String> {
     let hyphenated = stem.replace('_', "-");
     if hyphenated == stem {
         vec![stem.to_owned()]
