@@ -276,5 +276,15 @@ fn a_symlinked_cargo_target_stores_and_restores_a_link_with_an_rlib() {
     assert_eq!(restored["result"], "local_hit", "{restored}");
     let binary = project.executable();
     assert_matching_bundle(&binary);
+    let dump = Command::new("dwarfdump")
+        .arg("--debug-info")
+        .arg(bundle_of(&binary))
+        .output()
+        .unwrap();
+    assert!(dump.status.success());
+    let info = String::from_utf8_lossy(&dump.stdout);
+    for source in ["src/main.rs", "support/src/lib.rs"] {
+        assert!(info.contains(source), "missing {source} in restored DWARF");
+    }
     assert!(Command::new(binary).status().unwrap().success());
 }

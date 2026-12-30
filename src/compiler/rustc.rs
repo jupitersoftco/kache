@@ -2205,7 +2205,7 @@ fi
     #[test]
     fn oso_prefix_is_injected_for_cached_macos_debug_links() {
         let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("target/debug");
+        let profile = dir.path().canonicalize().unwrap().join("target/debug");
         let out_dir = profile.join("deps");
         std::fs::create_dir_all(&out_dir).unwrap();
 
@@ -2227,7 +2227,11 @@ fi
         );
 
         // Cross builds put the profile under the triple.
-        let cross_profile = dir.path().join("target/aarch64-apple-darwin/debug");
+        let cross_profile = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("target/aarch64-apple-darwin/debug");
         let cross_out = cross_profile.join("examples");
         std::fs::create_dir_all(&cross_out).unwrap();
         let (parsed, argv) = debug_bin_args(&cross_out, &["--target", "aarch64-apple-darwin"]);
@@ -2255,7 +2259,11 @@ fi
         assert_eq!(cargo_profile_dir(&profile), None);
         // Only two levels are examined, so a checkout that lives under a
         // directory named `deps` keeps its own output directory.
-        let sneaky = dir.path().join("deps/proj/target/debug");
+        let sneaky = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("deps/proj/target/debug");
         std::fs::create_dir_all(&sneaky).unwrap();
         assert_eq!(cargo_profile_dir(&sneaky), None);
         assert_eq!(
@@ -2357,7 +2365,7 @@ fi
     #[test]
     fn only_an_adaptive_test_or_binary_links_without_the_oso_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("target/debug");
+        let profile = dir.path().canonicalize().unwrap().join("target/debug");
         let out_dir = profile.join("deps");
         std::fs::create_dir_all(&out_dir).unwrap();
         let prefixed = Some(format!("-Clink-arg=-Wl,-oso_prefix,{}/", profile.display()));
@@ -2403,7 +2411,7 @@ fi
     #[test]
     fn oso_prefix_root_for_key_follows_the_injected_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let profile = dir.path().join("target/debug");
+        let profile = dir.path().canonicalize().unwrap().join("target/debug");
         let out_dir = profile.join("deps");
         std::fs::create_dir_all(&out_dir).unwrap();
 
