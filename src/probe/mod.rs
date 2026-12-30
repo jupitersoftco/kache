@@ -1394,7 +1394,19 @@ printf 'wrapper-cc %s\n' "$selected"
         let error = driver.probe("one", "broken", "-O1").unwrap_err();
         assert!(error.to_string().contains("--version` exited"), "{error:#}");
         assert_eq!(driver.runs(), ["-###", "--version"]);
-        assert!(!driver.root.join("cache").exists());
+        // The per-key lock remains, but no answer may be cached.
+        assert_eq!(driver.remembered_versions(), 0);
+        assert!(driver.probe("one", "broken", "-O1").is_err());
+        assert_eq!(driver.runs(), ["-###", "--version", "-###", "--version"]);
+        assert!(
+            std::fs::read_dir(driver.root.join("cache/probes"))
+                .unwrap()
+                .all(|entry| entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "lock"))
+        );
     }
 
     #[test]

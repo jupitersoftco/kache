@@ -1064,7 +1064,7 @@ mod tests {
         .unwrap();
         assert!(!removed);
         assert!(
-            target.join("fixture").exists(),
+            target.join("sleep").exists(),
             "the rename must be rolled back"
         );
         drop(child);

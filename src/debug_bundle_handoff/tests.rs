@@ -1630,6 +1630,11 @@ async fn only_a_job_marked_for_the_remote_queues_its_upload() {
         .await
         .unwrap();
         assert_eq!(outcome, JobOutcome::Stored);
+        // Intake queues the intent asynchronously after publication.
+        assert_eq!(
+            daemon.upload_intake().drain(Duration::from_secs(30)).await,
+            0
+        );
         match uploads.try_recv() {
             Ok(queued) => {
                 assert!(marked, "a local-only entry was queued");
