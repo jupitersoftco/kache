@@ -62,8 +62,22 @@ impl Fixture {
 
     fn renamed_frontend(&self) -> PathBuf {
         let frontend = self.root.path().join("custom-kache");
-        std::fs::copy(FRONTEND, &frontend).unwrap();
-        std::fs::copy(ENGINE, self.root.path().join("kache-engine")).unwrap();
+        let engine = self.root.path().join("kache-engine");
+        // A child copies the binaries so a concurrent fork of this test
+        // process cannot inherit a writable executable and cause ETXTBSY.
+        for (source, destination) in [(FRONTEND, &frontend), (ENGINE, &engine)] {
+            let status = Command::new("cp")
+                .arg("-p")
+                .arg(source)
+                .arg(destination)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "copying {}: {status}",
+                destination.display()
+            );
+        }
         assert!(!self.root.path().join("kache").exists());
         frontend
     }
@@ -189,6 +203,77 @@ fn cargo_refuses_the_original_frontend_as_its_real_cargo_program() {
         "{stderr:?}"
     );
     common::wait_for_daemon_exit(&fixture.runtime, Duration::ZERO).unwrap();
+}
+
+#[test]
+fn a_mismatched_engine_hands_a_waiting_frontend_its_invocation_back() {
+    let fixture = Fixture::new();
+    let frontend = fixture.root.path().join("frontend");
+    let record = fixture.root.path().join("handed-back");
+    kache_fs::testutil::write_executable(
+        &frontend,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" \"${KACHE_FRONTEND_SWAP-unset}\" > \"$HANDED_BACK\"\nexit 23\n",
+    );
+    let mismatch = |wait: Option<&str>, image: &std::path::Path| {
+        let mut command = fixture.command(ENGINE);
+        command
+            .arg(kache_client::FORWARDED_ARGV_FLAG)
+            .args(["another-release", "0"])
+            .arg(image)
+            .args(["-", "cc", "-c", "unit.c"])
+            .env("HANDED_BACK", &record);
+        if let Some(wait) = wait {
+            command.env(kache_client::SWAP_ENV, wait);
+        }
+        fixture.run(&mut command).1
+    };
+    let status = mismatch(Some("40/300"), &frontend);
+    assert_eq!(status.code(), Some(23));
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "-c\nunit.c\n40/300\n"
+    );
+    std::fs::remove_file(&record).unwrap();
+
+    assert_eq!(mismatch(Some("invalid"), &frontend).code(), Some(1));
+    assert_eq!(
+        mismatch(Some("40/300"), std::path::Path::new("sh")).code(),
+        Some(1)
+    );
+    let status = mismatch(None, &frontend);
+    let stderr = std::fs::read_to_string(fixture.root.path().join("stderr")).unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Kache frontend and engine releases differ; reinstall both binaries together"
+        ),
+        "{stderr}"
+    );
+    assert!(!record.exists());
+}
+
+#[test]
+fn a_matching_engine_keeps_the_swap_wait_from_its_compiler() {
+    let fixture = Fixture::new();
+    let record = fixture.root.path().join("compiler-env");
+    kache_fs::testutil::write_executable(
+        &fixture.compiler,
+        "#!/bin/sh\nprintf '%s' \"${KACHE_FRONTEND_SWAP-unset}\" > \"$COMPILER_ENV\"\nexit 17\n",
+    );
+    let (_, status) = fixture.run(
+        fixture
+            .command(ENGINE)
+            .arg(kache_client::FORWARDED_ARGV_FLAG)
+            .args([kache::VERSION, "0", FRONTEND, "-", FRONTEND])
+            .arg(&fixture.compiler)
+            .arg("--version")
+            .env(kache_client::SWAP_ENV, "0/2000")
+            .env("KACHE_DISABLED", "1")
+            .env("COMPILER_ENV", &record),
+    );
+    let stderr = std::fs::read_to_string(fixture.root.path().join("stderr")).unwrap();
+    assert_eq!(status.code(), Some(17), "{stderr}");
+    assert_eq!(std::fs::read_to_string(record).unwrap(), "unset");
 }
 
 #[test]

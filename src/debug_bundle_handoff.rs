@@ -138,6 +138,7 @@ pub(crate) struct EntryFields<'a> {
     pub(crate) profile: &'a str,
     pub(crate) rustc_identity: Option<&'a str>,
     pub(crate) unit: Option<&'a str>,
+    pub(crate) package: Option<&'a str>,
     pub(crate) stdout: &'a str,
     pub(crate) stderr: &'a str,
     pub(crate) compile_time_ms: u64,
@@ -410,6 +411,7 @@ fn request_for(
         profile: entry.profile.to_owned(),
         rustc_identity: entry.rustc_identity.map(str::to_owned),
         unit: entry.unit.map(str::to_owned),
+        package: entry.package.map(str::to_owned),
         stdout: entry.stdout.to_owned(),
         stderr: entry.stderr.to_owned(),
         compile_time_ms: entry.compile_time_ms,
@@ -1409,10 +1411,13 @@ fn publish(
         &request.stderr,
         request.compile_time_ms,
         request.rustc_identity.as_deref(),
+        crate::store::PutSource::Owned,
     )?;
-    if let Some(unit) = request.unit.as_deref()
-        && let Err(error) = store.record_entry_unit(&request.cache_key, unit)
-    {
+    if let Err(error) = store.record_entry_unit(
+        &request.cache_key,
+        request.unit.as_deref().unwrap_or_default(),
+        request.package.as_deref(),
+    ) {
         tracing::debug!(
             "recording the unit of {}'s entry failed: {error}",
             request.crate_name

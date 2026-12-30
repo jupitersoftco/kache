@@ -53,7 +53,7 @@ const ROOT: &str = "out-dirs/v2";
 const SEALED: &str = ".kache-sealed";
 /// In the sandbox: where the script binary runs from.
 const BIN: &str = ".kache-bin";
-const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION: u32 = 2;
 
 /// What a sealed run printed. Its paths name the shared `OUT_DIR`.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -61,6 +61,15 @@ struct Record {
     version: u32,
     stdout: String,
     stderr: String,
+}
+
+/// Keep the version and script output at the top level so older readers
+/// recognize a newer seal and leave its existing links alone.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seal<T> {
+    #[serde(flatten)]
+    record: T,
+    tree: String,
 }
 
 /// Where one key's run lives.
@@ -214,6 +223,76 @@ fn not_to_attempt(sandbox: &Sandbox) -> bool {
     sandbox.refused_path().exists() || sandbox.root.join(SEALED).exists()
 }
 
+/// A compiler can write extra outputs after its package's build script exits.
+/// Remember that property by Cargo unit across cleans and target directories.
+/// Keep the marker outside the sealed tree so it never changes cached outputs.
+pub(crate) struct ConsumerOutDir {
+    out: PathBuf,
+    marker: PathBuf,
+}
+
+impl ConsumerOutDir {
+    fn new(cache: &Path, out: &Path, package: &str) -> Option<Self> {
+        let unit = crate::cargo_layout::out_dir_unit_name(out, package)?;
+        Some(Self {
+            out: out.to_owned(),
+            marker: cache.join("out-dirs/writable-consumers").join(unit),
+        })
+    }
+
+    pub(crate) fn for_compile(
+        config: &crate::config::Config,
+        env: &crate::invocation::InvocationEnv,
+    ) -> Option<Self> {
+        Self::new(
+            &env.resolve(&config.cache_dir)?,
+            &env.resolve(Path::new(&env.var_os("OUT_DIR")?))?,
+            &env.var("CARGO_PKG_NAME").ok()?,
+        )
+    }
+
+    pub(crate) fn needs_writable(&self) -> bool {
+        self.marker.is_file()
+    }
+
+    pub(crate) fn observed_readonly(&self) -> bool {
+        self.marker.with_extension("observed").is_file()
+    }
+
+    pub(crate) fn sealed(&self) -> bool {
+        std::fs::read_link(&self.out).is_ok_and(|target| in_sealed_out_dir(&target))
+    }
+
+    fn record(&self, writable: bool) -> std::io::Result<()> {
+        let parent = self.marker.parent().expect("consumer marker has a parent");
+        crate::out_dir_alias::create_private_dir_all(parent)?;
+        let marker = if writable {
+            self.marker.clone()
+        } else {
+            self.marker.with_extension("observed")
+        };
+        match std::fs::File::create_new(&marker) {
+            Ok(_) => Ok(()),
+            Err(_) if marker.is_file() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn require_writable(&self) {
+        let _ = self.record(true);
+    }
+
+    pub(crate) fn record_plain(&self) {
+        if !self.observed_readonly() {
+            let _ = self.record(false);
+        }
+    }
+
+    pub(crate) fn note_sealed_write_failure(&self) -> bool {
+        self.sealed() && self.record(true).is_ok()
+    }
+}
+
 /// Run or restore hermetically. `None` when this run cannot be hermetic
 /// (a root user, an `OUT_DIR` outside Cargo's layout) or the attempt could
 /// not be sealed: the caller then runs the script as usual.
@@ -232,6 +311,13 @@ pub(super) fn run(
         return Ok(None);
     }
     let cargo_out_dir = &run.environment.out_dir;
+    if let Some(consumer) = std::env::var("CARGO_PKG_NAME")
+        .ok()
+        .and_then(|package| ConsumerOutDir::new(&run.config.cache_dir, cargo_out_dir, &package))
+        && (consumer.needs_writable() || !consumer.observed_readonly())
+    {
+        return Ok(None);
+    }
     let Some(target) = target_dir_for(cargo_out_dir, run.environment.target.as_deref()) else {
         return Ok(None);
     };
@@ -378,6 +464,7 @@ fn fold_declared_env(
 pub(super) fn key(run: &Run, prediction: &Prediction, below_target: &Path) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     fold(&mut hasher, "kind", b"kache-build-script-hermetic-v4");
+    super::image::fold_image(&mut hasher, run.config.build_script_image.as_deref());
     fold(
         &mut hasher,
         "key_version",
@@ -424,7 +511,7 @@ pub(super) fn key(run: &Run, prediction: &Prediction, below_target: &Path) -> Re
             &mut budget,
             prediction.default_package,
             &run.environment,
-            run.config.build_script_omit_cargo_source_dir_mtime,
+            super::inputs::OmittedTimes::from_config(&run.config),
         )?;
         fold(&mut hasher, "state", state.as_bytes());
     }
@@ -530,8 +617,17 @@ fn sealed(sandbox: &Sandbox) -> Result<Option<Record>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let record: Record = serde_json::from_slice(&bytes)?;
-    Ok((record.version == RECORD_VERSION && sandbox.out_dir.is_dir()).then_some(record))
+    let Ok(seal) = serde_json::from_slice::<Seal<Record>>(&bytes) else {
+        // Old records do not describe the original files. A damaged record
+        // cannot vouch for them either.
+        return Ok(None);
+    };
+    if seal.record.version != RECORD_VERSION {
+        return Ok(None);
+    }
+    Ok(output_digest(&sandbox.out_dir)
+        .is_ok_and(|digest| digest == seal.tree)
+        .then_some(seal.record))
 }
 
 /// Run the script in `sandbox`. `None` when the result must not be shared.
@@ -655,6 +751,9 @@ fn escape(sandbox: &Sandbox) -> Result<Option<PathBuf>> {
             let path = entry?.path();
             let kind = std::fs::symlink_metadata(&path)?.file_type();
             if path.starts_with(&sandbox.out_dir) {
+                if !(kind.is_file() || kind.is_symlink() || kind.is_dir()) {
+                    return Ok(Some(path));
+                }
                 if kind.is_symlink()
                     && !super::link_stays_inside(
                         path.strip_prefix(&sandbox.out_dir)?,
@@ -683,9 +782,54 @@ fn escape(sandbox: &Sandbox) -> Result<Option<PathBuf>> {
 fn seal(sandbox: &Sandbox, record: &Record) -> Result<()> {
     read_only(&sandbox.out_dir)?;
     let temporary = sandbox.root.join(format!("{SEALED}.tmp"));
-    std::fs::write(&temporary, serde_json::to_vec(record)?)?;
+    let seal = Seal {
+        record,
+        tree: output_digest(&sandbox.out_dir)?,
+    };
+    std::fs::write(&temporary, serde_json::to_vec(&seal)?)?;
     std::fs::rename(&temporary, sandbox.root.join(SEALED))?;
     Ok(())
+}
+
+/// Hash the actual sealed files on every reuse. A same-length edit can keep
+/// its timestamp. Record link text without following it and include empty
+/// directories and file modes, which can affect a later build.
+fn output_digest(root: &Path) -> Result<String> {
+    anyhow::ensure!(
+        std::fs::symlink_metadata(root)?.is_dir(),
+        "missing output directory"
+    );
+    let mut hash = blake3::Hasher::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        let name = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
+        if meta.is_dir() {
+            fold(&mut hash, "directory", name);
+            let mut entries = std::fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_unstable_by_key(std::fs::DirEntry::file_name);
+            pending.extend(entries.into_iter().map(|entry| entry.path()));
+        } else if meta.is_symlink() {
+            fold(&mut hash, "symlink", name);
+            fold(
+                &mut hash,
+                "target",
+                std::fs::read_link(path)?.as_os_str().as_encoded_bytes(),
+            );
+        } else {
+            anyhow::ensure!(meta.is_file(), "unsupported shared output");
+            fold(&mut hash, "file", name);
+            let mut content = blake3::Hasher::new();
+            content.update_reader(std::fs::File::open(path)?)?;
+            fold(&mut hash, "content", content.finalize().as_bytes());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fold(&mut hash, "mode", &meta.permissions().mode().to_le_bytes());
+        }
+    }
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 fn read_only(path: &Path) -> Result<()> {
@@ -844,6 +988,35 @@ pub(crate) mod test_support {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_sealed_out_dir_can_be_refused_without_modifying_its_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let below = Path::new("debug/build/app-0123456789abcdef/out");
+        let out = temp.path().join("target").join(below);
+        let other = temp.path().join("other-target").join(below);
+        let consumer = ConsumerOutDir::new(&cache, &out, "app").unwrap();
+        let other_consumer = ConsumerOutDir::new(&cache, &other, "app").unwrap();
+        assert!(ConsumerOutDir::new(&cache, &out, "unrelated").is_none());
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(!consumer.note_sealed_write_failure());
+        assert!(!other_consumer.needs_writable());
+        std::fs::remove_dir(&out).unwrap();
+        let shared = test_support::sealed_run(&cache, &"ab".repeat(32), below);
+        std::os::unix::fs::symlink(&shared, &out).unwrap();
+        let original = output_digest(&shared).unwrap();
+        assert!(consumer.note_sealed_write_failure());
+        assert!(consumer.note_sealed_write_failure());
+        assert!(other_consumer.needs_writable());
+        std::fs::remove_file(&consumer.marker).unwrap();
+        std::fs::create_dir(&consumer.marker).unwrap();
+        assert!(!consumer.note_sealed_write_failure());
+        assert!(!other_consumer.needs_writable());
+        assert_eq!(output_digest(&shared).unwrap(), original);
+        assert_eq!(std::fs::read_link(out).unwrap(), shared);
+    }
 
     #[test]
     fn hermetic_records_refuse_sibling_units_before_linking_output() {
@@ -1353,7 +1526,7 @@ mod tests {
 
         std::fs::write(
             sandbox.root.join(SEALED),
-            br#"{"version":99,"stdout":"","stderr":""}"#,
+            serde_json::to_vec(&serde_json::json!({"version": 99, "stdout": "", "stderr": "", "tree": output_digest(&sandbox.out_dir).unwrap()})).unwrap(),
         )
         .unwrap();
         assert_eq!(sealed(&sandbox).unwrap(), None, "another record version");
@@ -1361,6 +1534,50 @@ mod tests {
         remove_sandbox(&sandbox.root).unwrap();
         assert!(!sandbox.root.exists());
         remove_sandbox(&sandbox.root).unwrap();
+    }
+
+    #[test]
+    fn seal_covers_tree_contents_names_modes_and_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = sandbox_in(dir.path());
+        let root = &sandbox.out_dir;
+        let file = root.join("generated");
+        let empty = root.join("empty");
+        let link = root.join("link");
+        std::fs::write(&file, "before").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        symlink("generated", &link).unwrap();
+        let identity = || output_digest(root).unwrap();
+        let initial = identity();
+        std::fs::write(&file, "edited").unwrap();
+        assert_ne!(identity(), initial);
+        std::fs::write(&file, "before").unwrap();
+        assert_eq!(identity(), initial);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+        assert_ne!(identity(), initial);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink("empty", &link).unwrap();
+        assert_ne!(identity(), initial);
+        std::fs::remove_file(&link).unwrap();
+        symlink("generated", &link).unwrap();
+        std::fs::rename(&empty, root.join("renamed")).unwrap();
+        assert_ne!(identity(), initial);
+        std::fs::remove_dir(root.join("renamed")).unwrap();
+        assert_ne!(identity(), initial);
+        let socket = root.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&socket)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(output_digest(root).is_err());
+        assert_eq!(escape(&sandbox).unwrap(), Some(socket));
+        assert!(output_digest(&link).is_err());
     }
 
     /// A link's own mode is its target's, so sealing through it would make

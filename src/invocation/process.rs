@@ -4,6 +4,8 @@ use kache_protocol::execution::process::{Stdio as ChildIo, Stream as ChildStream
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -46,7 +48,7 @@ impl Cancellation {
         });
     }
 
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.0.cancelled.load(Ordering::Acquire) {
             Err(cancelled())
         } else {
@@ -101,9 +103,70 @@ pub(crate) fn current() -> Option<Cancellation> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
+/// The parent PID recorded by [`watch_parent`]; 0 means none is watched (a
+/// PID-1 process has parent 0, so it never records one).
+#[cfg(unix)]
+static WATCHED_PARENT: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(unix)]
+fn parent_pid() -> u32 {
+    // SAFETY: getppid has no preconditions and cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+#[cfg(unix)]
+fn orphaned_from(watched: u32, parent: u32) -> bool {
+    watched != 0 && parent != watched
+}
+
+/// Whether the parent recorded by [`watch_parent`] has exited (Unix only).
+fn orphaned() -> bool {
+    #[cfg(unix)]
+    {
+        let watched = WATCHED_PARENT.load(Ordering::Relaxed);
+        if watched == 0 {
+            // Skips getppid in unwatched processes, which queue::lock polls every 200 µs.
+            return false;
+        }
+        orphaned_from(watched, parent_pid())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Whether [`watch_parent`] is in effect (Unix only; always false elsewhere).
+pub(crate) fn watching() -> bool {
+    #[cfg(unix)]
+    {
+        WATCHED_PARENT.load(Ordering::Relaxed) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Records the current parent. Once the process is reparented (its parent
+/// exited) it counts as cancelled in every wait that has no request scope.
+/// Unix only; empty elsewhere.
+pub(crate) fn watch_parent() {
+    #[cfg(unix)]
+    WATCHED_PARENT.store(parent_pid(), Ordering::Relaxed);
+}
+
+/// Stops watching the parent. `run_main` calls it before dispatching CLI
+/// commands.
+pub(crate) fn forget_parent() {
+    #[cfg(unix)]
+    WATCHED_PARENT.store(0, Ordering::Relaxed);
+}
+
 pub(crate) fn check() -> io::Result<()> {
     match current() {
         Some(cancellation) => cancellation.check(),
+        None if orphaned() => Err(cancelled()),
         None => Ok(()),
     }
 }
@@ -117,7 +180,7 @@ struct Running {
     child: windows::Child,
     controlled: bool,
     status: Option<ExitStatus>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     rss: Option<crate::opcounts::ChildRss>,
     #[cfg(windows)]
     tree: Option<windows::Job>,
@@ -203,6 +266,12 @@ impl Running {
             } else {
                 self.child.try_wait()?
             };
+            #[cfg(windows)]
+            if let (Some(_), Some(rss)) = (self.status, &self.rss)
+                && let Some(bytes) = windows::peak_memory(self.tree.as_ref(), &self.child)
+            {
+                rss.record(bytes);
+            }
             Ok(self.status)
         }
     }
@@ -471,6 +540,9 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
     #[cfg(unix)]
     kache_ipc::jobserver::configure(command);
     let cancellation = CURRENT.with(|slot| slot.borrow().clone());
+    if cancellation.is_none() && orphaned() {
+        return Err(cancelled());
+    }
     let mut children = cancellation.as_ref().map(|token| {
         token
             .0
@@ -540,7 +612,7 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
         child,
         controlled,
         status: None,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         rss: crate::opcounts::child_rss_recorder(),
         #[cfg(windows)]
         tree,
@@ -561,6 +633,43 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_counts_as_gone_only_when_a_watched_pid_changed() {
+        for (watched, parent, orphaned) in [
+            // Nothing recorded: CLI mode, or getppid() was 0.
+            (0, 1, false),
+            (0, 4242, false),
+            // Parent unchanged, including a process that recorded PID 1.
+            (4242, 4242, false),
+            (1, 1, false),
+            // The recorded parent exited.
+            (4242, 1, true),
+            (4242, 77, true),
+        ] {
+            assert_eq!(
+                orphaned_from(watched, parent),
+                orphaned,
+                "watched {watched}, parent {parent}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watching_records_the_real_parent_and_forgetting_clears_it() {
+        watch_parent();
+        // SAFETY: getppid has no preconditions and cannot fail.
+        let parent = unsafe { libc::getppid() } as u32;
+        assert_eq!(WATCHED_PARENT.load(Ordering::Relaxed), parent);
+        assert!(watching());
+        check().unwrap();
+        forget_parent();
+        assert_eq!(WATCHED_PARENT.load(Ordering::Relaxed), 0);
+        assert!(!watching());
+        check().unwrap();
+    }
 
     #[test]
     fn checking_cancellation_does_not_wait_for_child_shutdown() {
@@ -621,6 +730,44 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).env("PATH", env!("PATH"));
         command
+    }
+
+    #[cfg(windows)]
+    const COMMITTED: usize = 200 << 20;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess fixture for the Windows memory sample"]
+    fn commit_memory_fixture() {
+        std::hint::black_box(vec![1u8; COMMITTED]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reaped_windows_compiler_leaves_its_peak_memory() {
+        let fixture = std::env::current_exe().unwrap();
+        let fixture_args = [
+            "--ignored",
+            "--exact",
+            "invocation::process::tests::commit_memory_fixture",
+        ];
+        // Without a request the child has no job, and its own process is read.
+        // Under one, the job also counts what the child started, as a linker.
+        let mut alone = Command::new(&fixture);
+        alone.args(fixture_args);
+        let mut through_a_parent = Command::new("cmd");
+        through_a_parent.arg("/C").arg(&fixture).args(fixture_args);
+        for (request, mut command) in [
+            (None, alone),
+            (Some(Cancellation::default()), through_a_parent),
+        ] {
+            let _counts = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
+            let _scope = CancellationScope::enter(request);
+            let mut child = command.stdout(Stdio::null()).invocation_spawn().unwrap();
+            assert!(child.wait().unwrap().success());
+            let peak = crate::opcounts::invocation_child_rss().unwrap().unwrap();
+            assert!(peak >= COMMITTED as u64, "peak {peak}");
+        }
     }
 
     #[cfg(unix)]

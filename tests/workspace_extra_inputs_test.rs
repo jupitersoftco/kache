@@ -175,6 +175,7 @@ fn cargo_build(workspace: &Path, target: &Path, cache: &Path) -> Output {
         .current_dir(workspace)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TERM_COLOR", "never")
         .env("KACHE_CACHE_EXECUTABLES", "1")
@@ -214,10 +215,7 @@ fn provider_artifact(target: &Path) -> PathBuf {
     } else {
         "so"
     };
-    std::fs::read_dir(target.join("debug/deps"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
+    common::cargo_unit_outputs(&target.join("debug"))
         .find(|path| {
             path.extension().is_some_and(|ext| ext == extension)
                 && path

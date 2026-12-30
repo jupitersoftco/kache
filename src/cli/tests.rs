@@ -334,7 +334,7 @@ fn stats_names_the_host_config_only_when_in_effect() {
 /// wins over it.
 #[test]
 fn remote_access_reports_the_explained_cause() {
-    let ok = remote_access_from(Ok(()), None, None);
+    let ok = remote_access_from(Ok(()), None, None, false);
     assert!(ok.pass);
     assert_eq!(ok.detail, "reachable; credentials accepted");
     assert_eq!(ok.fix, None);
@@ -344,11 +344,16 @@ fn remote_access_reports_the_explained_cause() {
         r#"S3Error { code: "ExpiredToken" }"#,
     )
     .into();
-    let failed = remote_access_from(Err(expired), Some("us-east-1"), None);
+    let failed = remote_access_from(Err(expired), Some("us-east-1"), None, false);
     assert!(!failed.pass);
     assert!(failed.fix.unwrap().contains("expired"));
 
-    let unknown = remote_access_from(Err(anyhow::anyhow!("connection refused")), None, None);
+    let unknown = remote_access_from(
+        Err(anyhow::anyhow!("connection refused")),
+        None,
+        None,
+        false,
+    );
     assert!(!unknown.pass);
     assert!(unknown.detail.contains("connection refused"));
     assert_eq!(
@@ -362,7 +367,7 @@ fn remote_access_reports_the_explained_cause() {
 /// reason alone.
 #[test]
 fn remote_access_names_the_credential_source_and_a_stopped_chain() {
-    let ok = remote_access_from(Ok(()), None, Some("EC2 instance metadata"));
+    let ok = remote_access_from(Ok(()), None, Some("EC2 instance metadata"), false);
     assert!(ok.pass);
     assert_eq!(
         ok.detail,
@@ -380,7 +385,7 @@ fn remote_access_names_the_credential_source_and_a_stopped_chain() {
     ))
     .context("GET s3://bucket/kache-doctor-probe")
     .context(failure.clone());
-    let failed = remote_access_from(Err(stopped), Some("us-east-1"), None);
+    let failed = remote_access_from(Err(stopped), Some("us-east-1"), None, false);
     assert!(!failed.pass);
     assert_eq!(failed.detail, failure.to_string());
     assert_eq!(
@@ -390,6 +395,34 @@ fn remote_access_names_the_credential_source_and_a_stopped_chain() {
              instance credentials"
         )
     );
+}
+
+/// Doctor says that an anonymous remote is read-only and used no credentials.
+#[test]
+fn doctor_describes_an_anonymous_remote() {
+    let access = remote_access_from(Ok(()), None, None, true);
+    assert!(access.pass);
+    assert!(access.detail.contains("unsigned"), "{}", access.detail);
+    assert!(!access.detail.contains("credentials"), "{}", access.detail);
+    let refused = anyhow::anyhow!("connection refused");
+    let access = remote_access_from(Err(refused), None, None, true);
+    assert_eq!(
+        access.fix.as_deref(),
+        Some("check the endpoint, bucket and region")
+    );
+
+    let forced = Some("pull request".to_string());
+    let mut remote = test_remote_cfg();
+    assert_eq!(readonly_reason(&remote, None), None);
+    assert_eq!(readonly_reason(&remote, forced.clone()), forced);
+    let crate::config::RemoteBackendConfig::S3(s3) = &mut remote.backend else {
+        panic!("expected an S3 remote");
+    };
+    s3.anonymous = true;
+    for forced in [None, forced] {
+        let reason = readonly_reason(&remote, forced).unwrap();
+        assert!(reason.contains("cache.remote.anonymous"), "{reason}");
+    }
 }
 
 /// A transport whose GET never answers.
@@ -533,6 +566,17 @@ fn doctor_check_optionality_truth_table() {
     assert!(doctor_check_is_optional("Install path", false, false));
     // So is a build that could reuse another checkout with a setting changed.
     assert!(doctor_check_is_optional(OTHER_CHECKOUTS, false, false));
+    // Volumes and key time are performance advice.
+    assert!(doctor_check_is_optional(
+        doctor_keys::FILE_HASH_MEMO,
+        false,
+        false
+    ));
+    assert!(doctor_check_is_optional(
+        doctor_keys::KEY_TIME,
+        false,
+        false
+    ));
     // Daemon labels downgrade exactly when the daemon is optional.
     assert!(doctor_check_is_optional("Daemon version", true, false));
     assert!(!doctor_check_is_optional("Daemon version", false, false));
@@ -1242,11 +1286,11 @@ fn gc_summary_compares_deduplicated_blob_bytes_with_the_limit() {
     assert_eq!(store.total_size().unwrap(), 120);
     assert_eq!(store.physical_size().unwrap(), 60);
     assert_eq!(
-        gc_store_usage(&store, 90, None).unwrap(),
+        gc_store_usage(&store, 90, None, None).unwrap(),
         "60 B / 90 B · 2 entries"
     );
     assert_eq!(
-        gc_store_usage(&store, 0, None).unwrap(),
+        gc_store_usage(&store, 0, None, None).unwrap(),
         "60 B / 0 B · 2 entries"
     );
 }
@@ -1473,9 +1517,7 @@ fn stats_rows_show_the_index_and_a_gc_that_keeps_losing_the_lock() {
 
 fn lifetime_totals() -> crate::savings::Totals {
     crate::savings::Totals {
-        since: chrono::DateTime::parse_from_rfc3339("2026-09-12T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        since: kache_protocol::time::parse_rfc3339("2026-09-12T12:00:00Z").unwrap(),
         hits: 128_402,
         hit_compile_time_ms: 147_600_000,
         zero_copy_bytes: 3 << 30,
@@ -1486,7 +1528,7 @@ fn lifetime_totals() -> crate::savings::Totals {
 }
 
 fn lifetime_text(totals: Option<&crate::savings::Totals>) -> Vec<String> {
-    let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let today = jiff::civil::Date::new(2026, 10, 1).unwrap();
     lifetime_rows(totals, today)
         .into_iter()
         .map(row_text)
@@ -1548,7 +1590,7 @@ fn lifetime_rows_leave_out_zero_totals() {
 
 #[test]
 fn since_label_adds_the_year_only_for_another_year() {
-    let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let date = |y, m, d| jiff::civil::Date::new(y, m, d).unwrap();
     assert_eq!(since_label(date(2026, 9, 2), date(2026, 10, 1)), "Sep 02");
     assert_eq!(
         since_label(date(2025, 9, 2), date(2026, 10, 1)),
@@ -1728,7 +1770,11 @@ fn report_run(config: &Config, out: &std::path::Path, record: bool) {
     .unwrap();
 }
 
-/// Every file under `dir` with its contents.
+/// Every file under `dir` with its contents. The index's wal-index
+/// (`index.db-shm`) counts only as present: it is SQLite's shared memory,
+/// which every connection rewrites when it opens the index, and it holds no
+/// data. Writers keep it (and the WAL) after they close, so a read-only open
+/// finds them.
 fn tree_contents(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -1738,7 +1784,12 @@ fn tree_contents(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
             if path.is_dir() {
                 pending.push(path);
             } else {
-                let body = std::fs::read(&path).unwrap();
+                let wal_index = path.extension().is_some_and(|ext| ext == "db-shm");
+                let body = if wal_index {
+                    Vec::new()
+                } else {
+                    std::fs::read(&path).unwrap()
+                };
                 files.push((path, body));
             }
         }
@@ -2183,16 +2234,18 @@ fn test_format_relative_time_invalid_passes_through() {
 
 #[test]
 fn test_format_relative_time_buckets() {
-    let now = chrono::Utc::now();
-    let fmt = |dt: chrono::DateTime<chrono::Utc>| {
-        format_relative_time(&dt.format("%Y-%m-%d %H:%M:%S").to_string())
-    };
-    assert_eq!(fmt(now - chrono::Duration::seconds(10)), "just now");
-    assert_eq!(fmt(now - chrono::Duration::minutes(5)), "5m ago");
-    assert_eq!(fmt(now - chrono::Duration::hours(3)), "3h ago");
-    assert_eq!(fmt(now - chrono::Duration::days(2)), "2d ago");
+    let now = jiff::Timestamp::now();
+    let fmt =
+        |dt: jiff::Timestamp| format_relative_time(&dt.strftime("%Y-%m-%d %H:%M:%S").to_string());
+    assert_eq!(fmt(now - jiff::SignedDuration::from_secs(10)), "just now");
+    assert_eq!(fmt(now - jiff::SignedDuration::from_mins(5)), "5m ago");
+    assert_eq!(fmt(now - jiff::SignedDuration::from_hours(3)), "3h ago");
+    assert_eq!(
+        fmt(now - jiff::SignedDuration::from_hours(24 * 2)),
+        "2d ago"
+    );
     // A future timestamp clamps to "just now" (secs.max(0)).
-    assert_eq!(fmt(now + chrono::Duration::hours(1)), "just now");
+    assert_eq!(fmt(now + jiff::SignedDuration::from_hours(1)), "just now");
 }
 
 #[test]
@@ -3465,7 +3518,7 @@ fn test_get_workspace_crate_names_lists_members() {
         std::fs::write(root.join(m).join("src/lib.rs"), "").unwrap();
     }
 
-    let names = sync_scope::resolve(Some(root.join("Cargo.toml").to_str().unwrap()), false)
+    let names = sync_scope::resolve(Some(root.join("Cargo.toml").to_str().unwrap()), false, None)
         .unwrap()
         .workspace
         .unwrap();
@@ -3478,7 +3531,7 @@ fn test_get_workspace_crate_names_errors_on_bad_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let bad = dir.path().join("Cargo.toml");
     std::fs::write(&bad, "this is not valid toml [[[").unwrap();
-    assert!(sync_scope::resolve(Some(bad.to_str().unwrap()), false).is_err());
+    assert!(sync_scope::resolve(Some(bad.to_str().unwrap()), false, None).is_err());
 }
 
 // ── backend-neutral remote tests ──────────────────────────────────────────
@@ -3914,6 +3967,7 @@ fn save_manifest_config(
         separate_check_targets: true,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         fallback: None,
         key_salt: None,
         cc_extra_allowlist_flags: Vec::new(),
@@ -3947,17 +4001,26 @@ fn save_manifest_config(
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -3977,6 +4040,7 @@ fn save_manifest_config(
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3986,6 +4050,7 @@ fn save_manifest_config(
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -4223,6 +4288,7 @@ fn why_miss_diff_messages_cap_feature_and_type_diffs() {
     let (messages, extra) = why_miss_diff_messages(
         &miss,
         others.iter().map(|(key, meta)| (key.as_str(), meta)),
+        false,
         5,
     );
 
@@ -4249,8 +4315,12 @@ fn why_miss_diff_messages_dedupes_same_config_and_empty_other_features() {
         ("same-a", diff_meta("x86_64", "debug", &["feat"], &["lib"])),
         ("same-b", diff_meta("x86_64", "debug", &["feat"], &["lib"])),
     ];
-    let (messages, extra) =
-        why_miss_diff_messages(&miss, others.iter().map(|(key, meta)| (*key, meta)), 5);
+    let (messages, extra) = why_miss_diff_messages(
+        &miss,
+        others.iter().map(|(key, meta)| (*key, meta)),
+        false,
+        5,
+    );
 
     assert_eq!(extra, 0);
     assert!(
@@ -4271,7 +4341,7 @@ fn explain_crate_last_miss_rows_name_the_key_its_config_and_what_shifts_it() {
     use crate::events::EventResult;
     let miss = build_event("dep", EventResult::Miss, 10, 20, 30, "abcdef0123456789");
     let mut hit = build_event("dep", EventResult::LocalHit, 0, 1, 30, "fedcba9876543210");
-    hit.ts = miss.ts - chrono::Duration::seconds(5);
+    hit.ts = miss.ts - jiff::SignedDuration::from_secs(5);
     let meta = diff_meta("x86_64", "", &["a", "b"], &["lib"]);
     let rows = last_miss_rows(&miss, Some(&meta), Some(&hit), Some("salt"));
     let labels: Vec<&str> = rows.iter().map(|row| row.0).collect();
@@ -4291,7 +4361,7 @@ fn explain_crate_last_miss_rows_name_the_key_its_config_and_what_shifts_it() {
     let mut same = hit.clone();
     same.cache_key = miss.cache_key.clone();
     let mut later = hit.clone();
-    later.ts = miss.ts + chrono::Duration::seconds(5);
+    later.ts = miss.ts + jiff::SignedDuration::from_secs(5);
     let mut simultaneous = hit.clone();
     simultaneous.ts = miss.ts;
     for hit in [&same, &later, &simultaneous] {
@@ -4307,7 +4377,8 @@ fn explain_crate_last_miss_rows_name_the_key_its_config_and_what_shifts_it() {
 #[test]
 fn explain_crate_diagnosis_lines_lead_with_the_cause() {
     use crate::events::EventResult;
-    let miss = build_event("dep", EventResult::Miss, 10, 20, 30, "abcdef0123456789");
+    let mut miss = build_event("dep", EventResult::Miss, 10, 20, 30, "abcdef0123456789");
+    miss.key_fields.insert("args".into(), "digest".into());
     let never = MissDiagnosis::new(&miss, false, 0, false, None, false);
     assert_eq!(
         miss_diagnosis_lines(&miss, None, &[], &never),
@@ -4419,6 +4490,11 @@ fn explain_crate_entry_rows_name_what_sets_each_entry_apart() {
     let empty = diff_meta("", "", &[], &[]);
     assert_eq!(stored_entry_row(&bare, Some(&empty), Some("other"))[5], "");
     assert_eq!(stored_entry_row(&bare, None, None)[5], "");
+    let bound = stats_entry(&format!("checkout-{}", "a".repeat(64)), "", "");
+    assert_eq!(
+        stored_entry_row(&bound, None, None)[5],
+        "local only (artifact contains a checkout path)"
+    );
 
     let entries: Vec<_> = (0..11)
         .map(|i| stats_entry(&format!("key{i:02}"), "", ""))
@@ -4444,13 +4520,13 @@ fn explain_crate_differences_stop_at_five_and_count_the_rest() {
             })
             .collect()
     };
-    let five = difference_lines(&miss, &others(5));
+    let five = difference_lines(&miss, &others(5), false);
     assert_eq!(five.len(), 5, "{five:?}");
     assert!(
         five[0].starts_with("    - different target vs k0"),
         "{five:?}"
     );
-    let seven = difference_lines(&miss, &others(7));
+    let seven = difference_lines(&miss, &others(7), false);
     assert_eq!(seven.len(), 6, "{seven:?}");
     assert_eq!(seven[5], "    and 2 more");
 }
@@ -4591,7 +4667,10 @@ fn checkout_comparison_lines_separate_path_only_from_input_changes() {
     );
 
     let lines = compared(CheckoutVerdict::Untraced, &[], vec![]);
-    assert!(lines[0].contains("key salt or extra inputs"));
+    assert_eq!(
+        lines,
+        ["the keys differ, but no recorded input group or dependency explains the difference"]
+    );
 }
 
 #[test]
@@ -5727,29 +5806,38 @@ fn cache_limit_note_names_the_disk_share_budget() {
         ByteSize(200 * GIB)
     );
     // 5% of 200 GiB is 10 GiB, inside the floor and the cap.
-    assert_eq!(cache_limit_note(0, 10 * GIB, Some(200 * GIB)), share);
-    assert_eq!(cache_limit_note(1, 10 * GIB, Some(200 * GIB)), share);
-    assert_eq!(cache_limit_note(2, 10 * GIB, Some(200 * GIB)), "");
-    assert_eq!(cache_limit_note(0, 7 * GIB, Some(200 * GIB)), "");
+    assert_eq!(cache_limit_note(0, 10 * GIB, Some(200 * GIB), None), share);
+    assert_eq!(cache_limit_note(1, 10 * GIB, Some(200 * GIB), None), share);
+    assert_eq!(cache_limit_note(2, 10 * GIB, Some(200 * GIB), None), "");
+    assert_eq!(cache_limit_note(0, 7 * GIB, Some(200 * GIB), None), "");
     // 5% of 1 GiB rounds to 0, then the floor raises the budget to 5 GiB.
-    let floor = cache_limit_note(0, 5 * GIB, Some(GIB));
+    let floor = cache_limit_note(0, 5 * GIB, Some(GIB), None);
     assert!(floor.contains("floor"), "{floor}");
     assert!(floor.contains("floor 5.0 GiB"), "{floor}");
     assert!(floor.contains(&ByteSize(GIB).to_string()), "{floor}");
     // 5% of 4000 GiB is 200 GiB, then the cap lowers the budget to 100 GiB.
-    let cap = cache_limit_note(0, 100 * GIB, Some(4000 * GIB));
+    let cap = cache_limit_note(0, 100 * GIB, Some(4000 * GIB), None);
     assert!(cap.contains("cap"), "{cap}");
     assert!(cap.contains("cap 100.0 GiB"), "{cap}");
     assert_eq!(
-        cache_limit_note(0, 50 * GIB, None),
+        cache_limit_note(0, 50 * GIB, None, None),
         " (default; disk size unknown)"
     );
     assert_eq!(
-        cache_limit_note(1, 50 * GIB, Some(0)),
+        cache_limit_note(1, 50 * GIB, Some(0), None),
         " (default; disk size unknown)"
     );
-    assert_eq!(cache_limit_note(0, 0, Some(0)), "");
-    assert_eq!(cache_limit_note(0, 49 * GIB, None), "");
+    assert_eq!(cache_limit_note(0, 0, Some(0), None), "");
+    assert_eq!(cache_limit_note(0, 49 * GIB, None, None), "");
+    // An explicit 10% of 4000 GiB is 400 GiB, with no cap.
+    assert_eq!(
+        cache_limit_note(0, 400 * GIB, Some(4000 * GIB), Some(10)),
+        format!(" (10% of {}, floor 5.0 GiB)", ByteSize(4000 * GIB))
+    );
+    assert_eq!(
+        cache_limit_note(0, 100 * GIB, Some(4000 * GIB), Some(10)),
+        ""
+    );
 }
 
 #[test]
@@ -5877,7 +5965,7 @@ fn snapshot_from_direct_reads_reflects_store_and_events() {
 fn snapshot_from_direct_reads_honors_a_sub_hour_window() {
     let dir = tempfile::tempdir().unwrap();
     let config = save_manifest_config(dir.path().join("cache"), None);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut recent = build_event(
         "serde",
         crate::events::EventResult::LocalHit,
@@ -5886,7 +5974,7 @@ fn snapshot_from_direct_reads_honors_a_sub_hour_window() {
         4096,
         "a",
     );
-    recent.ts = now - chrono::Duration::minutes(10);
+    recent.ts = now - jiff::SignedDuration::from_mins(10);
     let mut old = build_event(
         "tokio",
         crate::events::EventResult::Miss,
@@ -5895,7 +5983,7 @@ fn snapshot_from_direct_reads_honors_a_sub_hour_window() {
         8192,
         "b",
     );
-    old.ts = now - chrono::Duration::hours(3);
+    old.ts = now - jiff::SignedDuration::from_hours(3);
     crate::events::log_event(&config.event_log_path(), &recent).unwrap();
     crate::events::log_event(&config.event_log_path(), &old).unwrap();
 
@@ -5930,8 +6018,10 @@ fn sync_without_remote_errors() {
     // remote is configured. Covers sync()'s no-remote guard.
     let dir = tempfile::tempdir().unwrap();
     let config = save_manifest_config(dir.path().join("cache"), None);
-    let err = sync(&config, None, false, false, false, false, false, false)
-        .expect_err("sync without a remote must error");
+    let err = sync(
+        &config, None, false, false, false, false, false, false, false,
+    )
+    .expect_err("sync without a remote must error");
     assert!(
         err.to_string().contains("no remote configured"),
         "got: {err}"
@@ -6287,8 +6377,9 @@ fn build_event(
     cache_key: &str,
 ) -> crate::events::BuildEvent {
     crate::events::BuildEvent {
-        ts: chrono::Utc::now(),
+        ts: jiff::Timestamp::now(),
         session_id: String::new(),
+        cargo_command: None,
         demands: Vec::new(),
         crate_name: crate_name.to_string(),
         version: "0.1.0".to_string(),
@@ -6337,6 +6428,15 @@ fn build_event(
         skip_reason: String::new(),
         store_error: String::new(),
         store_handed_off: false,
+        store_prepare_ms: 0,
+        debug_bundle_ms: 0,
+        store_stage_ms: 0,
+        store_hash_ms: 0,
+        store_publish_ms: 0,
+        store_index_ms: 0,
+        store_lock_wait_ms: 0,
+        store_durability_ms: 0,
+        post_store_ms: 0,
         incremental_seed: String::new(),
         incremental_seed_attempt: String::new(),
         daemon_store_ms: 0,
@@ -6349,8 +6449,10 @@ fn build_event(
         key_diff: Vec::new(),
         key_externs: Default::default(),
         key_env_deps: None,
+        path_tainted_fields: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
+        unit_metadata: String::new(),
         extern_units: Default::default(),
         miss_reason: crate::events::MissReason::None,
         object_output: String::new(),
@@ -6417,6 +6519,15 @@ fn manifest_entries_from_events_dedups_and_filters() {
         // Ignored: non-cacheable outcomes.
         build_event("passth", EventResult::Passthrough, 5, 0, 0, "k-p"),
         build_event("skip", EventResult::Skipped, 5, 0, 0, "k-s"),
+        // An object containing the absolute checkout path stays local.
+        build_event(
+            "foo",
+            EventResult::LocalHit,
+            50,
+            0,
+            20,
+            &format!("checkout-{}", "c".repeat(64)),
+        ),
         // Ignored: a build-script run, which never reaches the remote.
         build_event(
             crate::build_script::CRATE_NAME,
@@ -6664,6 +6775,216 @@ async fn sync_with_client_workspace_pull_scopes_listing_to_workspace_members() {
     assert_eq!(backend.list_calls(), vec!["prefix/v3/manifests/wsfoo/"]);
 }
 
+fn pull_manifest_json(entries: &[(&str, &str)]) -> Vec<u8> {
+    let entries = entries
+        .iter()
+        .map(|(key, name)| {
+            serde_json::json!({
+                "cache_key": key, "crate_name": name, "compile_time_ms": 1, "artifact_size": 1
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&serde_json::json!({
+        "version": 3, "created": "2026-12-18T00:00:00Z", "manifest_key": "id/lock/target/release", "entries": entries
+    }))
+    .unwrap()
+}
+
+#[test]
+fn manifest_pull_keys_keep_the_lockfile_crates() {
+    let manifest: crate::remote::BuildManifest =
+        serde_json::from_slice(&pull_manifest_json(&[("k1", "dep_a"), ("k2", "gone")])).unwrap();
+    let lock = std::collections::HashSet::from(["dep_a".to_string()]);
+    assert_eq!(
+        manifest_pull_keys(manifest.clone(), Some(&lock)),
+        std::collections::HashMap::from([("k1".to_string(), "dep_a".to_string())])
+    );
+    assert_eq!(manifest_pull_keys(manifest, None).len(), 2);
+}
+
+/// A dry-run sync for `Cargo.lock` that the caller found `manifest` for:
+/// returns the LIST calls it made.
+async fn planned_pull_lists(
+    mode: &str,
+    manifest: Option<(String, crate::remote::BuildManifest)>,
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
+    let store = Store::open(&config).unwrap();
+    let remote = test_remote_cfg();
+    let mut lock = std::collections::HashSet::from(["dep_a".to_string(), "dep_b".to_string()]);
+    if mode == "image" {
+        let image = format!("sha256:{}", "a".repeat(64));
+        lock.insert(crate::build_script::image::package_namespace(
+            &image, "dep_a",
+        ));
+        config.build_script_image = Some(image);
+    }
+    let workspace = std::collections::HashSet::from(["member".to_string()]);
+    let backend = TestBackend::memory();
+    sync_with_client_planned(
+        &as_cache_remote(as_remote_backend(&backend), &remote),
+        &config,
+        &store,
+        Some(&workspace),
+        mode != "both",
+        false,
+        true,
+        mode == "all",
+        Some(&lock),
+        mode == "workspace",
+        false,
+        manifest,
+    )
+    .await
+    .unwrap();
+    let mut lists = backend.list_calls();
+    lists.sort();
+    lists
+}
+
+fn found_manifest() -> Option<(String, crate::remote::BuildManifest)> {
+    let a = sync_test_cache_key("a");
+    let manifest = serde_json::from_slice(&pull_manifest_json(&[(&a, "dep_a")])).unwrap();
+    Some(("id/lock/target/release".into(), manifest))
+}
+
+#[test]
+fn unusable_remote_manifests_do_not_replace_a_listing() {
+    let (key, mut manifest) = found_manifest().unwrap();
+    assert!(usable_pull_manifest(&key, &manifest));
+    assert!(!usable_pull_manifest("different", &manifest));
+    manifest.version = 2;
+    assert!(!usable_pull_manifest(&key, &manifest));
+    manifest.version = 3;
+    manifest.entries[0].crate_name = "../bad".into();
+    assert!(!usable_pull_manifest(&key, &manifest));
+    manifest.entries[0].crate_name = "dep_a".into();
+    manifest.entries[0].cache_key = "bad".into();
+    assert!(!usable_pull_manifest(&key, &manifest));
+    manifest.entries.clear();
+    assert!(!usable_pull_manifest(&key, &manifest));
+}
+
+#[tokio::test]
+async fn unrelated_manifest_keeps_the_lockfile_listing() {
+    let (key, mut manifest) = found_manifest().unwrap();
+    manifest.entries[0].crate_name = "gone".into();
+    assert_eq!(
+        planned_pull_lists("pull", Some((key, manifest)))
+            .await
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn pull_manifest_uses_current_lockfile_and_requires_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("Cargo.lock");
+    std::fs::write(&lock, "version = 4\n").unwrap();
+    let key = format!(
+        "id/{}/{}/release",
+        crate::identity::lockfile_digest(&lock).unwrap(),
+        crate::identity::host_target_triple()
+    );
+    let path = format!("prefix/_manifests/{key}.json");
+    let (_, mut manifest) = found_manifest().unwrap();
+    manifest.manifest_key = key.clone();
+    let backend = TestBackend::memory();
+    backend
+        .seed(&path, serde_json::to_vec(&manifest).unwrap())
+        .await;
+    let remote = test_remote_cfg();
+    let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
+
+    for profile in [None, Some("")] {
+        assert!(pull_build_manifest(&v3, &lock, profile).await.is_none());
+    }
+    assert!(backend.get_calls().is_empty());
+
+    let (selected, fetched) = pull_build_manifest(&v3, &lock, Some("release"))
+        .await
+        .unwrap();
+    assert_eq!(selected, key);
+    assert_eq!(fetched.entries[0].cache_key, sync_test_cache_key("a"));
+    assert_eq!(backend.get_calls(), vec![path]);
+}
+
+#[tokio::test]
+async fn first_build_manifest_tries_keys_in_order() {
+    let remote = test_remote_cfg();
+    let backend = TestBackend::memory();
+    backend
+        .seed(
+            "prefix/_manifests/id/lock/target/release.json",
+            pull_manifest_json(&[(&sync_test_cache_key("a"), "dep_a")]),
+        )
+        .await;
+    // A readable manifest for a different identity must not win the lookup.
+    backend
+        .seed(
+            "prefix/_manifests/id/stale/target/release.json",
+            pull_manifest_json(&[(&sync_test_cache_key("b"), "dep_b")]),
+        )
+        .await;
+    let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
+    let keys = [
+        "id/missing/target/release".to_string(),
+        "id/stale/target/release".to_string(),
+        "id/lock/target/release".to_string(),
+    ];
+    let (key, manifest) = first_build_manifest(&v3, &keys).await.unwrap();
+    assert_eq!(key, "id/lock/target/release");
+    assert_eq!(manifest.entries.len(), 1);
+    assert_eq!(
+        backend.get_calls(),
+        vec![
+            "prefix/_manifests/id/missing/target/release.json",
+            "prefix/_manifests/id/stale/target/release.json",
+            "prefix/_manifests/id/lock/target/release.json",
+        ]
+    );
+    assert!(first_build_manifest(&v3, &keys[..2]).await.is_none());
+}
+
+#[tokio::test]
+async fn a_pull_follows_a_build_manifest_without_listing() {
+    let lists = planned_pull_lists("pull", found_manifest()).await;
+    assert!(
+        lists.is_empty(),
+        "a manifest-driven pull must not list: {lists:?}"
+    );
+}
+
+#[tokio::test]
+async fn manifest_pull_respects_explicit_scopes_and_image_runs() {
+    assert!(!planned_pull_lists("all", found_manifest()).await.is_empty());
+    assert_eq!(
+        planned_pull_lists("workspace", found_manifest()).await,
+        vec!["prefix/v3/manifests/member/"]
+    );
+    let image = format!("sha256:{}", "a".repeat(64));
+    let name = crate::build_script::image::package_namespace(&image, "dep_a");
+    assert_eq!(
+        planned_pull_lists("image", found_manifest()).await,
+        vec![format!("prefix/v3/manifests/{name}/")]
+    );
+}
+
+#[tokio::test]
+async fn a_pull_without_a_build_manifest_lists_each_lockfile_crate() {
+    assert_eq!(
+        planned_pull_lists("pull", None).await,
+        vec!["prefix/v3/manifests/dep_a/", "prefix/v3/manifests/dep_b/"]
+    );
+}
+
+#[tokio::test]
+async fn a_two_way_sync_lists_the_remote_even_with_a_build_manifest() {
+    assert_eq!(planned_pull_lists("both", found_manifest()).await.len(), 2);
+}
+
 #[tokio::test]
 async fn sync_with_client_workspace_pull_errors_when_no_workspace_resolved() {
     // `--workspace` with an unresolved (None) or empty workspace set must
@@ -6754,6 +7075,390 @@ async fn sync_with_client_push_uploads_local_only_entry() {
     assert_eq!(puts.len(), 2);
     assert!(puts.contains(&"prefix/v3/packs/foo/pushkey123.tar.zst".to_string()));
     assert!(puts.contains(&"prefix/v3/manifests/foo/pushkey123.json".to_string()));
+}
+
+/// A store and a remote for the `kache sync --push` listing tests.
+struct PushFixture {
+    dir: tempfile::TempDir,
+    config: Config,
+    store: Store,
+    backend: Arc<TestBackend>,
+}
+
+impl PushFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = save_manifest_config(dir.path().join("cache"), Some(test_remote_cfg()));
+        let store = Store::open(&config).unwrap();
+        Self {
+            dir,
+            config,
+            store,
+            backend: TestBackend::memory(),
+        }
+    }
+
+    /// Store an entry of crate `name` locally and return its key.
+    fn local(&self, name: &str, variant: &str) -> String {
+        let key = sync_test_cache_key(&format!("{name}-{variant}"));
+        self.local_key(name, &key);
+        key
+    }
+
+    fn local_key(&self, name: &str, key: &str) {
+        // One source path per key: on Linux the store hardlinks the source
+        // and makes it read-only, so a second write to it would fail.
+        let artifact = self.dir.path().join(format!("{key}.rlib"));
+        std::fs::write(&artifact, key).unwrap();
+        let files = [(artifact, "libfoo.rlib".to_string())];
+        self.store
+            .put(key, name, &[], &[], "target", "debug", &files, "", "")
+            .unwrap();
+    }
+
+    /// Put the manifest of crate `name`'s entry `key` on the remote.
+    async fn remote(&self, name: &str, key: &str) {
+        self.backend
+            .seed(&push_manifest(name, key), b"{}".to_vec())
+            .await;
+    }
+
+    async fn sync(
+        &self,
+        push_only: bool,
+        dry_run: bool,
+        workspace: Option<&[&str]>,
+        packages: Option<&[&str]>,
+    ) -> Result<()> {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        sync_with_client(
+            &as_cache_remote(as_remote_backend(&self.backend), &test_remote_cfg()),
+            &self.config,
+            &self.store,
+            workspace.map(names).as_ref(),
+            false,
+            push_only,
+            dry_run,
+            false,
+            packages.map(names).as_ref(),
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn push(&self, workspace: Option<&[&str]>) -> Result<()> {
+        self.sync(true, false, workspace, None).await
+    }
+
+    fn lists(&self) -> Vec<String> {
+        let mut lists = self.backend.list_calls();
+        lists.sort();
+        lists
+    }
+
+    /// The manifests uploaded so far. An upload writes its manifest last.
+    fn uploads(&self) -> Vec<String> {
+        let mut puts = self.backend.put_calls();
+        puts.retain(|path| path.starts_with("prefix/v3/manifests/"));
+        puts.sort();
+        puts
+    }
+}
+
+fn push_manifest(name: &str, key: &str) -> String {
+    format!("prefix/v3/manifests/{name}/{key}.json")
+}
+
+#[tokio::test]
+async fn a_workspace_push_lists_only_the_crates_it_could_upload() {
+    let fixture = PushFixture::new();
+    let present = fixture.local("alpha", "present");
+    let missing = fixture.local("alpha", "missing");
+    let beta = fixture.local("beta", "missing");
+    fixture.local("dependency", "missing");
+    fixture.remote("alpha", &present).await;
+    // `idle` is a member with nothing in the local store.
+    for name in ["idle", "dependency", "other_a", "other_b", "other_c"] {
+        for index in 0..20 {
+            let key = sync_test_cache_key(&format!("{name}-remote-{index}"));
+            fixture.remote(name, &key).await;
+        }
+    }
+    let workspace = ["alpha", "beta", "idle"];
+    let lists = ["prefix/v3/manifests/alpha/", "prefix/v3/manifests/beta/"];
+
+    fixture
+        .sync(true, true, Some(&workspace), None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.lists(), lists, "dry run");
+    assert!(fixture.backend.put_calls().is_empty(), "dry run uploaded");
+
+    fixture.backend.calls.lock().unwrap().lists.clear();
+    fixture.push(Some(&workspace)).await.unwrap();
+    assert_eq!(fixture.lists(), lists);
+    // One of alpha's two keys is on the remote: the crate name alone does not decide.
+    let mut expected = [
+        push_manifest("alpha", &missing),
+        push_manifest("beta", &beta),
+    ];
+    expected.sort();
+    assert_eq!(fixture.uploads(), expected);
+
+    // The remote now holds every candidate, so a second push uploads nothing.
+    fixture.push(Some(&workspace)).await.unwrap();
+    assert_eq!(fixture.uploads(), expected);
+}
+
+#[tokio::test]
+async fn a_push_without_local_candidates_sends_no_request() {
+    let empty = PushFixture::new();
+    empty.push(Some(&["alpha"])).await.unwrap();
+    empty.push(None).await.unwrap();
+
+    let outside = PushFixture::new();
+    outside.local("dependency", "missing");
+    outside.push(Some(&["alpha"])).await.unwrap();
+
+    let checkout_bound = PushFixture::new();
+    checkout_bound.local_key("alpha", &format!("checkout-{}", "c".repeat(64)));
+    checkout_bound.push(Some(&["alpha"])).await.unwrap();
+
+    let evicted = PushFixture::new();
+    let key = evicted.local("alpha", "missing");
+    std::fs::remove_dir_all(evicted.store.entry_dir(&key)).unwrap();
+    evicted.push(Some(&["alpha"])).await.unwrap();
+
+    let mut readonly = PushFixture::new();
+    readonly.local("alpha", "missing");
+    readonly.config.remote_readonly = true;
+    readonly.push(Some(&["alpha"])).await.unwrap();
+
+    for (case, fixture) in [
+        ("empty store", empty),
+        ("only entries outside the workspace", outside),
+        ("only checkout-bound entries", checkout_bound),
+        ("only an entry without its directory", evicted),
+        ("read-only remote", readonly),
+    ] {
+        let calls = fixture.backend.calls.lock().unwrap();
+        assert!(calls.lists.is_empty(), "{case}: {:?}", calls.lists);
+        assert!(calls.heads.is_empty(), "{case}: {:?}", calls.heads);
+        assert!(calls.gets.is_empty(), "{case}: {:?}", calls.gets);
+        assert!(calls.puts.is_empty(), "{case}: {:?}", calls.puts);
+    }
+}
+
+#[tokio::test]
+async fn a_push_that_cannot_list_by_crate_lists_the_remote_once() {
+    let oci = crate::config::RemoteBackendConfig::Oci(crate::config::OciRemoteConfig {
+        repository: "registry.example/team/cache".to_string(),
+        insecure: false,
+    });
+    for (case, workspace, backend) in [
+        ("outside a project", None, None),
+        ("OCI workspace", Some(&["alpha", "beta"][..]), Some(oci)),
+    ] {
+        let mut fixture = PushFixture::new();
+        if let Some(backend) = backend {
+            fixture.config.remote.as_mut().unwrap().backend = backend;
+        }
+        let present = fixture.local("alpha", "present");
+        let missing = fixture.local("beta", "missing");
+        fixture.remote("alpha", &present).await;
+        fixture.push(workspace).await.unwrap();
+        assert_eq!(fixture.lists(), ["prefix/v3/manifests/"], "{case}");
+        assert_eq!(
+            fixture.uploads(),
+            [push_manifest("beta", &missing)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn only_an_oci_remote_cannot_list_by_prefix() {
+    use crate::config::{
+        FilesystemRemoteConfig, GcsRemoteConfig, OciRemoteConfig, RemoteBackendConfig,
+    };
+    assert!(lists_by_prefix(&test_remote_cfg().backend));
+    assert!(lists_by_prefix(&RemoteBackendConfig::Gcs(
+        GcsRemoteConfig {
+            bucket: "bucket".to_string(),
+            endpoint: None,
+        }
+    )));
+    assert!(lists_by_prefix(&RemoteBackendConfig::Filesystem(
+        FilesystemRemoteConfig {
+            root: "root".into(),
+            atomic_write_dir: "staging".into(),
+        }
+    )));
+    assert!(!lists_by_prefix(&RemoteBackendConfig::Oci(
+        OciRemoteConfig {
+            repository: "registry.example/team/cache".to_string(),
+            insecure: false,
+        }
+    )));
+}
+
+#[tokio::test]
+async fn a_push_lists_image_scoped_runs_under_their_own_names() {
+    let mut fixture = PushFixture::new();
+    let image = format!("sha256:{}", "a".repeat(64));
+    let run = |package| crate::build_script::image::package_namespace(&image, package);
+    let (published, dependency, unrelated) = (run("alpha"), run("dependency"), run("unrelated"));
+    fixture.config.build_script_image = Some(image);
+    fixture.local("dependency", "missing");
+    fixture.local(&unrelated, "missing");
+    let present = fixture.local(&published, "present");
+    let missing = fixture.local(&dependency, "missing");
+    fixture.remote(&published, &present).await;
+    fixture
+        .sync(
+            true,
+            false,
+            Some(&["alpha", &published]),
+            Some(&["alpha", "dependency", &published, &dependency]),
+        )
+        .await
+        .unwrap();
+    let mut lists = [&published, &dependency].map(|name| format!("prefix/v3/manifests/{name}/"));
+    lists.sort();
+    assert_eq!(fixture.lists(), lists);
+    assert_eq!(fixture.uploads(), [push_manifest(&dependency, &missing)]);
+}
+
+#[tokio::test]
+async fn a_two_way_sync_lists_what_it_pulls_whatever_it_could_push() {
+    let packages: &[&str] = &["alpha", "dependency"];
+    for (packages, lists) in [
+        (
+            Some(packages),
+            vec![
+                "prefix/v3/manifests/alpha/",
+                "prefix/v3/manifests/dependency/",
+            ],
+        ),
+        (None, vec!["prefix/v3/manifests/"]),
+    ] {
+        let fixture = PushFixture::new();
+        let present = fixture.local("alpha", "present");
+        let missing = fixture.local("alpha", "missing");
+        fixture.remote("alpha", &present).await;
+        fixture
+            .sync(false, false, Some(&["alpha", "idle"]), packages)
+            .await
+            .unwrap();
+        assert_eq!(fixture.lists(), lists);
+        assert_eq!(fixture.uploads(), [push_manifest("alpha", &missing)]);
+    }
+}
+
+#[tokio::test]
+async fn a_push_skips_an_entry_evicted_during_the_listing() {
+    let mut fixture = PushFixture::new();
+    let (backend, listing) = controlled_listing(false);
+    fixture.backend = backend;
+    let kept = fixture.local("alpha", "kept");
+    let evicted = fixture.local("alpha", "evicted");
+    let push = fixture.push(Some(&["alpha"]));
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(push, async {
+            listing.started.acquire().await.unwrap().forget();
+            std::fs::remove_dir_all(fixture.store.entry_dir(&evicted)).unwrap();
+            listing.release.add_permits(1);
+        })
+    })
+    .await
+    .expect("the push must list the remote once");
+    result.expect("an entry evicted during the listing is not a failed upload");
+    assert_eq!(fixture.uploads(), [push_manifest("alpha", &kept)]);
+}
+
+#[tokio::test]
+async fn a_push_fails_when_its_listing_fails() {
+    for workspace in [None, Some(&["alpha"][..])] {
+        let mut fixture = PushFixture::new();
+        let (backend, listing) = controlled_listing(true);
+        fixture.backend = backend;
+        fixture.local("alpha", "missing");
+        listing.release.add_permits(1);
+        let error = fixture.push(workspace).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected LIST failure"),
+            "{error:#}"
+        );
+        assert!(fixture.backend.put_calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sync_push_scopes_image_runs_to_the_selected_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = test_remote_cfg();
+    let mut config = save_manifest_config(dir.path().into(), Some(remote.clone()));
+    let image = format!("sha256:{}", "a".repeat(64));
+    let dependency = crate::build_script::image::package_namespace(&image, "dependency");
+    let unrelated = crate::build_script::image::package_namespace(&image, "unrelated");
+    config.build_script_image = Some(image);
+    let store = Store::open(&config).unwrap();
+    let artifact = dir.path().join("output");
+    std::fs::write(&artifact, b"content").unwrap();
+    for name in ["member", "dependency", &dependency, &unrelated] {
+        store
+            .put(
+                &sync_test_cache_key(name),
+                name,
+                &[],
+                &[],
+                "target",
+                "debug",
+                &[(artifact.clone(), "output".into())],
+                "",
+                "",
+            )
+            .unwrap();
+    }
+    let members = std::collections::HashSet::from(["member".to_owned()]);
+    let packages = std::collections::HashSet::from(["dependency".to_owned(), dependency.clone()]);
+    for workspace_only in [false, true] {
+        let backend = TestBackend::memory();
+        sync_with_client(
+            &as_cache_remote(as_remote_backend(&backend), &remote),
+            &config,
+            &store,
+            Some(&members),
+            false,
+            false,
+            false,
+            false,
+            Some(&packages),
+            workspace_only,
+            false,
+        )
+        .await
+        .unwrap();
+        let mut expected = vec!["member"];
+        if !workspace_only {
+            expected.push(&dependency);
+        }
+        let mut expected = expected
+            .into_iter()
+            .map(|name| {
+                format!(
+                    "prefix/v3/manifests/{name}/{}.json",
+                    sync_test_cache_key(name)
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut manifests = backend.put_calls();
+        manifests.retain(|path| path.starts_with("prefix/v3/manifests/"));
+        manifests.sort();
+        expected.sort();
+        assert_eq!(manifests, expected, "workspace_only={workspace_only}");
+    }
 }
 
 #[tokio::test]
@@ -7398,6 +8103,15 @@ async fn sync_with_client_pull_downloads_and_imports_entry() {
         .seed(&format!("prefix/v3/packs/serde/{key}.tar.zst"), pack)
         .await;
 
+    // A legacy listing can contain runs that probed a different host.
+    let run = sync_test_cache_key("host-build-script-run");
+    backend
+        .seed(
+            &format!("prefix/v3/manifests/build_script_run/{run}.json"),
+            b"{}".to_vec(),
+        )
+        .await;
+
     sync_with_client(
         &as_cache_remote(as_remote_backend(&backend), &remote),
         &config,
@@ -7414,6 +8128,7 @@ async fn sync_with_client_pull_downloads_and_imports_entry() {
     .await
     .expect("pull sync should succeed");
 
+    assert!(!store.contains(&run));
     // The entry was imported into the local store.
     assert!(
         config.store_dir().join(&key).join("meta.json").exists(),
@@ -7423,6 +8138,42 @@ async fn sync_with_client_pull_downloads_and_imports_entry() {
         backend.get_calls(),
         vec![format!("prefix/v3/packs/serde/{key}.tar.zst")]
     );
+}
+
+#[tokio::test]
+async fn an_invalid_image_run_is_never_committed_or_left_for_another_importer() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = test_remote_cfg();
+    let mut config = save_manifest_config(dir.path().into(), Some(remote.clone()));
+    let image = format!("sha256:{}", "a".repeat(64));
+    let namespace = crate::build_script::image::package_namespace(&image, "test");
+    config.build_script_image = Some(image);
+    let store = Store::open(&config).unwrap();
+    let key = sync_test_cache_key("invalid image run");
+    let backend = TestBackend::memory();
+    backend
+        .seed(
+            &format!("prefix/v3/manifests/{namespace}/{key}.json"),
+            b"{}".to_vec(),
+        )
+        .await;
+    // This is a valid remote pack for this name and key, but has no image descriptor.
+    backend
+        .seed(
+            &format!("prefix/v3/packs/{namespace}/{key}.tar.zst"),
+            build_entry_pack(&key, &namespace),
+        )
+        .await;
+    let client = as_cache_remote(as_remote_backend(&backend), &remote);
+    assert!(
+        sync_with_client(
+            &client, &config, &store, None, true, false, false, true, None, false, false
+        )
+        .await
+        .is_err()
+    );
+    assert!(!store.contains(&key));
+    assert!(!store.entry_dir(&key).exists());
 }
 
 #[tokio::test]
@@ -7570,6 +8321,7 @@ fn standalone_sync_leaves_pending_work_to_a_reachable_daemon() {
             "",
         )
         .unwrap();
+    crate::daemon::prepare_daemon_socket_dir(&config, &config.socket_path()).unwrap();
     let listener = crate::transport::ListenerOptions::new()
         .name(crate::transport::socket_name(&config.socket_path()).unwrap())
         .create_sync()
@@ -8389,6 +9141,66 @@ fn remove_targets_keeps_a_target_while_cargo_is_running() {
     assert!(!target.exists());
 }
 
+/// A command keeps the targets of its own workspace, and clean removes the
+/// rest: one long test run must not keep every target on the machine.
+#[test]
+fn remove_targets_removes_what_a_running_command_does_not_use() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let mine = root.path().join("mine/target");
+    let other = root.path().join("other/target");
+    let to_remove: Vec<_> = [&mine, &other]
+        .into_iter()
+        .map(|path| {
+            std::fs::create_dir_all(path).unwrap();
+            RemovalTarget {
+                path: path.clone(),
+                scanned_identity: directory_identity(path),
+                estimated_reclaimable: 10,
+                apparent_gap: 0,
+            }
+        })
+        .collect();
+    let command = crate::target_use::shared_in(
+        &cache,
+        &crate::target_use::Scope::within([mine.join("debug/deps")]),
+        "hub",
+        &mut std::io::sink(),
+    )
+    .unwrap();
+    let paths = [mine.as_path(), other.as_path()];
+    let notes = removal_notes(&cache, &paths);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let scoped = crate::target_use::SCOPED_LOCKS;
+    let count = if scoped { "1 target." } else { "2 targets." };
+    assert!(
+        notes[0].starts_with("Not now: waiting for `hub`"),
+        "{notes:?}"
+    );
+    assert!(notes[0].ends_with(count), "{notes:?}");
+    assert_eq!(waiting_for(&cache, &paths).len(), 1);
+    let mut skipped = Vec::new();
+    let mut waiting = Vec::new();
+    let removed = remove_targets(
+        &to_remove,
+        root.path(),
+        &cache,
+        true,
+        &mut skipped,
+        &mut waiting,
+        &mut Vec::new(),
+    );
+    assert_eq!(removed.0, usize::from(scoped));
+    assert!(mine.exists());
+    assert_eq!(other.exists(), !scoped);
+    assert_eq!(skipped.len(), if scoped { 1 } else { 2 });
+    assert_eq!(skipped[0].path, mine.display().to_string());
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].what, "hub");
+    drop(command);
+    assert!(waiting_for(&cache, &paths).is_empty());
+}
+
 /// A link inside a target goes as a link: what it points to stays.
 #[cfg(unix)]
 #[test]
@@ -8473,6 +9285,7 @@ fn held_reason_names_each_command_and_how_long_it_ran() {
         process: crate::process_identity::ProcessIdentity::unrecorded(pid),
         what: what.to_owned(),
         since,
+        scope: crate::target_use::Scope::Everything,
     };
     assert_eq!(
         held_reason(&[], 100),
@@ -9096,7 +9909,7 @@ fn clean_skips_a_directly_started_program_but_removes_an_idle_sibling() {
     assert!(failed.is_empty());
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].reason, TARGET_IN_USE);
-    assert!(busy.join("sleep").exists());
+    assert!(busy.join("fixture").exists());
     assert!(!idle.exists());
     drop(child);
 }
@@ -9197,8 +10010,8 @@ async fn sync_with_client_push_skipped_when_remote_readonly() {
         .unwrap();
 
     let remote = test_remote_cfg();
-    // Since remote_readonly is true, the plan lists the remote keys but
-    // does not push.
+    // Since remote_readonly is true, the entry is no push candidate, so the
+    // sync has nothing to look up and uploads nothing.
     let backend = TestBackend::memory();
 
     sync_with_client(
@@ -9217,6 +10030,48 @@ async fn sync_with_client_push_skipped_when_remote_readonly() {
     .await
     .expect("push sync should succeed (by skipping pushes)");
     assert!(backend.put_calls().is_empty());
+    assert!(backend.list_calls().is_empty());
+}
+
+#[tokio::test]
+async fn sync_skips_checkout_bound_entries_even_with_writes_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
+    let store = Store::open(&config).unwrap();
+    let artifact = dir.path().join("libfoo.rlib");
+    std::fs::write(&artifact, b"checkout path").unwrap();
+    let key = format!("checkout-{}", "c".repeat(64));
+    store
+        .put(
+            &key,
+            "foo",
+            &[],
+            &[],
+            "target",
+            "debug",
+            &[(artifact, "libfoo.rlib".to_owned())],
+            "",
+            "",
+        )
+        .unwrap();
+    let remote = test_remote_cfg();
+    let backend = TestBackend::memory();
+    sync_with_client(
+        &as_cache_remote(as_remote_backend(&backend), &remote),
+        &config,
+        &store,
+        None,
+        false,
+        true,
+        false,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(backend.put_calls().is_empty());
 }
 
 #[tokio::test]
@@ -9229,7 +10084,7 @@ async fn save_manifest_skipped_when_remote_readonly() {
     let event_log = config.event_log_path();
     std::fs::create_dir_all(event_log.parent().unwrap()).unwrap();
     let event = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
+        "ts": kache_protocol::time::rfc3339(jiff::Timestamp::now()),
         "crate_name": "foo",
         "result": "Miss",
         "elapsed_ms": 100,
@@ -9447,6 +10302,28 @@ fn test_cache_line() -> CacheLine {
         limit: 5 << 30,
         entries: 1_234,
     }
+}
+
+#[test]
+fn clean_plan_end_distinguishes_preview_and_recovery() {
+    let recovered = [std::path::PathBuf::from("target")];
+    assert_eq!(plan_end(true, &recovered), PlanEnd::DryRun);
+    assert_eq!(plan_end(false, &recovered), PlanEnd::Recovered);
+    assert_eq!(plan_end(false, &[]), PlanEnd::NothingRemoved);
+}
+
+#[test]
+fn clean_plan_end_text_lists_interrupted_removals() {
+    let paths = [std::path::PathBuf::from("target")];
+    assert_eq!(
+        interrupted_lines(false, true, &paths),
+        ["Would finish removing target"]
+    );
+    assert_eq!(
+        interrupted_lines(false, false, &paths),
+        ["Finished removing target"]
+    );
+    assert!(interrupted_lines(true, false, &paths).is_empty());
 }
 
 #[test]
@@ -9941,7 +10818,11 @@ fn checkout_check_wording() {
     assert!(!one.pass);
     assert_eq!(one.label, OTHER_CHECKOUTS);
     assert_eq!(one.detail, "1 miss in /w/b differs from the build in /w/a");
-    assert!(one.fix.as_deref().unwrap().contains("kache explain"));
+    // The misses can differ in anything, rustflags included, so no setting is
+    // named here.
+    let fix = one.fix.as_deref().unwrap();
+    assert!(fix.contains("kache explain"), "{fix}");
+    assert!(!fix.contains("KACHE_BASE_DIR"), "{fix}");
 
     let many = checkout_check("/w/b", 3, None);
     assert_eq!(
@@ -10182,6 +11063,47 @@ fn clean_units_without_a_receipt_keeps_files_in_preview_and_confirmed_modes() {
 }
 
 #[test]
+fn clean_units_removes_outdated_dependency_units_without_a_receipt() {
+    use crate::unit_outdated::tests::{Layout, bumped_workspace};
+    let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+    let target = dir.path().join("target");
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(cache.path().join("cache"));
+    Store::open(&config)
+        .unwrap()
+        .remember_target_root(&target, dir.path())
+        .unwrap();
+    let mut lines = Vec::new();
+    clean_units_with_output(&config, None, true, false, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("2 outdated units")),
+        "{lines:?}"
+    );
+    assert!(
+        gone.iter().all(|fingerprint| fingerprint.exists()),
+        "a preview removes nothing"
+    );
+    lines.clear();
+    clean_units_with_output(&config, None, false, true, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("Removed 2 obsolete units"),
+        "{lines:?}"
+    );
+    assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+    assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
+}
+
+#[test]
 fn unit_cleanup_excludes_other_workspaces_and_replaced_selected_targets() {
     let dir = tempfile::tempdir().unwrap();
     let config = crate::test_support::test_config(dir.path().join("cache"));
@@ -10283,6 +11205,45 @@ fn unit_cleanup_requires_both_ready_evidence_and_current_target_identity() {
     std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
     assert!(!unit_cleanup_ready(&root, &ready));
     assert!(!unit_cleanup_ready(&root, &unavailable));
+}
+
+#[test]
+fn outdated_units_go_only_when_found_in_the_target_that_was_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let config = crate::test_support::test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    let root = store.tracked_target_roots(0).unwrap().pop().unwrap();
+    let found = crate::unit_prune::Pruned {
+        units: 1,
+        ..Default::default()
+    };
+    assert!(outdated_cleanup_ready(&root, &found));
+    assert!(!outdated_cleanup_ready(&root, &Default::default()));
+    std::fs::rename(&target, workspace.join("retained-old-target")).unwrap();
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    assert!(!outdated_cleanup_ready(&root, &found));
+}
+
+#[test]
+fn the_outdated_unit_line_appears_only_when_some_were_found() {
+    assert_eq!(render_outdated_units("target", &Default::default()), None);
+    let one = crate::unit_prune::Pruned {
+        units: 1,
+        bytes: 2048,
+        ..Default::default()
+    };
+    assert!(
+        render_outdated_units("target", &one)
+            .unwrap()
+            .contains("1 outdated unit (")
+    );
 }
 
 #[test]
@@ -10713,7 +11674,7 @@ fn init_steps_list_each_edit_with_the_backup_before_it() {
 
 fn explain_event(result: events::EventResult, secs: i64, key: &str) -> events::BuildEvent {
     let mut event = events::BuildEvent::new_for_test("app", result);
-    event.ts = chrono::DateTime::from_timestamp(1_760_454_000 + secs, 0).unwrap();
+    event.ts = jiff::Timestamp::from_second(1_760_454_000 + secs).unwrap();
     event.cache_key = key.to_string();
     event.elapsed_ms = 1_989;
     event
@@ -11798,7 +12759,7 @@ fn direct_stats_include_rotated_events() {
     let log = config.event_log_path();
     let mut hit =
         crate::events::BuildEvent::new_for_test("archived", crate::events::EventResult::LocalHit);
-    hit.ts = chrono::Utc::now() - chrono::Duration::minutes(10);
+    hit.ts = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(10);
     for _ in 0..12 {
         crate::events::log_event(&log, &hit).unwrap();
     }
@@ -11948,4 +12909,57 @@ fn doctor_shows_the_adaptive_switch_and_its_profile_scope() {
         adaptive_incremental_detail(true, Some(&names(&["iter\nation", "dé\tv"]))),
         "on, profiles iter\\nation, dé\\tv"
     );
+}
+
+#[test]
+fn doctor_memo_roots_name_this_workspace_and_cargo_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let member = workspace.join("member");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let target = dir.path().join("target");
+    fs::create_dir_all(&target).unwrap();
+    let env = CargoEnvironment {
+        target_dir: os(&target),
+        cargo_home: os(&dir.path().join("cargo-home")),
+        ..environment()
+    };
+    let roots = doctor_memo_roots(&member, &env, cargo_output_dir_from(&member, &env));
+    let names: Vec<_> = roots.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["workspace", "Cargo home", "target directory"]);
+    assert_eq!(roots[0].1, workspace);
+    assert_eq!(roots[1].1, dir.path().join("cargo-home"));
+    assert_eq!(roots[2].1, target);
+}
+
+#[test]
+fn clean_names_seeds_a_running_compile_kept() {
+    assert_eq!(held_seeds_message(0), None);
+    assert_eq!(
+        held_seeds_message(2).as_deref(),
+        Some("Kept 2 incremental seed(s) a running compile is using.")
+    );
+}
+
+#[test]
+fn full_clean_and_stats_name_the_seed_bytes() {
+    let size = term::bytes(3 << 20);
+    let notice = seed_store_notice(3 << 20);
+    assert!(
+        notice.contains(&format!("{size} of incremental sessions")),
+        "{notice}"
+    );
+    let (label, value, note) = seed_store_row(3 << 20);
+    assert_eq!((label, value), ("Incremental seeds", size));
+    assert!(note.contains("outside the cache limit"), "{note}");
+}
+
+#[test]
+fn clean_notices_join_on_separate_lines() {
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(join_notices(None, None), None);
+    assert_eq!(join_notices(some("a"), None), some("a"));
+    assert_eq!(join_notices(None, some("b")), some("b"));
+    assert_eq!(join_notices(some("a"), some("b")), some("a\nb"));
 }

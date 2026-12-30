@@ -26,6 +26,9 @@ pub async fn resolve_prefetch_plan(req: &BuildIntent) -> Result<Option<PrefetchP
 pub(crate) fn ensure_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // Rustls deprecated ring because it lacks post-quantum key exchange.
+        // Keep the CLI's existing provider until we can change its build dependencies.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
@@ -187,6 +190,7 @@ mod tests {
             namespace: Some("ns".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -217,6 +221,7 @@ mod tests {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -246,6 +251,7 @@ mod tests {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 

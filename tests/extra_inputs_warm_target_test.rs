@@ -166,6 +166,7 @@ fn cargo_build_with_env(
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TERM_COLOR", "never")
         .env("KACHE_CACHE_EXECUTABLES", "1")
@@ -712,10 +713,7 @@ edition = "2021"
         "restored dep-info must leave the next unchanged build Cargo-fresh"
     );
 
-    let restored_dep_info = std::fs::read_dir(restored_target.path().join("debug/deps"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
+    let restored_dep_info = common::cargo_unit_outputs(&restored_target.path().join("debug"))
         .filter(|path| path.extension().is_some_and(|extension| extension == "d"))
         .find_map(|path| {
             let content = std::fs::read_to_string(path).ok()?;
@@ -929,10 +927,11 @@ edition = "2021"
         "[build]\nrustc-wrapper = \"kache-test-missing-wrapper\"\n",
     )
     .unwrap();
-    let clean = Command::new("cargo")
+    let clean = common::plain_cargo()
         .args(["clean", "--package", "extra-input-warm-target"])
         .current_dir(bootstrap_project.path())
         .env("CARGO_TARGET_DIR", bootstrap_target.path())
+        .env("CARGO_BUILD_BUILD_DIR", bootstrap_target.path())
         .env_remove("RUSTC_WRAPPER")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")

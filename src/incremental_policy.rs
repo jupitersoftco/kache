@@ -12,15 +12,18 @@
 //! sources stayed there sees its dependencies move back to that build's. An
 //! explicit crate force-list can request the same managed
 //! directory without the learning step. A changed primary source can also
-//! prepare a compatible donor before key discovery. Every decision is target-local and
-//! protected by a cross-process lock held for the complete compiler invocation.
+//! prepare a compatible donor before key discovery. Every decision is
+//! target-local and protected by a cross-process lock held for the complete
+//! compiler invocation.
 //!
 //! A compile error keeps the private state. rustc compiles in a copy of its
 //! newest finalized session and finalizes the copy after codegen succeeds.
 //! Cross-worktree imports keep independent files because codegen can rewrite
 //! data inherited from a finalized session. A crash, a signal, an unknown exit
 //! or an error about rustc's incremental files resets the unit (see
-//! [`compile_outcome`]).
+//! [`compile_outcome`]). A crash over imported state also retires the seed it
+//! came from, as does an archive or link failure before that state has ever
+//! built (see [`seed_origin`]).
 
 use crate::args::RustcArgs;
 use serde::{Deserialize, Serialize};
@@ -30,9 +33,14 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod cleanup;
+mod seed_origin;
+mod seed_store;
 mod worktree_seed;
 pub(crate) use cleanup::{preview_stale, prune_stale};
-pub(crate) use worktree_seed::compiler_supports_automatic_seed;
+pub(crate) use seed_store::{clear_seed_store, seed_store_bytes, seed_store_profile};
+pub(crate) use worktree_seed::{
+    compiler_supports_automatic_seed, may_show_private_cwd, private_cwd,
+};
 
 /// Sibling of Cargo's `<profile>/incremental` that holds every managed unit.
 const AUTO_ROOT: &str = "incremental.kache-auto";
@@ -96,6 +104,9 @@ pub(crate) struct Lease {
     /// The donor profile whose state this lease imported.
     worktree_seed_donor: Option<PathBuf>,
     worktree_bootstrap: bool,
+    /// Where a successful portable compile keeps its session for checkouts
+    /// with no donor of their own.
+    seed_store: Option<seed_store::SeedStore>,
     /// A deferred seed compiling into scratch while its marker flushes.
     deferred_graph: Option<DeferredGraph>,
     _lock: UnitLock,
@@ -154,24 +165,71 @@ pub(crate) enum CompileOutcome {
     /// rustc exited 0.
     Success,
     /// rustc exited 1 without blaming its incremental files: compile or lint
-    /// errors, a linker error, its own Ctrl-C exit, or a Windows forced
-    /// termination. rustc finalizes a session only after codegen succeeds, and
-    /// nothing later in the process changes it. The newest finalized session
-    /// is then the previous one or, after a linker error or a late exit, a new
-    /// and complete one.
+    /// errors, its own Ctrl-C exit, or a Windows forced termination. rustc
+    /// finalizes a session only after codegen succeeds, and nothing later in
+    /// the process changes it. The newest finalized session is then the
+    /// previous one or, after a linker error or a late exit, a new and
+    /// complete one.
     CompileError,
-    /// An internal compiler error (101), a signal, any other status, a spawn
-    /// or pipe failure, or an error about the incremental files.
+    /// rustc exited 1 because its archive, LTO or link step failed. The code
+    /// is at fault, as after a [`Self::CompileError`], unless the objects came
+    /// from a seed that has not built here yet.
+    LinkError,
+    /// rustc broke: an internal compiler error (101), a fatal signal or
+    /// Windows exception, or an error about the incremental files. The state
+    /// it read may be the cause.
+    Crash,
+    /// Nothing judged the state: the compiler was killed from outside, could
+    /// not run, or Kache gave the attempt up.
     Abnormal,
 }
 
-/// `signaled`: a Unix signal ended the compiler; `exit_code` then reads 1.
-pub(crate) fn compile_outcome(exit_code: i32, signaled: bool, stderr: &str) -> CompileOutcome {
-    match (signaled, exit_code) {
-        (false, 0) => CompileOutcome::Success,
-        (false, 1) if !reports_incremental_failure(stderr) => CompileOutcome::CompileError,
+/// `signal`: the Unix signal that ended the compiler; `exit_code` then reads 1.
+pub(crate) fn compile_outcome(exit_code: i32, signal: Option<i32>, stderr: &str) -> CompileOutcome {
+    let outcome = match (signal, exit_code) {
+        (Some(signal), _) if crash_signal(signal) => CompileOutcome::Crash,
+        (None, 0) => CompileOutcome::Success,
+        (None, 1) if reports_incremental_failure(stderr) => CompileOutcome::Crash,
+        (None, 1) if stderr.lines().any(reports_link_failure) => CompileOutcome::LinkError,
+        (None, 1) => CompileOutcome::CompileError,
+        (None, 101) => CompileOutcome::Crash,
+        (None, code) if windows_exception(code) => CompileOutcome::Crash,
         _ => CompileOutcome::Abnormal,
+    };
+    match outcome {
+        CompileOutcome::Crash if reports_full_disk(stderr) => CompileOutcome::Abnormal,
+        CompileOutcome::LinkError if reports_full_disk(stderr) => CompileOutcome::CompileError,
+        outcome => outcome,
     }
+}
+
+/// A full disk breaks a compile over any state. Windows translates the
+/// message, never the code.
+fn reports_full_disk(stderr: &str) -> bool {
+    stderr.contains("No space left on device") || stderr.contains("(os error 112)")
+}
+
+/// Signals a process raises by failing. SIGINT, SIGTERM and SIGKILL (also the
+/// kernel's out-of-memory choice) come from outside.
+fn crash_signal(signal: i32) -> bool {
+    #[cfg(unix)]
+    return matches!(
+        signal,
+        libc::SIGABRT | libc::SIGBUS | libc::SIGFPE | libc::SIGILL | libc::SIGSEGV | libc::SIGTRAP
+    );
+    #[cfg(not(unix))]
+    {
+        let _ = signal;
+        false
+    }
+}
+
+/// An NTSTATUS error such as an access violation, except the Ctrl-C exit.
+/// Unix exit codes are never this large.
+fn windows_exception(code: i32) -> bool {
+    const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+    let status = code as u32;
+    status >> 28 == 0xC && status != STATUS_CONTROL_C_EXIT
 }
 
 /// Whether rustc reported that its incremental files failed.
@@ -194,7 +252,38 @@ fn blames_incremental_state(line: &str) -> bool {
             field("level") != Some("warning")
                 && field("message").is_some_and(names_incremental_state)
         }
-        Err(_) => !line.starts_with("warning"),
+        Err(_) => !crate::term::strip_sgr(line).starts_with("warning"),
+    }
+}
+
+/// How rustc starts an error from its archive, LTO and link steps.
+const LINK_FAILURES: [&str; 6] = [
+    "linking with `",
+    "failed to build archive at `",
+    "failed to get bitcode from object file for LTO",
+    "failed to load bitcode of module",
+    "failed to parse bitcode for LTO module",
+    "failed to prepare thin LTO",
+];
+
+/// These errors have neither a code nor a place in the source, unlike the
+/// errors rustc finds in the code, a `compile_error!` that quotes one
+/// included. rustc links only code without such errors.
+fn reports_link_failure(line: &str) -> bool {
+    let link_failure = |text: &str| LINK_FAILURES.iter().any(|start| text.starts_with(start));
+    if !LINK_FAILURES.iter().any(|start| line.contains(start)) {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(json) => {
+            json["level"] == "error"
+                && json["code"].is_null()
+                && json["spans"].as_array().is_none_or(Vec::is_empty)
+                && json["message"].as_str().is_some_and(link_failure)
+        }
+        Err(_) => crate::term::strip_sgr(line)
+            .strip_prefix("error: ")
+            .is_some_and(link_failure),
     }
 }
 
@@ -258,6 +347,9 @@ struct DiskState {
     /// returning to it looks it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cached_sources: Option<String>,
+    /// Crate root at the last cached build, before any private edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_primary: Option<String>,
     /// The same digest at the unit's last private compile. Sources that did
     /// not move since then (a dependency-only rebuild) keep the fast path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +496,7 @@ impl AdaptiveUnit {
             last_used_secs: now,
             in_flight: true,
             cached_sources: previous.cached_sources.clone(),
+            cached_primary: None,
             last_sources: None,
             cached_externs: previous.cached_externs.clone(),
             last_externs: None,
@@ -422,6 +515,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -433,21 +527,29 @@ impl AdaptiveUnit {
             return None;
         }
         let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut input).ok()?;
+        let read = std::io::copy(
+            &mut std::io::Read::take(&mut input, MAX_SOURCE_BYTES + 1),
+            &mut hash,
+        )
+        .ok()?;
+        if read > MAX_SOURCE_BYTES {
+            return None;
+        }
         Some(hash.finalize().to_hex().to_string())
     }
 
     /// Content digest of the sources a dep-info names. It only decides
     /// whether an active unit looks up the cache; it never keys one.
     fn source_set_digest(&self, dep_info: &Path) -> Option<String> {
-        self.sources_digest(&read_dep_info(dep_info)?)
+        self.source_digests(&read_dep_info(dep_info)?)
+            .map(|(sources, _)| sources)
     }
 
-    /// [`Self::source_set_digest`] of dep-info text.
-    fn sources_digest(&self, dep_info: &str) -> Option<String> {
+    fn source_digests(&self, dep_info: &str) -> Option<(String, Option<String>)> {
         let sources = crate::cache_key::parse_dep_info(dep_info);
         // Contents only, sorted: a restore may spell the same paths differently.
         let mut contents = Vec::with_capacity(sources.len());
+        let mut primary = None;
         let mut budget = MAX_SOURCE_BYTES;
         for source in sources {
             let path = self.resolve(source)?;
@@ -468,7 +570,11 @@ impl AdaptiveUnit {
             )
             .ok()?;
             budget = budget.checked_sub(read)?;
-            contents.push(*content.finalize().as_bytes());
+            let digest = content.finalize();
+            if self.source_file.as_ref() == Some(&path) {
+                primary = Some(digest.to_hex().to_string());
+            }
+            contents.push(*digest.as_bytes());
         }
         if contents.is_empty() {
             return None;
@@ -478,7 +584,7 @@ impl AdaptiveUnit {
         for content in &contents {
             hash.update(content);
         }
-        Some(hash.finalize().to_hex().to_string())
+        Some((hash.finalize().to_hex().to_string(), primary))
     }
 
     /// A dep-info path relative to the compiler's working directory.
@@ -510,7 +616,7 @@ impl AdaptiveUnit {
                         .is_ok())
             });
         match recorded {
-            Some(dep_info) => self.sources_digest(&dep_info),
+            Some(dep_info) => self.source_digests(&dep_info).map(|(sources, _)| sources),
             None => {
                 remove_path_safely(&copy);
                 None
@@ -590,9 +696,14 @@ impl AdaptiveUnit {
         self.try_seed_at(cache_key, fields, now_secs())
     }
 
-    /// Start a cold compile while retaining a learning observation. The
-    /// wrapper must qualify its exact emitted-dep-info key after a local miss.
+    #[cfg(test)]
     pub(crate) fn try_deferred_seed(&self) -> Option<Lease> {
+        self.reserve_deferred_seed()?()
+    }
+
+    /// Hold the learning observation across discovery. Only a compile needs
+    /// to publish the in-flight marker and prepare a private graph.
+    pub(crate) fn reserve_deferred_seed(&self) -> Option<impl FnOnce() -> Option<Lease> + '_> {
         if definitely_missing(&self.state_path) {
             return None;
         }
@@ -608,7 +719,10 @@ impl AdaptiveUnit {
         if previous.phase != Phase::Learning {
             return None;
         }
+        Some(move || self.start_deferred_seed(lock, previous))
+    }
 
+    fn start_deferred_seed(&self, lock: UnitLock, previous: DiskState) -> Option<Lease> {
         let mut busy = previous.clone();
         busy.in_flight = true;
         // The old graph must remain whole if publishing the marker fails.
@@ -631,7 +745,7 @@ impl AdaptiveUnit {
             // resets it rather than borrowing an incomplete graph.
             return None;
         }
-        if !ensure_real_directory(&unit.rustc_dir) {
+        if !seed_origin::SeedOrigin::forget(&unit) || !ensure_real_directory(&unit.rustc_dir) {
             return None;
         }
         Some(Lease {
@@ -641,6 +755,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph,
             _lock: lock,
         })
@@ -698,36 +813,11 @@ impl AdaptiveUnit {
         }
         // A revert or branch switch back to cached sources restores this unit
         // and lets its dependents hit; the key path keeps this state on a miss.
-        let current = state
-            .cached_sources
-            .as_ref()
-            .and_then(|_| self.cached_source_set_digest());
-        let at_cached = current.is_some() && current == state.cached_sources;
-        let beyond = at_cached && self.reads_beyond_cached_sources();
-        if at_cached && current != state.last_sources && !beyond {
-            return None;
-        }
-        // Own sources still at the cached build's: a dependency-only rebuild.
-        // Dependencies back at that build's (a revert or a branch switch of a
-        // crate below) restore it too, so its dependents can hit. Not known
-        // otherwise, as after a rebuild the hash budget did not cover.
-        let externs = if at_cached && !beyond && state.cached_externs.is_some() {
-            current_externs(MAX_EXTERN_BYTES)
-        } else {
-            None
-        };
-        if externs.is_some() && externs == state.cached_externs && externs != state.last_externs {
+        let mut busy = state;
+        if self.returned_to_cached_build(&mut busy, current_externs) {
             return None;
         }
 
-        let mut busy = state;
-        if current.is_some() {
-            // Sources beyond the cached files are not the cached ones. Their
-            // digest over the cached files alone would skip the lookup once
-            // the extra files are gone.
-            busy.last_sources = current.filter(|_| !beyond);
-        }
-        busy.last_externs = externs;
         busy.active_leases += 1;
         busy.in_flight = true;
         if !self.store_state(&busy, true) {
@@ -743,9 +833,79 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
+    }
+
+    fn returned_to_cached_build(
+        &self,
+        state: &mut DiskState,
+        current_externs: impl FnOnce(u64) -> Option<String>,
+    ) -> bool {
+        let Some(cached) = &state.cached_sources else {
+            return false;
+        };
+        let copy = self.cached_dep_info();
+        let current = if definitely_missing(&copy) {
+            // Without a saved list, a private compile may have omitted a
+            // module the crate root just reintroduced. A return of the root
+            // alone needs a full key lookup to validate that module.
+            let (current, primary) = self.current_source_digests();
+            if let Some(observation) = &mut state.observation
+                && let Some(primary) = primary
+            {
+                let previous = observation.primary_source.replace(primary);
+                if observation.primary_source == state.cached_primary
+                    && previous != state.cached_primary
+                {
+                    return true;
+                }
+            }
+            current
+        } else {
+            self.source_set_digest(&copy)
+        };
+        let at_cached = current.as_ref() == Some(cached);
+        let beyond = at_cached && self.reads_beyond_cached_sources();
+        if at_cached && current != state.last_sources && !beyond {
+            return true;
+        }
+        // Own sources still at the cached build's: a dependency-only rebuild.
+        // Dependencies back at that build's (a revert or a branch switch of a
+        // crate below) restore it too, so its dependents can hit.
+        let externs = if at_cached && !beyond && state.cached_externs.is_some() {
+            current_externs(MAX_EXTERN_BYTES)
+        } else {
+            None
+        };
+        if externs.is_some() && externs == state.cached_externs && externs != state.last_externs {
+            return true;
+        }
+        if current.is_some() {
+            // Sources beyond the cached files are not the cached ones. Their
+            // digest over the cached files alone would skip the lookup once
+            // the extra files are gone.
+            state.last_sources = current.filter(|_| !beyond);
+        }
+        state.last_externs = externs;
+        false
+    }
+
+    fn current_source_digests(&self) -> (Option<String>, Option<String>) {
+        if let Some(path) = self.dep_info.as_ref() {
+            if let Some(info) = read_dep_info(path)
+                && let Some((current, primary)) = self.source_digests(&info)
+            {
+                return (Some(current), primary);
+            }
+            // Only a missing dep-info permits a root-only fallback.
+            if matches!(path.try_exists(), Ok(false)) {
+                return (None, self.primary_source_fingerprint());
+            }
+        }
+        (None, None)
     }
 
     fn try_immediate_at(&self, _now: u64) -> Option<Lease> {
@@ -773,6 +933,7 @@ impl AdaptiveUnit {
             last_used_secs: 0,
             in_flight: false,
             cached_sources: None,
+            cached_primary: None,
             last_sources: None,
             cached_externs: None,
             last_externs: None,
@@ -789,6 +950,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -832,6 +994,7 @@ impl AdaptiveUnit {
             last_used_secs: now,
             in_flight: true,
             cached_sources: previous.cached_sources.clone(),
+            cached_primary: None,
             last_sources: None,
             cached_externs: previous.cached_externs.clone(),
             last_externs: None,
@@ -851,6 +1014,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -876,11 +1040,13 @@ impl AdaptiveUnit {
         if !reset_locked_but_cached_sources(self) {
             return false;
         }
+        let observation = self.observation(&fingerprint, now);
         let learning = DiskState {
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Learning,
-            observation: Some(self.observation(&fingerprint, now)),
+            cached_primary: observation.primary_source.clone(),
+            observation: Some(observation),
             active_leases: 0,
             last_used_secs: now,
             in_flight: false,
@@ -1088,6 +1254,7 @@ impl AdaptiveUnit {
             last_used_secs: 0,
             in_flight: true,
             cached_sources: None,
+            cached_primary: None,
             last_sources: None,
             cached_externs: None,
             last_externs: None,
@@ -1139,6 +1306,7 @@ impl Lease {
             last_used_secs: now,
             in_flight: true,
             cached_sources: previous.cached_sources.clone(),
+            cached_primary: None,
             last_sources: None,
             cached_externs: previous.cached_externs.clone(),
             last_externs: None,
@@ -1186,6 +1354,12 @@ impl Lease {
     }
 
     fn finish_at(mut self, outcome: CompileOutcome, now: u64) -> bool {
+        let origin = seed_origin::SeedOrigin::load(&self.unit);
+        let outcome = match (outcome, &origin) {
+            // Keeping these objects would fail every later build too.
+            (CompileOutcome::LinkError, Some(origin)) if !origin.built() => CompileOutcome::Crash,
+            _ => outcome,
+        };
         // A marker that may not have reached disk cannot cover this graph.
         let mut promote_to = None;
         if let Some(deferred) = self.deferred_graph.take() {
@@ -1201,9 +1375,15 @@ impl Lease {
             // The newest finalized session is complete whenever rustc exits 1
             // (see `CompileOutcome::CompileError`). An empty directory is kept
             // too: an active lease still requires files.
-            CompileOutcome::CompileError => true,
-            CompileOutcome::Abnormal => false,
+            CompileOutcome::CompileError | CompileOutcome::LinkError => true,
+            CompileOutcome::Crash | CompileOutcome::Abnormal => false,
         };
+        // Before the reset below forgets which seed this state came from.
+        if outcome == CompileOutcome::Crash
+            && let Some(origin) = &origin
+        {
+            origin.retire(self.seed_store.as_ref().map(|store| store.profile()));
+        }
         let next = match (self.completion, outcome) {
             (Completion::DeferredSeed { previous }, _) => {
                 // Unqualified success stored no artifact. Clear learning while
@@ -1242,6 +1422,7 @@ impl Lease {
                     .as_ref()
                     .and_then(|_| self.unit.private_sources_digest()),
                 cached_sources: previous.cached_sources,
+                cached_primary: previous.cached_primary,
                 last_externs: previous.cached_externs.as_ref().and(externs),
                 cached_externs: previous.cached_externs,
             }),
@@ -1274,7 +1455,15 @@ impl Lease {
             }
         };
         if kept && outcome == CompileOutcome::Success {
+            if let Some(origin) = origin {
+                origin.mark_built(&self.unit);
+            }
             worktree_seed::publish(&self.unit, self.worktree_seed_key.as_deref());
+            seed_store::publish(
+                &self.unit,
+                self.worktree_seed_key.as_deref(),
+                self.seed_store.as_ref(),
+            );
         }
         kept
     }
@@ -1401,10 +1590,14 @@ fn valid_state(state: &DiskState, unit_key: &str) -> bool {
     {
         return false;
     }
-    if [&state.cached_sources, &state.last_sources]
-        .into_iter()
-        .flatten()
-        .any(|hash| !valid_hex_digest(hash))
+    if [
+        &state.cached_sources,
+        &state.last_sources,
+        &state.cached_primary,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|hash| !valid_hex_digest(hash))
         || [&state.cached_externs, &state.last_externs]
             .into_iter()
             .flatten()
@@ -1575,6 +1768,7 @@ fn reset_locked_but_cached_sources(unit: &AdaptiveUnit) -> bool {
     }
     if !remove_path_safely(&unit.rustc_dir)
         || !remove_path_safely(&unit.unit_dir.join(DEFERRED_GRAPH))
+        || !seed_origin::SeedOrigin::forget(unit)
     {
         return false;
     }
@@ -1888,6 +2082,21 @@ mod tests {
     }
 
     #[test]
+    fn discovery_without_compilation_never_publishes_a_seed() {
+        let (_temp, _args, unit) = fixture();
+        teach(&unit, 100);
+        let original = fs::read(&unit.state_path).unwrap();
+        let reservation = unit.reserve_deferred_seed().unwrap();
+        assert!(unit.lock().is_none());
+        assert_eq!(fs::read(&unit.state_path).unwrap(), original);
+        assert!(!unit.unit_dir.join(DEFERRED_GRAPH).exists());
+        assert!(!unit.rustc_dir.exists());
+        drop(reservation);
+        assert_eq!(fs::read(&unit.state_path).unwrap(), original);
+        assert!(unit.lock().is_some());
+    }
+
+    #[test]
     fn deferred_seed_starts_cold_and_rewrites_only_its_own_unit() {
         let (_temp, args, unit) = fixture();
         teach(&unit, 100);
@@ -1930,6 +2139,21 @@ mod tests {
                 .any(|arg| arg.contains("incremental="))
         );
         assert!(!lease.finish_at(CompileOutcome::Success, 101));
+    }
+
+    /// A deferred seed starts over, so an earlier import is not to blame.
+    #[test]
+    fn deferred_seed_forgets_where_the_discarded_graph_came_from() {
+        use seed_origin::{SeedHome, SeedOrigin};
+        let (temp, _args, unit) = fixture();
+        teach(&unit, 10);
+        fs::create_dir(&unit.rustc_dir).unwrap();
+        fs::write(temp.path().join(worktree_seed::MARKER), b"key").unwrap();
+        let origin = SeedOrigin::of(SeedHome::Store, temp.path(), "key").unwrap();
+        assert!(origin.store(&unit));
+        let lease = unit.try_deferred_seed().unwrap();
+        assert_eq!(SeedOrigin::load(&unit), None);
+        assert!(!lease.finish(CompileOutcome::Abnormal));
     }
 
     #[test]
@@ -2013,11 +2237,13 @@ mod tests {
         let before = fs::read(&unit.state_path).unwrap();
         fs::create_dir(&unit.rustc_dir).unwrap();
         fs::write(unit.rustc_dir.join("old"), b"whole").unwrap();
+        let start = unit.reserve_deferred_seed().unwrap();
         fs::set_permissions(&unit.unit_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let refused = unit.try_deferred_seed().is_none();
+        let refused = start().is_none();
         fs::set_permissions(&unit.unit_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert!(refused);
+        assert!(unit.lock().is_some());
         assert_eq!(fs::read(&unit.state_path).unwrap(), before);
         assert_eq!(fs::read(unit.rustc_dir.join("old")).unwrap(), b"whole");
     }
@@ -3072,6 +3298,57 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_dep_info_needs_a_transition_back_to_the_cached_root() {
+        let (_temp, checkout, unit) = fixture_with_sources();
+        teach(&unit, 100);
+        let mut state = read_state(&unit);
+        // A saved copy is authoritative when present. Exercise a unit
+        // without that copy so the crate root has to stand in for it.
+        fs::remove_file(unit.cached_dep_info()).unwrap();
+        let root = checkout.join("src/lib.rs");
+        fs::write(unit.dep_info.as_ref().unwrap(), "out.d: src/lib.rs\n").unwrap();
+        assert!(!unit.returned_to_cached_build(&mut state, |_| None));
+
+        fs::write(&root, "mod a {}").unwrap();
+        assert!(!unit.returned_to_cached_build(&mut state, |_| None));
+        fs::write(&root, "mod a;").unwrap();
+        let mut legacy = state.clone();
+        legacy.cached_primary = None;
+        assert!(!unit.returned_to_cached_build(&mut legacy, |_| None));
+        assert!(unit.returned_to_cached_build(&mut state, |_| None));
+        fs::remove_file(unit.dep_info.as_ref().unwrap()).unwrap();
+        fs::write(&root, "mod a {}").unwrap();
+        assert!(!unit.returned_to_cached_build(&mut state, |_| None));
+        fs::write(&root, "mod a;").unwrap();
+
+        // A corrupt dep-info file must not consume the transition. Only a
+        // missing file permits falling back to the crate root alone.
+        let dep_info = unit.dep_info.as_ref().unwrap();
+        fs::write(dep_info, [0xff]).unwrap();
+        assert!(!unit.returned_to_cached_build(&mut state, |_| None));
+        fs::remove_file(dep_info).unwrap();
+        assert!(unit.returned_to_cached_build(&mut state, |_| None));
+    }
+
+    #[test]
+    fn a_missing_cached_list_still_checks_for_a_dependency_revert() {
+        let (_temp, _checkout, unit) = fixture_with_sources();
+        activate_by_dependency(&unit, &externs("edit"));
+        fs::remove_file(unit.cached_dep_info()).unwrap();
+        assert!(
+            unit.try_active_at(103, |_| Some(externs("cached")))
+                .is_none()
+        );
+        // The absence of Cargo's own list prevents checking the externs.
+        fs::remove_file(unit.dep_info.as_ref().unwrap()).unwrap();
+        let lease = unit
+            .try_active_at(104, |_| Some(externs("cached")))
+            .unwrap();
+        assert!(lease.finish_at(CompileOutcome::Success, 105));
+        assert_eq!(read_state(&unit).last_externs, None);
+    }
+
+    #[test]
     fn an_active_unit_back_at_cached_sources_looks_up_the_cache() {
         let (_temp, checkout, unit) = fixture_with_sources();
         let edit = |text: &str| fs::write(checkout.join("src/a.rs"), text).unwrap();
@@ -3690,12 +3967,15 @@ mod tests {
 
         // The budget on source bytes is inclusive.
         let big = checkout.join("src/big.rs");
+        unit.source_file = Some(big.clone());
         let sized = |len: u64| File::create(&big).unwrap().set_len(len).unwrap();
         write("out.d: src/big.rs\n");
         sized(MAX_SOURCE_BYTES);
         assert!(unit.source_set_digest(&dep_info).is_some());
+        assert!(unit.primary_source_fingerprint().is_some());
         sized(MAX_SOURCE_BYTES + 1);
         assert!(unit.source_set_digest(&dep_info).is_none());
+        assert!(unit.primary_source_fingerprint().is_none());
 
         // Spelling does not matter, but relative paths need the invocation
         // directory.
@@ -3943,6 +4223,40 @@ mod tests {
         );
     }
 
+    fn with_declared_inputs(
+        mut fields: BTreeMap<String, String>,
+        digest: &str,
+    ) -> BTreeMap<String, String> {
+        fields.insert("build_script_inputs".to_string(), digest.to_string());
+        fields
+    }
+
+    #[test]
+    fn a_declared_input_change_needs_a_source_or_dependency_edit() {
+        let (_temp, _args, unit) = fixture();
+        assert!(unit.observe_build_at(
+            &cache_key("first"),
+            &with_declared_inputs(fields("stable", "source-a", "extern-a"), "inputs-a"),
+            100,
+        ));
+        assert!(
+            unit.try_seed_at(
+                &cache_key("declared-only"),
+                &with_declared_inputs(fields("stable", "source-a", "extern-a"), "inputs-b"),
+                101,
+            )
+            .is_none()
+        );
+        let lease = unit
+            .try_seed_at(
+                &cache_key("second"),
+                &with_declared_inputs(fields("stable", "source-b", "extern-a"), "inputs-b"),
+                101,
+            )
+            .expect("an edit under a watched path is an edit");
+        assert_eq!(lease.kind(), LeaseKind::Seed);
+    }
+
     #[test]
     fn a_second_edit_an_hour_later_still_seeds() {
         let (_temp, _args, unit) = fixture();
@@ -3977,6 +4291,7 @@ mod tests {
             last_used_secs: 100,
             in_flight: false,
             cached_sources: None,
+            cached_primary: None,
             last_sources: None,
             cached_externs: None,
             last_externs: None,
@@ -4012,7 +4327,7 @@ mod tests {
 
     #[test]
     fn compile_outcome_trusts_only_an_ordinary_error() {
-        use CompileOutcome::{Abnormal, CompileError, Success};
+        use CompileOutcome::{Abnormal, CompileError, Crash, LinkError, Success};
         // rustc 1.99 `--error-format=json` lines, shortened. The type error
         // quotes the phrase outside its message: in source and explanation.
         const TYPE_ERROR: &str = r#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":"Expected type did not match the received type, with or without incremental compilation.\n"},"level":"error","spans":[],"children":[],"rendered":"error[E0308]: mismatched types\n --> src/lib.rs:1:26\n  |\n1 | pub fn answer() -> u64 { \"incremental compilation\" }\n"}"#;
@@ -4021,46 +4336,125 @@ mod tests {
         const DEP_GRAPH_MOVE_FAILED: &str = r#"{"$message_type":"diagnostic","message":"failed to move dependency graph from `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working/dep-graph.part.bin` to `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working/dep-graph.bin`: No space left on device (os error 28)","code":null,"level":"error","spans":[],"children":[],"rendered":"error: failed to move dependency graph\n\n"}"#;
         // Printed for every session on FAT32, where every type error follows it.
         const NO_HARD_LINKS: &str = r#"{"$message_type":"diagnostic","message":"hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working`","code":null,"level":"warning","spans":[],"children":[],"rendered":"warning: hard linking files in the incremental compilation cache failed\n\n"}"#;
+        // rustc 1.100.1 over a truncated object, and over an undefined symbol.
+        const ARCHIVE_FAILED: &str = r#"{"$message_type":"diagnostic","message":"failed to build archive at `target/debug/deps/libbig.rlib`: LLVM error: truncated or malformed object (reloff field of section 0 in LC_SEGMENT_64 command 0 extends past the end of the file)","code":null,"level":"error","spans":[],"children":[],"rendered":"error: failed to build archive\n\n"}"#;
+        const LINK_FAILED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed: exit status: 1","code":null,"level":"error","spans":[],"children":[],"rendered":"error: linking with `cc` failed: exit status: 1\n\n"}"#;
+        // Text about linking that is not a failed link step.
+        const QUOTED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed: not really","code":null,"level":"error","spans":[{"file_name":"src/lib.rs"}],"children":[],"rendered":""}"#;
+        const CODED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed","code":{"code":"E0000"},"level":"error","spans":[],"children":[],"rendered":""}"#;
+        const WARNED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed","code":null,"level":"warning","spans":[],"children":[],"rendered":""}"#;
+        const MENTIONED: &str = r#"{"$message_type":"diagnostic","message":"mismatched types","code":null,"level":"error","spans":[],"children":[],"rendered":"linking with `cc` failed"}"#;
         let no_hard_links_then_type_error = format!("{NO_HARD_LINKS}\n{TYPE_ERROR}\n");
 
-        for (exit_code, signaled, stderr, expected) in [
-            (0, false, "", Success),
-            (1, false, TYPE_ERROR, CompileError),
+        for (exit_code, signal, stderr, expected) in [
+            (0, None, "", Success),
+            (1, None, TYPE_ERROR, CompileError),
             // rustc's own Ctrl-C exit, or a Windows forced termination.
-            (1, false, "", CompileError),
-            (1, true, "", Abnormal),
+            (1, None, "", CompileError),
+            // Ctrl-C, the out-of-memory killer and a cancelled build.
+            (1, Some(2), "", Abnormal),
+            (1, Some(9), "", Abnormal),
+            (1, Some(15), "", Abnormal),
             // An internal compiler error.
-            (101, false, "", Abnormal),
-            (2, false, "", Abnormal),
-            // STATUS_ACCESS_VIOLATION.
-            (0xC000_0005_u32 as i32, false, "", Abnormal),
-            (1, false, LOCK_FAILED, Abnormal),
-            (1, false, LOCK_FAILED_WITH_WARNING_CHILD, Abnormal),
-            (1, false, DEP_GRAPH_MOVE_FAILED, Abnormal),
+            (101, None, "", Crash),
+            (2, None, "", Abnormal),
+            (1, None, ARCHIVE_FAILED, LinkError),
+            (1, None, LINK_FAILED, LinkError),
+            (0, None, LINK_FAILED, Success),
+            (1, None, QUOTED, CompileError),
+            (1, None, CODED, CompileError),
+            (1, None, WARNED, CompileError),
+            (1, None, MENTIONED, CompileError),
             (
                 1,
-                false,
+                None,
+                "error: linking with `cc` failed: exit status: 1",
+                LinkError,
+            ),
+            (
+                1,
+                None,
+                "\x1b[1m\x1b[91merror\x1b[0m\x1b[1m: linking with `cc` failed: exit status: 1\x1b[0m",
+                LinkError,
+            ),
+            (
+                1,
+                None,
+                "error: linking with `cc` failed: exit status: 1\n\
+                 = note: ld: write() failed: No space left on device",
+                CompileError,
+            ),
+            (
+                1,
+                None,
+                "3 | // error: linking with `cc` failed",
+                CompileError,
+            ),
+            // STATUS_ACCESS_VIOLATION.
+            (0xC000_0005_u32 as i32, None, "", Crash),
+            // A Windows console Ctrl-C, and codes that are no exception.
+            (0xC000_013A_u32 as i32, None, "", Abnormal),
+            (0x4000_0005, None, "", Abnormal),
+            (1, None, LOCK_FAILED, Crash),
+            (1, None, LOCK_FAILED_WITH_WARNING_CHILD, Crash),
+            // A full disk says nothing about the state.
+            (1, None, DEP_GRAPH_MOVE_FAILED, Abnormal),
+            (101, None, "panicked: No space left on device", Abnormal),
+            (
+                1,
+                None,
+                "error: incremental compilation: Espace insuffisant (os error 112)",
+                Abnormal,
+            ),
+            (
+                1,
+                None,
                 no_hard_links_then_type_error.as_str(),
                 CompileError,
             ),
             (
                 1,
-                false,
+                None,
                 "error: incremental compilation: could not create session directory lock file",
-                Abnormal,
+                Crash,
             ),
             (
                 1,
-                false,
+                None,
                 "warning: hard linking files in the incremental compilation cache failed\n\
                  error[E0308]: mismatched types",
                 CompileError,
             ),
+            (
+                1,
+                None,
+                "\x1b[1m\x1b[33mwarning\x1b[0m\x1b[1m: hard linking files in the incremental compilation cache failed",
+                CompileError,
+            ),
         ] {
             assert_eq!(
-                compile_outcome(exit_code, signaled, stderr),
+                compile_outcome(exit_code, signal, stderr),
                 expected,
-                "exit {exit_code}, signaled {signaled}, stderr {stderr:?}"
+                "exit {exit_code}, signal {signal:?}, stderr {stderr:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_raised_by_the_compiler_is_a_crash() {
+        for signal in [
+            libc::SIGABRT,
+            libc::SIGBUS,
+            libc::SIGFPE,
+            libc::SIGILL,
+            libc::SIGSEGV,
+            libc::SIGTRAP,
+        ] {
+            assert_eq!(
+                compile_outcome(1, Some(signal), ""),
+                CompileOutcome::Crash,
+                "signal {signal}"
             );
         }
     }
@@ -4317,8 +4711,11 @@ mod tests {
         state.in_flight = false;
         assert!(valid_state(&state, &unit.unit_key));
 
-        let digests: [fn(&mut DiskState) -> &mut Option<String>; 2] =
-            [|s| &mut s.cached_sources, |s| &mut s.last_sources];
+        let digests: [fn(&mut DiskState) -> &mut Option<String>; 3] = [
+            |s| &mut s.cached_sources,
+            |s| &mut s.last_sources,
+            |s| &mut s.cached_primary,
+        ];
         for field in digests {
             *field(&mut state) = Some("not-hex".into());
             assert!(!valid_state(&state, &unit.unit_key));
@@ -4398,6 +4795,7 @@ mod tests {
                     last_used_secs: 11,
                     in_flight: true,
                     cached_sources: None,
+                    cached_primary: None,
                     last_sources: None,
                     cached_externs: None,
                     last_externs: None,

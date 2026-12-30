@@ -400,6 +400,7 @@ fn request(config: &Config, staging: &Path) -> PublishRustcDebugRequest {
         profile: "dev".to_string(),
         rustc_identity: Some("1.95.0 (fixture)".to_string()),
         unit: Some("1234".to_string()),
+        package: None,
         stdout: String::new(),
         stderr: "warning: w\n".to_string(),
         compile_time_ms: 9,
@@ -971,6 +972,7 @@ fn entry_fields(cache_key: &str) -> EntryFields<'_> {
         profile: "dev",
         rustc_identity: Some("1.95.0 (fixture)"),
         unit: Some("1234"),
+        package: Some("demo@1.2.3"),
         stdout: "",
         stderr: "",
         compile_time_ms: 9,
@@ -1228,6 +1230,7 @@ fn a_processed_job_stores_one_entry_and_removes_its_directory() {
     let store = Store::open(&config).unwrap();
 
     let job = accepted_job_with_event(&fixture, &config);
+    assert_eq!(job.request.package.as_deref(), Some("demo@1.2.3"));
     let job_dir = job.dir.clone();
     assert_eq!(
         process_job(&daemon, &config, &store, job, &fake_dsymutil, NO_TIMEOUT),
@@ -1679,6 +1682,7 @@ fn put_entry(store: &Store, dir: &Path, cache_key: &str) {
             "",
             1,
             None,
+            crate::store::PutSource::Owned,
         )
         .unwrap();
 }

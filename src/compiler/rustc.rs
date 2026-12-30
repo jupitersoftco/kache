@@ -147,6 +147,9 @@ impl RustcCompiler {
                     .to_string(),
             );
         }
+        for alternate in [&mut outputs.loose_coff_key, &mut outputs.literal_paths_key] {
+            *alternate = alternate.take().map(|key| finish_key(parsed, ctx, key));
+        }
         (key.map(|key| finish_key(parsed, ctx, key)), outputs)
     }
 
@@ -289,15 +292,20 @@ impl RustcCompiler {
         parsed: &RustcArgs,
         stderr: &'a str,
     ) -> Cow<'a, str> {
-        if parsed.skip_path_remap() {
-            return Cow::Borrowed(stderr);
+        let shown = if parsed.skip_path_remap() {
+            Cow::Borrowed(stderr)
+        } else {
+            restore_diagnostic_paths(
+                stderr,
+                || self.path_normalizer(parsed).diagnostic_roots(),
+                parsed,
+                &self.invocation_env,
+            )
+        };
+        match restore_private_cwd(&shown, parsed, &self.invocation_env) {
+            Some(restored) => Cow::Owned(restored),
+            None => shown,
         }
-        restore_diagnostic_paths(
-            stderr,
-            || self.path_normalizer(parsed).diagnostic_roots(),
-            parsed,
-            &self.invocation_env,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -343,7 +351,8 @@ impl RustcCompiler {
             }
             Some(sink) => Some(compile::MetadataSink::immediate(sink)),
             None => None,
-        };
+        }
+        .map(|sink| sink.with_macro_proof(parsed));
         let host_neutral = crate::cache_key::take_execute_remaps(parsed, skip_remap);
         let result = compile::run_rustc(
             &self.invocation_env,
@@ -366,6 +375,9 @@ impl RustcCompiler {
             host_neutral.as_deref(),
         );
         let result = result.map(|mut result| {
+            if metadata_sink.is_some() && parsed.hermetic_macro_free && result.exit_code == 0 {
+                crate::build_script::macro_deps::record(parsed);
+            }
             if !skip_remap
                 && let Cow::Owned(stderr) = restore_diagnostic_paths(
                     result.pending_stderr(),
@@ -373,6 +385,11 @@ impl RustcCompiler {
                     parsed,
                     &self.invocation_env,
                 )
+            {
+                result.pending_stderr = Some(stderr);
+            }
+            if let Some(stderr) =
+                restore_private_cwd(result.pending_stderr(), parsed, &self.invocation_env)
             {
                 result.pending_stderr = Some(stderr);
             }
@@ -401,9 +418,46 @@ fn restore_diagnostic_paths<'a>(
         file.canonicalize()
             .is_ok_and(|file| sources.contains(&file))
     };
-    diagnostic_paths::restore(stderr, || {
-        diagnostic_paths::Resolver::new(roots(), &own_source)
-    })
+    diagnostic_paths::restore(
+        stderr,
+        crate::path_normalizer::may_contain_remapped_path,
+        || diagnostic_paths::Resolver::new(roots(), &own_source),
+    )
+}
+
+/// `stderr` with the files a private compile names under its remapped cwd
+/// named under the real one, or `None` when it shows none. The metadata of a
+/// privately compiled dependency carries such paths into every dependent, and
+/// Cargo runs both from the workspace root, so any file that exists there
+/// counts: rustc writes no dep-info for one it cannot parse. A file that
+/// exists as spelled is not a remapped one.
+fn restore_private_cwd(
+    stderr: &str,
+    parsed: &RustcArgs,
+    env: &crate::invocation::InvocationEnv,
+) -> Option<String> {
+    let prefix = crate::incremental_policy::private_cwd(parsed)?;
+    let cwd = env.cwd()?;
+    let remapped = |real: &std::path::Path| is_remapped(real, cwd, std::path::Path::new(prefix));
+    let root = crate::path_normalizer::DiagnosticRoot {
+        target: prefix.to_string(),
+        root: cwd.to_str()?.to_string(),
+        per_crate: true,
+    };
+    match diagnostic_paths::restore(
+        stderr,
+        crate::incremental_policy::may_show_private_cwd,
+        || diagnostic_paths::Resolver::new(vec![root], &remapped),
+    ) {
+        Cow::Owned(stderr) => Some(stderr),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// Whether `real`, a file under `cwd`, has no namesake under `prefix`.
+fn is_remapped(real: &std::path::Path, cwd: &std::path::Path, prefix: &std::path::Path) -> bool {
+    real.strip_prefix(cwd)
+        .is_ok_and(|file| !prefix.join(file).exists())
 }
 
 /// The compiled crate's own source files, from the dep-info rustc wrote.
@@ -826,6 +880,83 @@ mod tests {
         args.iter().map(|a| a.to_string()).collect()
     }
 
+    /// Shown after a compile and after a hit alike, with or without Kache's
+    /// own remapping.
+    #[test]
+    fn a_privately_compiled_file_is_named_under_the_real_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("gen.rs"), "").unwrap();
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(cwd.clone()),
+            None,
+            cwd.join("tmp"),
+        );
+        let compiler = RustcCompiler::new_for(&env);
+        let mut parsed = compiler
+            .parse(&s(&["rustc", "src/lib.rs", "--crate-name=foo"]))
+            .unwrap();
+        let prefix = crate::incremental_policy::private_cwd(&parsed).unwrap();
+        let private = |file: &str| Path::new(prefix).join(file).display().to_string();
+        let record = |file: &str| {
+            serde_json::json!({
+                "$message_type": "diagnostic",
+                "message": format!("see {}", private("gen.rs")),
+                "spans": [{ "file_name": file }],
+                "rendered": format!("warning: w\n --> {file}:1:2\n"),
+            })
+            .to_string()
+        };
+        let text = |file: &str| format!("error: e\n --> {file}:1:2\n");
+        let real = cwd.join("gen.rs").display().to_string();
+        for disabled in [false, true] {
+            parsed.path_normalize_disabled = disabled;
+            let shown = |stderr: &str| {
+                compiler
+                    .diagnostics_for_display(&parsed, stderr)
+                    .into_owned()
+            };
+            assert_eq!(shown(&text(&private("gen.rs"))), text(&real));
+            assert_eq!(shown(&record(&private("gen.rs"))), record(&real));
+            for unchanged in [private("absent.rs"), "src/lib.rs".to_string()] {
+                assert_eq!(shown(&text(&unchanged)), text(&unchanged));
+            }
+        }
+    }
+
+    /// A checkout can itself lie under the directory private compiles use, as
+    /// in a container that builds in `/src/app`.
+    #[test]
+    fn a_file_that_exists_as_spelled_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let inner = cwd.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        for root in [&cwd, &inner] {
+            std::fs::write(root.join("gen.rs"), "").unwrap();
+        }
+        let roots = || {
+            vec![crate::path_normalizer::DiagnosticRoot {
+                target: cwd.to_str().unwrap().to_string(),
+                root: inner.to_str().unwrap().to_string(),
+                per_crate: true,
+            }]
+        };
+        let text = format!(" --> {}:1:2\n", cwd.join("gen.rs").display());
+        let restore = |remapped: &dyn Fn(&Path) -> bool| {
+            diagnostic_paths::restore(
+                &text,
+                |_| true,
+                || diagnostic_paths::Resolver::new(roots(), remapped),
+            )
+            .into_owned()
+        };
+        assert_eq!(restore(&|file| is_remapped(file, &inner, &cwd)), text);
+        std::fs::remove_file(cwd.join("gen.rs")).unwrap();
+        assert_ne!(restore(&|file| is_remapped(file, &inner, &cwd)), text);
+    }
+
     #[test]
     fn bootstrap_metadata_requires_readable_nonempty_dep_info_without_an_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -876,6 +1007,60 @@ mod tests {
             .parse(&s(&["rustc", "source.rs", "--emit=metadata"]))
             .unwrap();
         assert!(!bootstrap_metadata_ready(&no_dep_info));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_compiler_certifies_link_outputs_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rustc = root.join("fixture-rustc");
+        kache_fs::testutil::write_executable(
+            &rustc,
+            r#"#!/bin/sh
+case "$1" in
+    --version|-vV) printf 'rustc 1.100.0\n'; exit 0 ;;
+    --print) exit 1 ;;
+esac
+printf 'library' > out/libleaf.rlib
+exit "$FIXTURE_EXIT"
+"#,
+        );
+        std::fs::write(root.join("leaf.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::create_dir(root.join("out")).unwrap();
+        let artifact = root.join("out/libleaf.rlib");
+        let mut consumer = RustcArgs::default();
+        consumer.externs.push(crate::args::ExternDep {
+            name: "leaf".into(),
+            path: Some(artifact),
+        });
+        for exit in [17, 0] {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                [("FIXTURE_EXIT", exit.to_string())],
+                Some(root.clone()),
+                None,
+                root.clone(),
+            );
+            let compiler = RustcCompiler::new_for(&env);
+            let mut producer = compiler
+                .parse(&[
+                    rustc.to_string_lossy().into_owned(),
+                    "leaf.rs".into(),
+                    "--crate-name=leaf".into(),
+                    "--crate-type=rlib".into(),
+                    "--out-dir".into(),
+                    "out".into(),
+                    "--emit=link".into(),
+                ])
+                .unwrap();
+            producer.hermetic_macro_free = true;
+            let result = compiler.execute_streaming(&producer).unwrap();
+            assert_eq!(result.exit_code, exit);
+            assert_eq!(
+                crate::build_script::macro_deps::proven(&consumer),
+                exit == 0
+            );
+        }
     }
 
     /// The fake compiler waits for Cargo's channel to receive metadata before

@@ -7,6 +7,7 @@
 //! duplicate source before Cargo computes them.
 
 mod check_targets;
+mod lease_scope;
 
 use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, OsString};
@@ -100,13 +101,17 @@ pub(crate) fn run(cargo_args: Vec<OsString>) -> Result<()> {
 pub(crate) fn run_shim(shim: &OsStr, cargo_args: Vec<OsString>) -> Result<()> {
     let cargo = real_cargo_program(true)?;
     let env = crate::invocation::InvocationEnv::capture();
-    let shims_above = cargo_shims_above(env.var_os(CARGO_SHIM_DEPTH_ENV).as_deref());
-    check_cargo_shim_depth(shims_above, &cargo)?;
+    let depth = cargo_child_depth(&env, &cargo)?;
     let config =
         crate::config::Config::load_for(&env).context("loading the cache configuration")?;
     let what = cargo_command_label(cargo_args.iter().map(OsString::as_os_str));
+    let scope = match lease_scope::cargo_layout_cwd(env.cwd(), config.blaze) {
+        Some(cwd) => lease_scope::of(cwd, &cargo_args, &env, config.separate_check_targets),
+        None => crate::target_use::Scope::Everything,
+    };
     let lease = crate::target_use::shared_for(
         &config.cache_dir,
+        &scope,
         &what,
         cargo_args.iter().map(OsString::as_os_str),
     )
@@ -121,11 +126,84 @@ pub(crate) fn run_shim(shim: &OsStr, cargo_args: Vec<OsString>) -> Result<()> {
         ));
     }
     let mut command = Command::new(&cargo);
+    record_launch(&mut command, &cargo_args, env.cwd());
     command.args(&cargo_args);
-    command.env(CARGO_SHIM_DEPTH_ENV, next_cargo_shim_depth(shims_above));
+    command.env(CARGO_SHIM_DEPTH_ENV, depth);
     check_targets::configure(&mut command, &cargo, &config, &env);
-    crate::target_seed::configure_cargo_seed(&mut command, &cargo_args, false);
+    crate::target_seed::configure_cargo_seed(&mut command, &cargo_args, &what, &env, false);
     run_cargo_and_exit(command, &cargo, lease, &config)
+}
+
+const CARGO_COMMAND_ENV: &str = "KACHE_CARGO_COMMAND";
+
+/// Retain known build commands and switches. Values, aliases and arguments to
+/// the compiled program can contain credentials and stay out of the event log.
+fn report_argv<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Option<Vec<String>> {
+    let subcommand = loop {
+        let arg = args.next()?.to_str()?;
+        match arg {
+            "--config" | "--color" | "-Z" | "-C" => {
+                args.next()?;
+            }
+            "build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "run" | "r" | "bench"
+            | "doc" | "rustdoc" | "rustc" | "install" => break arg,
+            "--locked" | "--offline" | "--frozen" | "-v" | "--verbose" | "-q" | "--quiet" => {}
+            _ if arg.starts_with('+')
+                || arg.starts_with("--config=")
+                || arg.starts_with("--color=") => {}
+            _ => return None,
+        }
+    };
+    let mut argv = vec!["cargo".into(), subcommand.into()];
+    for arg in args {
+        match arg.to_str() {
+            Some(
+                flag @ ("--workspace"
+                | "--release"
+                | "--all-targets"
+                | "--all-features"
+                | "--no-default-features"
+                | "--locked"
+                | "--offline"
+                | "--frozen"
+                | "--lib"
+                | "--tests"
+                | "--no-run"
+                | "--timings"),
+            ) => argv.push(flag.into()),
+            // Once an unknown argument occurs, its values have unknown arity.
+            _ => break,
+        }
+    }
+    Some(argv)
+}
+
+fn record_launch(command: &mut Command, args: &[OsString], cwd: Option<&Path>) {
+    // A nested Cargo launch must never inherit the attribution of its parent.
+    command.env_remove(CARGO_COMMAND_ENV);
+    if let (Some(argv), Some(cwd)) = (
+        report_argv(args.iter().map(OsString::as_os_str)),
+        cwd.and_then(Path::to_str),
+    ) {
+        let launch = kache_protocol::CargoCommand {
+            started_at: jiff::Timestamp::now(),
+            launcher_pid: std::process::id(),
+            argv,
+            cwd: cwd.to_owned(),
+        };
+        if let Ok(value) = serde_json::to_string(&launch) {
+            command.env(CARGO_COMMAND_ENV, value);
+        }
+    }
+}
+
+pub(crate) fn recorded_command(
+    env: &crate::invocation::InvocationEnv,
+) -> Option<kache_protocol::CargoCommand> {
+    let raw = env.var(CARGO_COMMAND_ENV).ok()?;
+    let launch: kache_protocol::CargoCommand = serde_json::from_str(&raw).ok()?;
+    let (name, args) = launch.argv.split_first()?;
+    (name == "cargo" && report_argv(args.iter().map(OsStr::new))? == launch.argv).then_some(launch)
 }
 
 /// Environment variable kache's Cargo shim sets on the Cargo it runs. The
@@ -174,10 +252,19 @@ fn check_cargo_shim_depth(above: u32, cargo: &Path) -> Result<()> {
     )
 }
 
+/// Both the shim and the explicit proxy can be reached through another
+/// Cargo launcher. Count every child, including Cargo discovery probes.
+fn cargo_child_depth(env: &crate::invocation::InvocationEnv, cargo: &Path) -> Result<String> {
+    let above = cargo_shims_above(env.var_os(CARGO_SHIM_DEPTH_ENV).as_deref());
+    check_cargo_shim_depth(above, cargo)?;
+    Ok(next_cargo_shim_depth(above))
+}
+
 fn run_with_source(cargo_args: Vec<OsString>) -> Result<()> {
     let cwd = std::env::current_dir().context("resolving the Cargo working directory")?;
     let cargo = real_cargo_program(false)?;
     let env = crate::invocation::InvocationEnv::capture();
+    let depth = cargo_child_depth(&env, &cargo)?;
     let config = crate::config::Config::load_for(&env)?;
     let check_target = check_targets::plan(&cwd, &cargo_args, &cargo, &config, &env);
 
@@ -243,37 +330,39 @@ fn run_with_source(cargo_args: Vec<OsString>) -> Result<()> {
     }
 
     let overrides = cargo_overrides(rustflags.as_deref(), isolate_build_dir, || {
-        cargo_version(&cargo, &cargo_args, &cwd)
+        cargo_version(&cargo, &cargo_args, &cwd, &depth)
     });
     let mut command = Command::new(&cargo);
+    record_launch(&mut command, &cargo_args, Some(&cwd));
     command
+        .env(CARGO_SHIM_DEPTH_ENV, depth)
         .args(cargo_invocation_args(&cargo_args, &overrides.config))
         .current_dir(&cwd);
     if let Some(flags) = &overrides.encoded_rustflags {
         command.env("CARGO_ENCODED_RUSTFLAGS", flags);
     }
 
+    // Applying a separate check target can create and tag the directory.
+    // Take the lease before that first write as well as before Cargo starts.
+    let scope = lease_scope::of(&cwd, &cargo_args, &env, check_target.is_some());
+    let what = cargo_command_label(command.get_args());
+    let lease = crate::target_use::shared_for(&config.cache_dir, &scope, &what, command.get_args())
+        .context("protecting target directories while Cargo runs")?;
     if let Some(plan) = check_target {
         check_targets::apply(&mut command, plan);
     }
     crate::target_seed::configure_cargo_seed(
         &mut command,
         &cargo_args,
+        &what,
+        &env,
         overrides
             .config
             .iter()
             .any(|value| value == WORKTREE_BUILD_DIR_CONFIG),
     );
 
-    run_cargo_with_target_protection(command, &cargo)
-}
-
-fn run_cargo_with_target_protection(command: Command, cargo: &Path) -> Result<()> {
-    let config = crate::config::Config::load().context("loading the cache configuration")?;
-    let what = cargo_command_label(command.get_args());
-    let target_use = crate::target_use::shared_for(&config.cache_dir, &what, command.get_args())
-        .context("protecting target directories while Cargo runs")?;
-    run_cargo_and_exit(command, cargo, target_use, &config)
+    run_cargo_and_exit(command, &cargo, lease, &config)
 }
 
 /// Run Cargo under `lease`, then exit as Cargo did. Exiting runs no
@@ -294,7 +383,10 @@ fn cargo_command_label<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> String 
     let mut subcommand = None;
     while let Some(arg) = args.next() {
         // Cargo's global options that take a separate value.
-        if matches!(&*arg, "--config" | "-Z" | "-C" | "--color" | "--explain") {
+        if matches!(
+            &*arg,
+            "--config" | "-Z" | "-C" | "--color" | "--explain" | "--manifest-path"
+        ) {
             args.next();
         } else if !arg.starts_with('-') && !arg.starts_with('+') {
             subcommand = Some(arg);
@@ -828,9 +920,15 @@ fn cargo_at_least(version: Option<CargoVersion>, minimum: CargoVersion) -> bool 
 
 /// Ask the Cargo that will run the build for its version, through the same
 /// launcher and toolchain selector.
-fn cargo_version(cargo: &Path, cargo_args: &[OsString], cwd: &Path) -> Option<CargoVersion> {
+fn cargo_version(
+    cargo: &Path,
+    cargo_args: &[OsString],
+    cwd: &Path,
+    depth: &str,
+) -> Option<CargoVersion> {
     let (selector, _) = split_toolchain_selector(cargo_args);
     let output = Command::new(cargo)
+        .env(CARGO_SHIM_DEPTH_ENV, depth)
         .args(selector)
         .arg("-V")
         .current_dir(cwd)
@@ -944,7 +1042,7 @@ fn cargo_config_candidates(cwd: &Path, cargo_home: &Path) -> Vec<(PathBuf, bool)
         candidates.push((path, true));
     }
 
-    let mut ancestors: Vec<&Path> = cwd.ancestors().collect();
+    let mut ancestors: Vec<&Path> = crate::cargo_layout::config_ancestors(cwd).collect();
     ancestors.reverse();
     for ancestor in ancestors {
         let Some(path) = selected_config(&ancestor.join(".cargo")) else {
@@ -1157,6 +1255,179 @@ mod tests {
                     Some("compiler-artifact" | "build-finished" | "compiler-message")
                 )
             })
+    }
+
+    #[test]
+    fn launch_metadata_retains_only_known_cargo_arguments() {
+        let recorded = |args: &[&str]| report_argv(args.iter().map(OsStr::new));
+        assert_eq!(
+            recorded(&[
+                "+stable",
+                "--config",
+                "token=secret",
+                "clippy",
+                "--workspace",
+                "--",
+                "--release"
+            ])
+            .unwrap(),
+            ["cargo", "clippy", "--workspace"]
+        );
+        assert_eq!(
+            recorded(&["build", "--release", "--config=secret", "--locked"]).unwrap(),
+            ["cargo", "build", "--release"]
+        );
+        assert_eq!(
+            recorded(&["test", "secret", "--workspace"]).unwrap(),
+            ["cargo", "test"]
+        );
+        assert_eq!(
+            recorded(&["install", "--token", "secret"]).unwrap(),
+            ["cargo", "install"]
+        );
+        assert!(recorded(&["--config", "build"]).is_none());
+        assert!(recorded(&["unknown-alias", "test"]).is_none());
+    }
+
+    #[test]
+    fn cargo_launch_recognizes_build_after_global_options() {
+        for option in [
+            "--locked",
+            "--offline",
+            "--frozen",
+            "-v",
+            "--verbose",
+            "-q",
+            "--quiet",
+            "+stable",
+            "--config=net.offline=true",
+            "--color=never",
+        ] {
+            let args = [option, "build", "--workspace"];
+            assert_eq!(
+                report_argv(args.into_iter().map(OsStr::new)).unwrap(),
+                ["cargo", "build", "--workspace"],
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_launch_accepts_only_sanitized_recorded_arguments() {
+        for (argv, valid) in [
+            (vec!["cargo", "test", "--no-run"], true),
+            (vec!["other", "test", "--no-run"], false),
+            (vec!["cargo", "test", "--", "private-value"], false),
+        ] {
+            let raw = serde_json::json!({
+                "argv": argv,
+                "cwd": "/workspace",
+                "launcher_pid": 123,
+                "started_at": "2026-01-01T00:00:00Z"
+            });
+            let env = crate::invocation::InvocationEnv::from_parts(
+                [(CARGO_COMMAND_ENV, raw.to_string())],
+                None,
+                None,
+                std::env::temp_dir(),
+            );
+            assert_eq!(recorded_command(&env).is_some(), valid, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_seed_policy_follows_the_subcommand() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let configure = |args: &[&str], vars: &[(&str, &str)], isolated| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                vars.iter().copied(),
+                Some(root.into()),
+                Some(root.into()),
+                root.into(),
+            );
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let label = cargo_command_label(args.iter().map(OsString::as_os_str));
+            let mut command = Command::new("cargo");
+            crate::target_seed::configure_cargo_seed(&mut command, &args, &label, &env, isolated);
+            let setting = |key: &str| {
+                command
+                    .get_envs()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.map(OsStr::to_owned))
+            };
+            (
+                setting("KACHE_CARGO_SEED_TARGET_DIR"),
+                setting("CARGO_CACHE_RUSTC_INFO"),
+            )
+        };
+        let skip = Some(Some(OsString::new()));
+        let uncached = Some(Some(OsString::from("0")));
+        for name in [
+            "metadata",
+            "tree",
+            "fetch",
+            "update",
+            "generate-lockfile",
+            "add",
+            "remove",
+            "search",
+            "clean",
+            "locate-project",
+            "pkgid",
+        ] {
+            assert_eq!(
+                configure(&[name], &[], false),
+                (skip.clone(), uncached.clone()),
+                "{name}"
+            );
+        }
+        for name in [
+            "build", "check", "test", "b", "my-alias", "external", "package", "publish",
+        ] {
+            assert_eq!(
+                configure(
+                    &[name, "metadata"],
+                    &[("KACHE_CARGO_SEED_TARGET_DIR", "")],
+                    false
+                ),
+                (Some(None), None),
+                "{name}"
+            );
+        }
+        let args = [
+            "+stable",
+            "--config",
+            "x",
+            "-C",
+            "dir",
+            "--manifest-path",
+            "member/Cargo.toml",
+            "tree",
+        ];
+        assert_eq!(configure(&args, &[], false).1, uncached);
+        for value in ["0", "1", ""] {
+            assert_eq!(
+                configure(&["metadata"], &[("CARGO_CACHE_RUSTC_INFO", value)], false),
+                (skip.clone(), None)
+            );
+        }
+        let cached = root.join("dir/member/target");
+        std::fs::create_dir_all(&cached).unwrap();
+        std::fs::write(cached.join(".rustc_info.json"), "{}").unwrap();
+        assert_eq!(configure(&args, &[], false), (skip.clone(), None));
+        let vars = [("CARGO_TARGET_DIR", "dir/member/target")];
+        assert_eq!(configure(&["metadata"], &vars, false), (skip, None));
+        assert_eq!(configure(&["metadata"], &vars, true).1, uncached);
+        assert_eq!(
+            configure(
+                &["tree"],
+                &[("CARGO_BUILD_BUILD_DIR", "dir/member/target")],
+                false
+            )
+            .1,
+            None
+        );
     }
 
     #[test]

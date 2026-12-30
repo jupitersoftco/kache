@@ -1,5 +1,6 @@
 //! Import compatible local rustc state without sharing a writable session.
 
+use super::seed_origin::{SeedHome, SeedOrigin};
 use super::*;
 use std::io;
 
@@ -9,8 +10,36 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 /// `/src` has no drive, so no invocation would ever qualify there.
 const REMAP_PREFIX: &str = if cfg!(windows) { r"C:\src" } else { "/src" };
 const MAX_DONORS: usize = 256;
-const MAX_COPY_FILES: usize = 65_536;
-const MAX_COPY_BYTES: u64 = 1 << 30;
+pub(super) const MAX_COPY_FILES: usize = 65_536;
+/// A key prefix for a path operand under the unit's target directory. No
+/// argument can hold a NUL byte, so no literal operand spells it.
+const TARGET_TOKEN: &str = "\0kache-target";
+
+/// The directory a private compile reports its cwd as, which any compile that
+/// reads its metadata can then show. `None` when the caller remaps paths there
+/// itself, as plain Cargo's output would show. Also `None` for an absolute
+/// source: Cargo passes one to a package outside the workspace root, and runs
+/// it from another cwd than the private compiles.
+pub(crate) fn private_cwd(args: &RustcArgs) -> Option<&'static str> {
+    let runs_at_root = args.source_file.as_deref().is_some_and(Path::is_relative);
+    let remaps_cwd = args
+        .unstable_flags
+        .iter()
+        .any(|flag| flag.starts_with("remap-cwd-prefix="));
+    let prefix = Path::new(REMAP_PREFIX);
+    let remaps_there = args.remap_path_prefixes.iter().any(|remap| {
+        remap
+            .rsplit_once('=')
+            .map(|(_, to)| Path::new(to))
+            .is_some_and(|to| to.has_root() && (to.starts_with(prefix) || prefix.starts_with(to)))
+    });
+    (runs_at_root && !remaps_cwd && !remaps_there).then_some(REMAP_PREFIX)
+}
+
+/// Whether `text`, plain or JSON, may show a path under [`REMAP_PREFIX`].
+pub(crate) fn may_show_private_cwd(text: &str) -> bool {
+    text.contains(if cfg!(windows) { r"\src" } else { "/src/" })
+}
 
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
@@ -21,9 +50,10 @@ impl Lease {
         args: &RustcArgs,
         donor_profile: Option<&Path>,
         enabled: bool,
+        max_bytes: u64,
     ) -> Vec<String> {
         let donors: Vec<_> = donor_profile.into_iter().map(Path::to_path_buf).collect();
-        self.worktree_compiler_args_from(args, &donors, enabled)
+        self.worktree_compiler_args_from(args, &donors, enabled, max_bytes)
     }
 
     pub(crate) fn worktree_compiler_args_from(
@@ -31,13 +61,18 @@ impl Lease {
         args: &RustcArgs,
         donor_profiles: &[PathBuf],
         enabled: bool,
+        max_bytes: u64,
     ) -> Vec<String> {
         self.worktree_seed_key = None;
         // An import stays this lease's, through a later preparation that
         // finds the state already there.
         self.worktree_bootstrap = false;
         let isolated = self.compiler_args(args);
-        if !enabled || args.inner_rustc.is_some() || path_exists(&self.bootstrap_env_marker()) {
+        // Clippy is the one wrapper whose inputs beyond its arguments are known.
+        if !enabled
+            || (args.inner_rustc.is_some() && !args.is_clippy_chain())
+            || path_exists(&self.bootstrap_env_marker())
+        {
             return isolated;
         }
         let Some(cwd) = args.invocation_env().cwd().map(Path::to_owned) else {
@@ -50,14 +85,34 @@ impl Lease {
             .unstable_flags
             .iter()
             .find_map(|flag| flag.strip_prefix("remap-cwd-prefix="));
+        // Coverage maps and trybuild snapshots name real paths, so such a
+        // compile gets no cwd remap it did not ask for.
+        if prefix.is_none() && args.skip_path_remap() {
+            return isolated;
+        }
         let mut candidate = isolated.clone();
         if prefix.is_none() {
             candidate.push(format!("-Zremap-cwd-prefix={REMAP_PREFIX}"));
         }
         let prefix = prefix.unwrap_or(REMAP_PREFIX);
-        let Some(mut normalized) = portable_args(&candidate, args.source_file.as_deref(), &cwd)
+        let Some(mut normalized) =
+            portable_args(&candidate, args.source_file.as_deref(), &cwd, None)
         else {
             return isolated;
+        };
+        // The target directory can have another name in every checkout
+        // (`target/b`), or lie outside it (`build.build-dir`). Key its
+        // operands relative to it; rustc still receives them as they are.
+        let target = args.target_dir();
+        let mut keyed = if let Some(anchor) = seed_target_anchor(target.as_deref(), &cwd) {
+            let Some(values) =
+                portable_args(&candidate, args.source_file.as_deref(), &cwd, Some(anchor))
+            else {
+                return isolated;
+            };
+            Some(values)
+        } else {
+            None
         };
         // A mismatched invocation had incremental stripped by compiler_args.
         if strip_incremental_refs(&normalized).len() == normalized.len() {
@@ -94,27 +149,57 @@ impl Lease {
         if inject_bootstrap {
             // Bootstrap permits cwd remapping, not unstable source features.
             normalized.push("-Zallow-features=".into());
+            if let Some(values) = &mut keyed {
+                values.push("-Zallow-features=".into());
+            }
         }
-        let Some(identity) =
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
+        let compiler = args.inner_rustc.as_deref().unwrap_or(&args.rustc);
+        let Some(mut identity) =
+            crate::cache_key::rustc_version_text_for(compiler, args.invocation_env())
                 .filter(|text| !text.is_empty())
         else {
             return isolated;
         };
+        if args.is_clippy_chain() {
+            let Ok(clippy) =
+                crate::cache_key::clippy_seed_identity(&args.rustc, args.invocation_env())
+            else {
+                return isolated;
+            };
+            identity.push('\0');
+            identity.push_str(&clippy);
+        }
         let key = portable_key(
             args,
-            &normalized,
+            keyed.as_deref().unwrap_or(&normalized),
             &self.unit.policy_guard,
             bootstrap,
             &identity,
         );
         if empty_directory(&self.unit.rustc_dir) {
+            // Keep the original eight full profiles’ worth of directory entries
+            // across all profiles, even when most directories are sparse.
+            let mut remaining = 0..2048;
+            let mut imported = false;
             for donor_profile in donor_profiles {
-                if import(&self.unit, donor_profile, &key) {
-                    tracing::debug!(donor = %donor_profile.display(), "imported worktree incremental seed");
-                    self.worktree_seed_donor = Some(donor_profile.clone());
+                if remaining.is_empty() {
                     break;
                 }
+                if import_with_budget(&self.unit, donor_profile, &key, max_bytes, &mut remaining) {
+                    tracing::debug!(donor = %donor_profile.display(), "imported worktree incremental seed");
+                    self.worktree_seed_donor = Some(donor_profile.clone());
+                    imported = true;
+                    break;
+                }
+            }
+            // The seed store is the last resort, looked up by key outside the
+            // checkout scan's budget: a checkout donor is fresher.
+            if !imported
+                && let Some(store) = self.seed_store.as_ref().filter(|store| store.reads())
+                && super::seed_store::import(&self.unit, store, &key, max_bytes)
+            {
+                tracing::debug!(donor = %store.profile().display(), "imported incremental seed from the cache directory");
+                self.worktree_seed_donor = Some(store.profile().to_path_buf());
             }
         }
         self.worktree_seed_key = Some(key);
@@ -156,6 +241,7 @@ impl Lease {
         marker.write_all(b"source reads RUSTC_BOOTSTRAP\n").is_ok()
             && marker.persist(self.bootstrap_env_marker()).is_ok()
             && remove_path_safely(&self.unit.rustc_dir)
+            && SeedOrigin::forget(&self.unit)
             && ensure_real_directory(&self.unit.rustc_dir)
     }
 }
@@ -222,8 +308,45 @@ fn portable_key(
     hasher.finalize().to_hex().to_string()
 }
 
-fn relative(value: &str, cwd: &Path) -> Option<String> {
+/// The target directory whose operands a seed key may name relative to it:
+/// absolute, without `..`, never a filesystem root, and never `cwd` or an
+/// ancestor of it. A target inside `cwd` such as `target/b` is anchored too
+/// so it matches a donor or receiver using `target/`.
+fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Path> {
+    target.filter(|target| {
+        target.is_absolute()
+            && target.parent().is_some()
+            && !target
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            && !cwd.starts_with(target)
+    })
+}
+
+/// The spelling of a path operand in a seed key: relative to `target` under
+/// [`TARGET_TOKEN`], else relative to `cwd`, else as it is. A path that climbs
+/// with `..` may leave the target directory, so it never gets the token. Under
+/// a target inside `cwd` it is spelled relative to `cwd`, which names the same
+/// place in every checkout and holds no NUL byte to be taken for the token.
+/// Under one outside, it has no portable spelling: `None` declines the seed.
+fn relative(value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     let path = Path::new(value);
+    if let Some(target) = target {
+        let inner = target.strip_prefix(cwd).ok();
+        let tail = path
+            .strip_prefix(target)
+            .ok()
+            .or_else(|| path.strip_prefix(inner?).ok());
+        if let Some(tail) = tail {
+            let climbs = tail
+                .components()
+                .any(|part| part == std::path::Component::ParentDir);
+            if !climbs {
+                return Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?));
+            }
+            inner?;
+        }
+    }
     match path.strip_prefix(cwd) {
         Ok(tail) if !tail.as_os_str().is_empty() => Some(tail.to_str()?.to_owned()),
         Ok(_) => Some(".".into()),
@@ -231,21 +354,43 @@ fn relative(value: &str, cwd: &Path) -> Option<String> {
     }
 }
 
-fn path_operand(flag: &str, value: &str, cwd: &Path) -> Option<String> {
+fn path_operand(flag: &str, value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     if matches!(flag, "--extern" | "-L") {
         if let Some((name, path)) = value.split_once('=') {
-            return Some(format!("{name}={}", relative(path, cwd)?));
+            return Some(format!("{name}={}", relative(path, cwd, target)?));
         }
         if flag == "--extern" {
             return Some(value.into());
         }
     }
-    relative(value, cwd)
+    relative(value, cwd, target)
+}
+
+/// A lint attached to its short flag, `-Adead_code` or `-Wclippy::all`.
+/// Only a lint name: a value that could be a path or another option is left
+/// to decline the seed.
+fn attached_lint(arg: &str) -> bool {
+    let Some(lint) = ["-A", "-W", "-D", "-F"]
+        .into_iter()
+        .find_map(|flag| arg.strip_prefix(flag))
+    else {
+        return false;
+    };
+    !lint.is_empty()
+        && lint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
 }
 
 /// An allowlist prevents treating a cfg string or an unknown flag's operand
-/// as a filesystem path. Unmodeled flags decline portable seeding.
-fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<Vec<String>> {
+/// as a filesystem path. Unmodeled flags decline portable seeding. With
+/// `target`, a path operand under it is spelled relative to it, for the key.
+fn portable_args(
+    args: &[String],
+    source: Option<&Path>,
+    cwd: &Path,
+    target: Option<&Path>,
+) -> Option<Vec<String>> {
     let source = source?;
     // Absolute and relative source operands produce different file!() values
     // even with remap-cwd-prefix. Keep that caller-visible choice intact.
@@ -263,7 +408,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
         if matches!(flag, "--out-dir" | "-o" | "--extern" | "-L") {
             let value = attached.or_else(|| iter.next().map(String::as_str))?;
-            let rewritten = path_operand(flag, value, cwd)?;
+            let rewritten = path_operand(flag, value, cwd, target)?;
             if attached.is_some() {
                 result.push(format!("{flag}={rewritten}"));
             } else {
@@ -293,7 +438,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
         } else if arg.starts_with("-C") || arg.starts_with("--codegen=") {
             result.push(arg.clone());
         } else if let Some(value) = arg.strip_prefix("-L").filter(|value| !value.is_empty()) {
-            result.push(format!("-L{}", path_operand("-L", value, cwd)?));
+            result.push(format!("-L{}", path_operand("-L", value, cwd, target)?));
         } else if matches!(
             flag,
             "--crate-name"
@@ -324,7 +469,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
             if attached.is_none() {
                 result.push(iter.next()?.clone());
             }
-        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") {
+        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") || attached_lint(arg) {
             result.push(arg.clone());
         } else if !arg.starts_with('-') && arg == source && !saw_source {
             result.push(arg.clone());
@@ -337,7 +482,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
 }
 
 /// Whether `profile` is its own canonical path: no symlinked ancestor.
-fn canonical_spelling(profile: &Path) -> bool {
+pub(super) fn canonical_spelling(profile: &Path) -> bool {
     fs::canonicalize(profile).is_ok_and(|canonical| same_spelling(&canonical, profile))
 }
 
@@ -357,7 +502,18 @@ pub(super) fn empty_directory(path: &Path) -> bool {
     real_directory(path) && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
+#[cfg(test)]
+pub(super) fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) -> bool {
+    import_with_budget(receiver, profile, key, max_bytes, &mut (0..MAX_DONORS))
+}
+
+fn import_with_budget(
+    receiver: &AdaptiveUnit,
+    profile: &Path,
+    key: &str,
+    max_bytes: u64,
+    remaining: &mut std::ops::Range<usize>,
+) -> bool {
     // Require canonical input to exclude symlinked ancestors in a supplied
     // donor path. No directories or locks are created in the donor tree.
     if !safe_absolute_path(profile) || !canonical_spelling(profile) {
@@ -370,7 +526,10 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
     let Ok(entries) = fs::read_dir(root) else {
         return false;
     };
-    for entry in entries.take(MAX_DONORS).flatten() {
+    for (entry, _) in entries.take(MAX_DONORS).zip(remaining) {
+        let Ok(entry) = entry else {
+            continue;
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -378,6 +537,11 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
             || !real_directory(&entry.path())
             || entry.path() == receiver.unit_dir
         {
+            continue;
+        }
+        // Match the key before touching the donor's lock: most units in a
+        // build directory belong to other crates or flags.
+        if !holds_seed_key(&entry.path(), key) {
             continue;
         }
         let donor = AdaptiveUnit {
@@ -404,17 +568,16 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
         else {
             continue;
         };
-        if file.try_lock().is_err() {
+        if file.try_lock_shared().is_err() {
             continue;
         }
         let _lock = UnitLock(file);
-        let marker = donor.unit_dir.join(MARKER);
-        if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
-            || fs::read_to_string(marker).ok().as_deref() != Some(key)
-            || !match donor.load_state() {
-                LoadedState::Missing => true,
-                LoadedState::Valid(state) => !state.in_flight,
-                LoadedState::Corrupt | LoadedState::Unavailable => false,
+        // Again under the lock: the owner may have replaced it since.
+        if !holds_seed_key(&donor.unit_dir, key)
+            || match donor.load_state() {
+                LoadedState::Missing => false,
+                LoadedState::Valid(state) => state.in_flight,
+                LoadedState::Corrupt | LoadedState::Unavailable => true,
             }
             || !real_directory(&donor.rustc_dir)
         {
@@ -428,7 +591,7 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
         };
         let mut budget = CopyBudget {
             files: MAX_COPY_FILES,
-            bytes: MAX_COPY_BYTES,
+            bytes: max_bytes,
         };
         if copy_tree(&donor.rustc_dir, stage.path(), &mut budget, 0).is_err()
             || empty_directory(stage.path())
@@ -437,16 +600,25 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
         }
         // The receiver's unit lock has been held since before this method.
         // Rename replaces only its empty graph, never partially imports one.
-        if fs::rename(stage.path(), &receiver.rustc_dir).is_ok() {
+        if SeedOrigin::of(SeedHome::Checkout, &donor.unit_dir, key)
+            .is_some_and(|origin| origin.install(receiver, stage.path()))
+        {
             return true;
         }
     }
     false
 }
 
-struct CopyBudget {
-    files: usize,
-    bytes: u64,
+/// Whether a unit directory published `key` as its seed marker.
+pub(super) fn holds_seed_key(unit_dir: &Path, key: &str) -> bool {
+    let marker = unit_dir.join(MARKER);
+    fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
+        && fs::read_to_string(marker).ok().as_deref() == Some(key)
+}
+
+pub(super) struct CopyBudget {
+    pub(super) files: usize,
+    pub(super) bytes: u64,
 }
 
 fn finalized_session(path: &Path, depth: usize) -> bool {
@@ -487,7 +659,50 @@ fn newest_session(entries: &[fs::DirEntry], depth: usize) -> Option<u64> {
     newest
 }
 
-fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) -> io::Result<()> {
+/// Move a staged graph onto the receiver's empty graph directory. A
+/// directory that is not empty is never replaced.
+pub(super) fn replace_empty_dir(stage: &Path, dest: &Path) -> bool {
+    // Windows can refuse to rename onto an existing directory. Elsewhere the
+    // rename replaces it in one step.
+    replace_empty_dir_with(stage, dest, cfg!(windows))
+}
+
+/// With `remove_first`, the empty directory is removed before the rename and
+/// recreated if the rename fails.
+fn replace_empty_dir_with(stage: &Path, dest: &Path, remove_first: bool) -> bool {
+    let removed = remove_first && fs::remove_dir(dest).is_ok();
+    if fs::rename(stage, dest).is_ok() {
+        return true;
+    }
+    if removed {
+        let _ = fs::create_dir(dest);
+    }
+    false
+}
+
+/// Copy the files an import or a publish keeps from `source` into `dest`,
+/// within `budget`.
+pub(super) fn copy_tree(
+    source: &Path,
+    dest: &Path,
+    budget: &mut CopyBudget,
+    depth: usize,
+) -> io::Result<()> {
+    walk_tree(source, Some(dest), budget, depth)
+}
+
+/// Charge `budget` for what [`copy_tree`] would copy from `source`, without
+/// copying it.
+pub(super) fn measure_tree(source: &Path, budget: &mut CopyBudget) -> io::Result<()> {
+    walk_tree(source, None, budget, 0)
+}
+
+fn walk_tree(
+    source: &Path,
+    dest: Option<&Path>,
+    budget: &mut CopyBudget,
+    depth: usize,
+) -> io::Result<()> {
     if depth > 8 {
         return Err(io::Error::other("incremental tree too deep"));
     }
@@ -505,7 +720,7 @@ fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) 
             .files
             .checked_sub(1)
             .ok_or_else(|| io::Error::other("too many incremental files"))?;
-        let target = dest.join(name);
+        let target = dest.map(|dest| dest.join(name));
         if meta.is_dir() {
             if let Some(newest) = newest
                 && session_timestamp(&entry.path(), depth + 1)
@@ -513,13 +728,18 @@ fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) 
             {
                 continue;
             }
-            fs::create_dir(&target)?;
-            copy_tree(&entry.path(), &target, budget, depth + 1)?;
+            if let Some(target) = &target {
+                fs::create_dir(target)?;
+            }
+            walk_tree(&entry.path(), target.as_deref(), budget, depth + 1)?;
         } else if meta.is_file() {
             budget.bytes = budget
                 .bytes
                 .checked_sub(meta.len())
                 .ok_or_else(|| io::Error::other("incremental state too large"))?;
+            let Some(target) = target else {
+                continue;
+            };
             let path = entry.path();
             // Codegen can rewrite inherited ThinLTO bitcode in place. Share
             // filesystem blocks where possible, never the donor's inode.
@@ -549,12 +769,135 @@ mod tests {
     use super::*;
 
     const VIRTUAL_PREFIX: &str = REMAP_PREFIX;
+    const SEED_BUDGET: u64 = 1 << 30;
 
     /// The remap target names an absolute path on the host, or no Windows
     /// invocation qualifies for a seed (`/src` has no drive there).
     #[test]
     fn the_remap_prefix_is_absolute_on_this_host() {
         assert!(Path::new(REMAP_PREFIX).is_absolute(), "{REMAP_PREFIX}");
+    }
+
+    #[test]
+    fn measuring_charges_what_a_copy_would_without_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("rustc");
+        for (session, bytes) in [
+            ("s-1-aaa-old", &b"old"[..]),
+            ("s-2-bbb-new", &b"newest"[..]),
+        ] {
+            let dir = source.join("crate").join(session);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("dep-graph.bin"), bytes).unwrap();
+        }
+        let budget = || CopyBudget {
+            files: MAX_COPY_FILES,
+            bytes: 100,
+        };
+        let mut measured = budget();
+        measure_tree(&source, &mut measured).unwrap();
+        let dest = temp.path().join("copy");
+        fs::create_dir(&dest).unwrap();
+        let mut copied = budget();
+        copy_tree(&source, &dest, &mut copied, 0).unwrap();
+        assert_eq!(measured.bytes, 94, "only the newest session");
+        assert_eq!(
+            (measured.bytes, measured.files),
+            (copied.bytes, copied.files)
+        );
+        let mut small = CopyBudget {
+            files: MAX_COPY_FILES,
+            bytes: 5,
+        };
+        assert!(measure_tree(&source, &mut small).is_err());
+        fs::create_dir(source.join("crate/s-3-ccc-working")).unwrap();
+        assert!(measure_tree(&source, &mut budget()).is_err());
+    }
+
+    #[test]
+    fn only_an_empty_graph_directory_is_replaced() {
+        for remove_first in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let stage = temp.path().join("stage");
+            let dest = temp.path().join("rustc");
+            let staged = || {
+                fs::create_dir_all(&stage).unwrap();
+                fs::write(stage.join("graph"), b"seed").unwrap();
+            };
+            let replace = |stage: &Path| replace_empty_dir_with(stage, &dest, remove_first);
+
+            staged();
+            fs::create_dir(&dest).unwrap();
+            assert!(replace(&stage), "{remove_first}");
+            assert_eq!(fs::read(dest.join("graph")).unwrap(), b"seed");
+            assert!(!stage.exists());
+
+            staged();
+            assert!(!replace(&stage), "a graph already there");
+            assert_eq!(fs::read(dest.join("graph")).unwrap(), b"seed");
+            assert!(stage.join("graph").exists());
+
+            fs::remove_dir_all(&dest).unwrap();
+            assert!(replace(&stage), "no graph directory yet");
+
+            fs::remove_dir_all(&dest).unwrap();
+            fs::create_dir(&dest).unwrap();
+            let past = filetime::FileTime::from_unix_time(1_000_000, 0);
+            filetime::set_file_mtime(&dest, past).unwrap();
+            assert!(!replace(&temp.path().join("missing")));
+            assert!(dest.is_dir(), "the empty graph directory stays");
+            // Without removal first, the directory is never recreated.
+            let mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&dest).unwrap());
+            assert_eq!(mtime == past, !remove_first);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("graph"), b"seed").unwrap();
+        fs::create_dir(temp.path().join("rustc")).unwrap();
+        assert!(replace_empty_dir(&stage, &temp.path().join("rustc")));
+    }
+
+    #[test]
+    fn a_caller_that_remaps_paths_itself_keeps_them() {
+        let private = |source: &str, flag: &str| {
+            let argv = ["rustc", source, flag].map(str::to_string);
+            private_cwd(&RustcArgs::parse(&argv).unwrap())
+        };
+        let prefix = Path::new(REMAP_PREFIX);
+        let below = prefix.join("app");
+        let root = prefix.ancestors().last().unwrap();
+        for (to, kept) in [
+            (prefix, true),
+            (below.as_path(), true),
+            (root, true),
+            (Path::new("/elsewhere"), false),
+            (Path::new("src"), false),
+            (Path::new(""), false),
+        ] {
+            let flag = format!("--remap-path-prefix=/work={}", to.display());
+            let expected = (!kept).then_some(REMAP_PREFIX);
+            assert_eq!(private("src/lib.rs", &flag), expected, "{flag}");
+        }
+        for (flag, expected) in [
+            ("-Zremap-cwd-prefix=/other", None),
+            ("-Zincremental-info", Some(REMAP_PREFIX)),
+        ] {
+            assert_eq!(private("src/lib.rs", flag), expected, "{flag}");
+        }
+        let absolute = prefix.join("lib.rs");
+        assert_eq!(private(absolute.to_str().unwrap(), "--test"), None);
+        assert_eq!(private("src/lib.rs", "--test"), Some(REMAP_PREFIX));
+    }
+
+    #[test]
+    fn a_private_path_is_noticed_in_plain_and_json_text() {
+        let path = Path::new(REMAP_PREFIX).join("gen.rs");
+        let path = path.to_str().unwrap();
+        assert!(may_show_private_cwd(&format!(" --> {path}:1:2")));
+        assert!(may_show_private_cwd(&serde_json::json!(path).to_string()));
+        assert!(!may_show_private_cwd(" --> src/lib.rs:1:2"));
     }
 
     /// A donor profile is accepted under its own canonical spelling; on
@@ -741,7 +1084,7 @@ mod tests {
             linker.clone(),
             remap.clone(),
         ];
-        let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd).unwrap();
+        let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd, None).unwrap();
         let relative = PathBuf::from("target").join("debug").join("deps");
         assert_eq!(
             normalized,
@@ -764,15 +1107,15 @@ mod tests {
             "--future-path-option={}",
             cwd.join("input").display()
         ));
-        assert!(portable_args(&unsupported, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(&unsupported, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
         let without_remap = &args[..args.len() - 1];
-        assert!(portable_args(without_remap, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(without_remap, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
         let mut twice = args.to_vec();
         twice.extend([
             "-Z".into(),
             format!("remap-cwd-prefix={}", cwd.join("other").display()),
         ]);
-        assert!(portable_args(&twice, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(&twice, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
     }
 
     #[test]
@@ -781,7 +1124,7 @@ mod tests {
         let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
         let args = vec!["src/lib.rs".into(), remap.clone()];
         assert_eq!(
-            portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path()),
+            portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None),
             Some(args.clone())
         );
         for invalid in [
@@ -790,7 +1133,7 @@ mod tests {
             vec![remap.clone()],
         ] {
             assert!(
-                portable_args(&invalid, Some(Path::new("src/lib.rs")), cwd.path()).is_none(),
+                portable_args(&invalid, Some(Path::new("src/lib.rs")), cwd.path(), None).is_none(),
                 "{invalid:?}"
             );
         }
@@ -798,7 +1141,8 @@ mod tests {
             portable_args(
                 &["-source.rs".into(), remap],
                 Some(Path::new("-source.rs")),
-                cwd.path()
+                cwd.path(),
+                None
             )
             .is_none()
         );
@@ -820,17 +1164,242 @@ mod tests {
                 args.extend(lint);
                 args.push(remap.clone());
                 assert_eq!(
-                    portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path()),
+                    portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None),
                     Some(args.clone()),
                     "{args:?}"
                 );
             }
             let dangling = vec!["src/lib.rs".into(), remap.clone(), flag.to_string()];
             assert!(
-                portable_args(&dangling, Some(Path::new("src/lib.rs")), cwd.path()).is_none(),
+                portable_args(&dangling, Some(Path::new("src/lib.rs")), cwd.path(), None).is_none(),
                 "{dangling:?}"
             );
         }
+    }
+
+    /// Cargo can attach a lint to its short flag (`-Adead_code_pub_in_binary`).
+    #[test]
+    fn short_lint_flags_seed_attached_and_only_with_a_lint_name() {
+        let cwd = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let portable = |flag: &str| {
+            let args: Vec<String> = vec!["src/lib.rs".into(), flag.into(), remap.clone()];
+            let result = portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None);
+            assert!(result.as_ref().is_none_or(|result| *result == args));
+            result.is_some()
+        };
+        for flag in ["-A", "-W", "-D", "-F"] {
+            for lint in ["dead_code", "rust-2018-idioms", "clippy::all", "Warnings"] {
+                assert!(portable(&format!("{flag}{lint}")), "{flag}{lint}");
+            }
+            for other in ["/work/lints.toml", "a=b", "a,b", "a.b", "C:\\lints", "a b"] {
+                assert!(!portable(&format!("{flag}{other}")), "{flag}{other}");
+            }
+        }
+        assert!(!portable("-Xdead_code"));
+        assert!(!portable("-dead_code"));
+    }
+
+    #[test]
+    fn target_anchor_accepts_inner_and_outside_targets_and_refuses_cwd() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let work = Path::new(root).join("work").join("one");
+        let outside = Path::new(root).join("build").join("one");
+        let default_inner = work.join("target");
+        let nested_inner = default_inner.join("b");
+        for accepted in [&outside, &default_inner, &nested_inner] {
+            assert_eq!(
+                seed_target_anchor(Some(accepted), &work),
+                Some(accepted.as_path()),
+                "{accepted:?}"
+            );
+        }
+        for refused in [
+            work.clone(),
+            Path::new(root).join("work"),
+            PathBuf::from(root),
+            PathBuf::from("build/one"),
+            outside.join("../escaped"),
+        ] {
+            assert_eq!(
+                seed_target_anchor(Some(&refused), &work),
+                None,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(seed_target_anchor(None, &work), None);
+    }
+
+    /// A non-default target inside the checkout (`target/b`) matches the
+    /// default `target/` and an outside target directory for both relative
+    /// and absolute operands.
+    #[test]
+    fn operands_under_inner_targets_share_a_seed_key_with_default_and_outside_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let source = Some(Path::new("src/lib.rs"));
+        let keyed = |checkout: &str, rel_target: Option<&str>, rlib: &str| {
+            let cwd = temp.path().join(checkout);
+            let target =
+                rel_target.map_or_else(|| temp.path().join("outside-build"), |rel| cwd.join(rel));
+            let rel_deps = rel_target.map_or_else(
+                || target.join("release").join("deps"),
+                |rel| Path::new(rel).join("release").join("deps"),
+            );
+            let abs_deps = target.join("release").join("deps");
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", rel_deps.display()),
+                "--extern".into(),
+                format!("dep={}", abs_deps.join(rlib).display()),
+                format!("-Ldependency={}", rel_deps.display()),
+                "-L".into(),
+                format!("native={}", target.display()),
+                remap.clone(),
+            ];
+            portable_args(&args, source, &cwd, Some(&target)).unwrap()
+        };
+        let default = keyed("one", Some("target"), "libdep.rlib");
+        let nested = keyed("two", Some("target/b"), "libdep.rlib");
+        let outside = keyed("three", None, "libdep.rlib");
+        assert_eq!(default, nested);
+        assert_eq!(default, outside);
+        assert_eq!(
+            nested[1],
+            format!(
+                "--out-dir={TARGET_TOKEN}/{}",
+                Path::new("release").join("deps").display()
+            )
+        );
+        // Component-wise matching does not rewrite a sibling prefix.
+        let cwd = temp.path().join("two");
+        let nested_target = cwd.join("target/b");
+        assert_eq!(
+            relative("target/build/foo.rlib", &cwd, Some(&nested_target)),
+            Some("target/build/foo.rlib".into())
+        );
+        assert_eq!(
+            relative("src/lib.rs", &cwd, Some(&nested_target)),
+            Some("src/lib.rs".into())
+        );
+    }
+
+    /// A build script can print `$OUT_DIR/../lib`. Under a target inside the
+    /// checkout such an operand keys by its place in the checkout, never as a
+    /// place under the target directory, which it may leave.
+    #[test]
+    fn a_climbing_operand_under_an_inner_target_keys_relative_to_the_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let spelled = |checkout: &str, target: &str, operand: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = cwd.join(target);
+            let absolute = cwd.join(operand);
+            let spelling = relative(operand, &cwd, Some(&target));
+            assert_eq!(
+                spelling,
+                relative(absolute.to_str().unwrap(), &cwd, Some(&target)),
+                "{operand}: relative and absolute operands agree"
+            );
+            spelling.unwrap()
+        };
+        let climbing = "target/debug/build/dep-1/out/../lib";
+        let one = spelled("one", "target", climbing);
+        assert_eq!(one, climbing);
+        assert_eq!(one, spelled("two", "target", climbing));
+        // The same place under another target directory is another place in
+        // the checkout, and so another key.
+        let nested = spelled("two", "target/b", "target/b/debug/build/dep-1/out/../lib");
+        assert_ne!(one, nested);
+        // One that leaves the target directory names what it leads to, not a
+        // directory under the target.
+        assert_eq!(
+            spelled("two", "target/b", "target/b/../lib"),
+            "target/b/../lib"
+        );
+        assert_ne!(
+            spelled("two", "target/b", "target/b/../lib"),
+            spelled("one", "target", "target/lib")
+        );
+    }
+
+    /// One climbing operand does not cost a unit its seed: it matches a
+    /// checkout with the same layout, and none whose target has another name.
+    #[test]
+    fn a_unit_with_a_climbing_search_path_still_has_a_seed_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let keyed = |checkout: &str, target: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = cwd.join(target);
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", target.join("debug/deps").display()),
+                "-L".into(),
+                format!(
+                    "native={}",
+                    target.join("debug/build/dep-1/out/../lib").display()
+                ),
+                format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}"),
+            ];
+            portable_args(&args, Some(Path::new("src/lib.rs")), &cwd, Some(&target)).unwrap()
+        };
+        let one = keyed("one", "target");
+        assert_eq!(one, keyed("two/deeper", "target"));
+        let nested = keyed("three", "target/b");
+        assert_eq!(one[1], nested[1]);
+        assert_ne!(one[3], nested[3]);
+    }
+
+    /// A build directory outside the checkout keys as the same operands in
+    /// every checkout; what rustc receives keeps the real paths.
+    #[test]
+    fn operands_under_an_outside_target_key_relative_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let keyed = |checkout: &str, build: &str, rlib: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = temp.path().join(build);
+            let deps = target.join("debug").join("deps");
+            let elsewhere = temp.path().join("elsewhere").join(rlib);
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", deps.display()),
+                "--extern".into(),
+                format!("dep={}", deps.join(rlib).display()),
+                format!("-Ldependency={}", deps.display()),
+                "-L".into(),
+                format!("native={}", target.display()),
+                "--extern".into(),
+                format!("other={}", elsewhere.display()),
+                remap.clone(),
+            ];
+            let source = Some(Path::new("src/lib.rs"));
+            let plain = portable_args(&args, source, &cwd, None).unwrap();
+            assert_eq!(plain, args, "rustc receives the real operands");
+            portable_args(&args, source, &cwd, Some(&target)).unwrap()
+        };
+        let one = keyed("one", "build-one", "libdep.rlib");
+
+        assert_eq!(
+            one[1],
+            format!(
+                "--out-dir={TARGET_TOKEN}/{}",
+                Path::new("debug").join("deps").display()
+            )
+        );
+        assert!(one[3].starts_with("dep=\0kache-target/"), "{}", one[3]);
+        assert_eq!(one[6], format!("native={TARGET_TOKEN}/"));
+        assert!(!one[8].contains(TARGET_TOKEN), "{}", one[8]);
+        let escaped = temp.path().join("build/../lib.rlib");
+        assert_eq!(
+            relative(
+                escaped.to_str().unwrap(),
+                &temp.path().join("checkout"),
+                Some(&temp.path().join("build"))
+            ),
+            None
+        );
+        assert_eq!(one, keyed("two/deeper", "x/build-two", "libdep.rlib"));
+        assert_ne!(one, keyed("two", "build-two", "libdep-other.rlib"));
     }
 
     #[test]
@@ -851,7 +1420,7 @@ mod tests {
         let mut expected = args.clone();
         expected[2] = ".".into();
         assert_eq!(
-            portable_args(&args, Some(Path::new("src/lib.rs")), cwd),
+            portable_args(&args, Some(Path::new("src/lib.rs")), cwd, None),
             Some(expected)
         );
     }
@@ -865,12 +1434,14 @@ mod tests {
             &args_a.all_args,
             args_a.source_file.as_deref(),
             &temp.path().join("one"),
+            None,
         )
         .unwrap();
         let b = portable_args(
             &args_b.all_args,
             args_b.source_file.as_deref(),
             &temp.path().join("two/deeper"),
+            None,
         )
         .unwrap();
         let key = portable_key(&args_a, &a, b"guard", None, "compiler-v1");
@@ -931,26 +1502,77 @@ mod tests {
         publish(&donor, Some(&key));
         let profile = root.join("donor/target/debug");
         assert!(
-            !import(&receiver, &profile, &key),
+            !import(&receiver, &profile, &key, SEED_BUDGET),
             "busy donor must not be copied"
         );
         assert!(donor_lease.finish(CompileOutcome::Success));
         let alias = root.join("donor-profile-alias");
         std::os::unix::fs::symlink(&profile, &alias).unwrap();
-        assert!(!import(&receiver, &alias, &key));
+        assert!(!import(&receiver, &alias, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
-        assert!(!import(&receiver, &profile, &"b".repeat(64)));
+        assert!(!import(&receiver, &profile, &"b".repeat(64), SEED_BUDGET));
         fs::create_dir(donor.rustc_dir.join("s-123-working")).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
         fs::remove_dir(donor.rustc_dir.join("s-123-working")).unwrap();
-        assert!(import(&receiver, &profile, &key));
+        let mut remaining = 0..1;
+        assert!(!import_with_budget(
+            &receiver,
+            &profile,
+            &"d".repeat(64),
+            SEED_BUDGET,
+            &mut remaining
+        ));
+        assert!(remaining.is_empty());
+        assert!(!import_with_budget(
+            &receiver,
+            &profile,
+            &key,
+            SEED_BUDGET,
+            &mut remaining
+        ));
+        let reader = File::open(&donor.lock_path).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(donor.try_immediate().is_none());
+        assert!(import(&receiver, &profile, &key, SEED_BUDGET));
         let copied = receiver
             .rustc_dir
             .join("crate/s-123-finished/dep-graph.bin");
         assert_eq!(fs::read(&copied).unwrap(), b"complete");
         fs::write(&copied, b"changed").unwrap();
         assert_eq!(fs::read(graph.join("dep-graph.bin")).unwrap(), b"complete");
+    }
+
+    /// A session larger than the configured budget is not imported, and a
+    /// budget that covers it is.
+    #[cfg(unix)]
+    #[test]
+    fn donor_import_honours_the_configured_size_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (_, donor) = fixture(&root.join("donor"));
+        let (_, receiver) = fixture(&root.join("receiver"));
+        let donor_lease = donor.try_immediate().unwrap();
+        let _receiver_lease = receiver.try_immediate().unwrap();
+        let graph = donor.rustc_dir.join("crate/s-123-finished");
+        fs::create_dir_all(&graph).unwrap();
+        fs::write(graph.join("dep-graph.bin"), b"12345678").unwrap();
+        let key = "a".repeat(64);
+        publish(&donor, Some(&key));
+        assert!(donor_lease.finish(CompileOutcome::Success));
+        let profile = root.join("donor/target/debug");
+        assert!(!import(&receiver, &profile, &key, 7));
+        assert!(empty_directory(&receiver.rustc_dir));
+        assert!(import(&receiver, &profile, &key, 8));
+        assert_eq!(
+            fs::read(
+                receiver
+                    .rustc_dir
+                    .join("crate/s-123-finished/dep-graph.bin")
+            )
+            .unwrap(),
+            b"12345678"
+        );
     }
 
     #[test]
@@ -971,7 +1593,7 @@ mod tests {
         assert_eq!(donor.unit_dir.parent(), Some(current.as_path()));
         let legacy = profile.join("incremental.kache-auto/v1");
         fs::rename(&current, &legacy).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
 
         let fresh = AdaptiveUnit::eligible(&args, b"guard").unwrap();
@@ -1008,17 +1630,17 @@ mod tests {
         fs::create_dir(&linked_profile).unwrap();
         std::os::unix::fs::symlink(profile.join(AUTO_ROOT), linked_profile.join(AUTO_ROOT))
             .unwrap();
-        assert!(!import(&receiver, &linked_profile, &key));
+        assert!(!import(&receiver, &linked_profile, &key, SEED_BUDGET));
 
         let invalid = donor.unit_dir.with_file_name("not-a-unit-digest");
         fs::rename(&donor.unit_dir, &invalid).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::rename(&invalid, &donor.unit_dir).unwrap();
 
         let saved_unit = root.join("saved-unit");
         fs::rename(&donor.unit_dir, &saved_unit).unwrap();
         std::os::unix::fs::symlink(&saved_unit, &donor.unit_dir).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&donor.unit_dir).unwrap();
         fs::rename(&saved_unit, &donor.unit_dir).unwrap();
 
@@ -1028,23 +1650,23 @@ mod tests {
         fs::rename(&marker, &saved_marker).unwrap();
         std::os::unix::fs::symlink(&target_name, &marker).unwrap();
         assert_eq!(fs::symlink_metadata(&marker).unwrap().len(), 64);
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&marker).unwrap();
         fs::rename(&saved_marker, &marker).unwrap();
 
         let abandoned = donor.try_immediate().unwrap();
         publish(&donor, Some(&key));
         drop(abandoned);
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         crate::atomic::atomic_replace_deferrable(&donor.state_path, b"invalid state", false)
             .unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&donor.state_path).unwrap();
 
         let saved_graph = donor.unit_dir.join("saved-graph");
         fs::rename(&donor.rustc_dir, &saved_graph).unwrap();
         std::os::unix::fs::symlink(&saved_graph, &donor.rustc_dir).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&donor.rustc_dir).unwrap();
         fs::rename(&saved_graph, &donor.rustc_dir).unwrap();
 
@@ -1052,17 +1674,17 @@ mod tests {
         fs::create_dir(&broken).unwrap();
         std::os::unix::fs::symlink(donor.rustc_dir.join("graph"), broken.join("linked-graph"))
             .unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
         fs::remove_dir_all(&broken).unwrap();
 
         let saved_file = donor.unit_dir.join("saved-file");
         fs::rename(donor.rustc_dir.join("graph"), &saved_file).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::rename(&saved_file, donor.rustc_dir.join("graph")).unwrap();
 
         assert!(empty_directory(&receiver.rustc_dir));
-        assert!(import(&receiver, &profile, &key));
+        assert!(import(&receiver, &profile, &key, SEED_BUDGET));
         assert_eq!(
             fs::read(receiver.rustc_dir.join("graph")).unwrap(),
             b"complete"
@@ -1110,7 +1732,7 @@ mod tests {
         let mut lease = unit.try_immediate().unwrap();
         args.all_args.push("-Copt-level=2".into());
         let profile = temp.path().join("target/debug");
-        let rewritten = lease.worktree_compiler_args(&args, Some(&profile), true);
+        let rewritten = lease.worktree_compiler_args(&args, Some(&profile), true, SEED_BUDGET);
         assert_eq!(rewritten, strip_incremental(&args.all_args));
         assert!(lease.worktree_seed_key.is_none());
         assert!(!lease.worktree_bootstrap());
@@ -1143,7 +1765,7 @@ mod tests {
             let mut lease = unit.try_immediate().unwrap();
             lease.kind = kind;
             let isolated = lease.compiler_args(&args);
-            let portable = lease.worktree_compiler_args(&args, None, true);
+            let portable = lease.worktree_compiler_args(&args, None, true, SEED_BUDGET);
             if kind == LeaseKind::Immediate {
                 assert_eq!(portable, isolated);
                 assert!(!lease.worktree_portable());
@@ -1152,6 +1774,87 @@ mod tests {
                 assert!(lease.worktree_portable());
             }
             assert!(!lease.worktree_bootstrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clippy_chain_prepares_portable_state_keyed_by_its_configuration() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _cache = crate::config::tests::set_env_for_test(
+            "KACHE_CACHE_DIR",
+            Some(temp.path().as_os_str()),
+        );
+        let conf = temp.path().join("conf");
+        fs::create_dir(&conf).unwrap();
+        let _conf =
+            crate::config::tests::set_env_for_test("CLIPPY_CONF_DIR", Some(conf.as_os_str()));
+        let rustc = temp.path().join("rustc-mock");
+        let driver = temp.path().join("clippy-driver");
+        for (path, version) in [(&rustc, "rustc test compiler"), (&driver, "clippy 0.1.98")] {
+            kache_fs::testutil::write_executable(
+                path,
+                format!("#!/bin/sh\nprintf '{version}\\n'\n"),
+            );
+        }
+        let key = |checkout: &str, config: &str| {
+            fs::write(conf.join("clippy.toml"), config).unwrap();
+            let (mut args, _) = fixture(&temp.path().join(checkout));
+            args.rustc = driver.clone();
+            args.inner_rustc = Some(rustc.clone());
+            let unit = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+            let mut lease = unit.try_immediate().unwrap();
+            let _ = lease.worktree_compiler_args(&args, None, true, SEED_BUDGET);
+            lease.worktree_seed_key.clone().expect("a portable lease")
+        };
+        let plain = key("one", "");
+        assert_eq!(plain, key("two", ""), "another checkout, same lints");
+        assert_ne!(plain, key("three", "too-many-arguments-threshold = 3\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compile_that_keeps_real_paths_gets_no_cwd_remap_of_its_own() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _cache = crate::config::tests::set_env_for_test(
+            "KACHE_CACHE_DIR",
+            Some(temp.path().as_os_str()),
+        );
+        let compiler = temp.path().join("rustc-mock");
+        kache_fs::testutil::write_executable(
+            &compiler,
+            "#!/bin/sh\nprintf 'rustc test compiler\\n'\n",
+        );
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        for (index, (coverage, own_remap, private)) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (fixture, _) = fixture(&temp.path().join(index.to_string()));
+            let mut argv = fixture.all_args.clone();
+            argv.insert(0, compiler.display().to_string());
+            if !own_remap {
+                argv.retain(|arg| arg != &remap);
+            }
+            if coverage {
+                argv.push("-Cinstrument-coverage".into());
+            }
+            let args = RustcArgs::parse(&argv).unwrap();
+            let unit = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+            let mut lease = unit.try_immediate().unwrap();
+            lease.kind = LeaseKind::Active;
+            let isolated = lease.compiler_args(&args);
+            let prepared = lease.worktree_compiler_args(&args, None, true, SEED_BUDGET);
+            let case = format!("coverage {coverage}, own remap {own_remap}");
+            assert_eq!(lease.worktree_portable(), private, "{case}");
+            assert_eq!(prepared.contains(&remap), private, "{case}");
+            assert_eq!(prepared == isolated, own_remap || !private, "{case}");
         }
     }
 
@@ -1173,7 +1876,7 @@ mod tests {
         let receiver = AdaptiveUnit::eligible(&args, b"guard").unwrap();
         let mut lease = receiver.try_immediate().unwrap();
         lease.kind = LeaseKind::Seed;
-        lease.worktree_compiler_args_from(&args, &[], true);
+        lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
         let key = lease
             .worktree_seed_key
             .clone()
@@ -1189,12 +1892,69 @@ mod tests {
         assert!(donor_lease.finish(CompileOutcome::Success));
         let profile = root.join("donor/target/debug");
         let missing = root.join("gone/target/debug");
-        lease.worktree_compiler_args_from(&args, &[missing, profile.clone()], true);
+        lease.worktree_compiler_args_from(&args, &[missing, profile.clone()], true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), Some(profile.as_path()));
 
         // Preparing the lease again imports nothing and keeps its donor.
-        lease.worktree_compiler_args_from(&args, &[], true);
+        lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), Some(profile.as_path()));
+    }
+
+    /// A receiver whose checkouts hold no seed imports the one the cache
+    /// directory keeps, and only when its lease reads the store.
+    #[cfg(unix)]
+    #[test]
+    fn a_receiver_with_no_checkout_donor_imports_the_cache_directory_seed() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let _cache =
+            crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
+        let compiler = root.join("rustc-mock");
+        kache_fs::testutil::write_executable(
+            &compiler,
+            "#!/bin/sh\nprintf 'rustc test compiler\\n'\n",
+        );
+        fs::create_dir(root.join("cache")).unwrap();
+        let store = crate::incremental_policy::seed_store_profile(&root.join("cache")).unwrap();
+
+        let (mut args, _) = fixture(&root.join("receiver"));
+        args.rustc = compiler.clone();
+        let receiver = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+        let mut lease = receiver.try_immediate().unwrap();
+        lease.kind = LeaseKind::Seed;
+        lease.keep_seed_in(store.clone(), SEED_BUDGET, true);
+        lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
+        let key = lease
+            .worktree_seed_key
+            .clone()
+            .expect("a portable invocation");
+        assert_eq!(lease.worktree_seed_donor(), None, "an empty store");
+
+        // Another checkout keeps its session in the store, at the minimum size.
+        let (_, donor) = fixture(&root.join("donor"));
+        let mut donor_lease = donor.try_immediate().unwrap();
+        donor_lease.keep_seed_in(store.clone(), SEED_BUDGET, false);
+        donor_lease.worktree_seed_key = Some(key);
+        let session = donor.rustc_dir.join("crate/s-123-finished");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("dep-graph.bin"), vec![7; 32 << 20]).unwrap();
+        assert!(donor_lease.finish(CompileOutcome::Success));
+
+        let missing = root.join("gone/target/debug");
+        lease.keep_seed_in(store.clone(), SEED_BUDGET, false);
+        lease.worktree_compiler_args_from(&args, std::slice::from_ref(&missing), true, SEED_BUDGET);
+        assert_eq!(lease.worktree_seed_donor(), None, "the store is not read");
+
+        lease.keep_seed_in(store.clone(), SEED_BUDGET, true);
+        lease.worktree_compiler_args_from(&args, &[missing], true, SEED_BUDGET);
+        assert_eq!(lease.worktree_seed_donor(), Some(store.as_path()));
+        let imported = fs::read(
+            receiver
+                .rustc_dir
+                .join("crate/s-123-finished/dep-graph.bin"),
+        );
+        assert_eq!(imported.unwrap().len(), 32 << 20);
     }
 
     #[test]
@@ -1233,7 +1993,10 @@ mod tests {
         assert!(!lease.worktree_portable());
         assert!(!lease.needs_worktree_donor());
         let isolated = lease.compiler_args(&args);
-        assert_eq!(lease.worktree_compiler_args(&args, None, true), isolated);
+        assert_eq!(
+            lease.worktree_compiler_args(&args, None, true, SEED_BUDGET),
+            isolated
+        );
         assert!(lease.bootstrap_env_marker().is_file());
     }
 

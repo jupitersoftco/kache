@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -136,7 +135,7 @@ pub struct GcRunRecord {
 impl GcRunRecord {
     fn new(source: &str, stats: &crate::store::GcStats) -> Self {
         Self {
-            ts: Utc::now().to_rfc3339(),
+            ts: kache_protocol::time::rfc3339(jiff::Timestamp::now()),
             schema: GC_RUN_RECORD_SCHEMA,
             source: source.to_string(),
             entries_evicted: stats.entries_evicted,
@@ -179,9 +178,12 @@ pub fn record_gc_run(
     stats: &crate::store::GcStats,
 ) -> Result<()> {
     // A ledger that cannot be written costs the lifetime total, not the record.
-    if let Err(e) =
-        crate::savings::record_pruned(&config.cache_dir, origin, stats.bytes_freed, Utc::now())
-    {
+    if let Err(e) = crate::savings::record_pruned(
+        &config.cache_dir,
+        origin,
+        stats.bytes_freed,
+        jiff::Timestamp::now(),
+    ) {
         tracing::debug!("gc: could not update the savings ledger: {e:#}");
     }
     write_last_gc_run(&config.cache_dir, source, stats)?;
@@ -204,7 +206,7 @@ pub(crate) fn write_last_gc_run(
     stats: &crate::store::GcStats,
 ) -> Result<()> {
     let persisted = GcStatsPersisted {
-        last_run: Utc::now().to_rfc3339(),
+        last_run: kache_protocol::time::rfc3339(jiff::Timestamp::now()),
         entries_evicted: stats.entries_evicted,
         bytes_freed: stats.bytes_freed,
         disk_bytes_reclaimed: stats.disk_bytes_reclaimed,
@@ -279,7 +281,7 @@ impl SessionRecord {
             .filter(|root| !root.is_empty())
             .map(|root| blake3::hash(root.as_bytes()).to_hex().as_str()[..16].to_string());
         Self {
-            ts: Utc::now().to_rfc3339(),
+            ts: kache_protocol::time::rfc3339(jiff::Timestamp::now()),
             schema: SESSION_RECORD_SCHEMA,
             kache_version: meta.kache_version.clone(),
             window,
@@ -364,6 +366,9 @@ pub struct ReportMeta {
     /// Present when the report selects one activity session instead of a window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<ReportSession>,
+    /// Commands represented in a time window. Single-session reports list them on the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<kache_protocol::CargoCommand>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -374,6 +379,9 @@ pub struct ReportSession {
     /// Local and older events lack session IDs; group their activity by idle gap.
     pub inferred: bool,
     pub inactivity_secs: u64,
+    /// Oldest observed launch first. Unattributed events have no entry here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<kache_protocol::CargoCommand>,
 }
 
 impl ReportSession {
@@ -489,6 +497,13 @@ pub struct ReportTimeline {
 pub struct TimingBreakdown {
     pub hit_time_ms: u64,
     pub miss_time_ms: u64,
+    /// Wrapper time of pass-through, skipped and failed runs that waited for
+    /// the scheduler. Outside `hit_time_ms` and `miss_time_ms`; their waits
+    /// are in `total_wait_ms`. Unlike `bypass.uncached_compile_time_ms`, it
+    /// holds only runs that waited, includes failed runs, fallbacks and
+    /// probes, and leaves out skips with a cache key, which count as misses.
+    #[serde(default)]
+    pub waited_other_time_ms: u64,
     pub avg_hit_ms: f64,
     pub avg_miss_ms: f64,
     pub avg_hit_overhead_ms: f64,
@@ -848,6 +863,12 @@ pub struct BypassAnalysis {
     /// Wrapper time of `uncached_compiles`.
     #[serde(default)]
     pub uncached_compile_time_ms: u64,
+    /// Uncached compiles already counted among the cache misses.
+    #[serde(default)]
+    pub declined_stores: usize,
+    /// Wrapper time of those misses, also included in the miss timing.
+    #[serde(default)]
+    pub declined_store_elapsed_ms: u64,
     /// First private compiles that looked for another checkout's
     /// incremental state.
     #[serde(default)]
@@ -857,6 +878,12 @@ pub struct BypassAnalysis {
     pub direct_passthroughs: usize,
     pub reasons: Vec<BypassReason>,
     pub slowest: Vec<BypassDetail>,
+}
+
+impl BypassAnalysis {
+    fn compiles_outside_lookup(&self) -> usize {
+        self.uncached_compiles.saturating_sub(self.declined_stores)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1013,6 +1040,8 @@ pub struct TracePhaseArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrateDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_command: Option<kache_protocol::CargoCommand>,
     pub crate_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub root: String,
@@ -1183,7 +1212,7 @@ pub fn generate_report_with_filter(
     top: usize,
     filter: &ReportFilter,
 ) -> Result<BuildReport> {
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let since = window.cutoff(now);
     let mut build_events = if filter.last_build {
         events::read_events(&config.event_log_path())?
@@ -1203,7 +1232,7 @@ pub fn generate_report_with_filter(
     };
     let window = if filter.last_build {
         let start = build_events.iter().map(event_start).min().unwrap();
-        SinceWindow::from_secs(now.signed_duration_since(start).num_seconds().max(0) as u64)
+        SinceWindow::from_secs(now.duration_since(start).as_secs().max(0) as u64)
     } else {
         window
     };
@@ -1216,9 +1245,8 @@ pub fn generate_report_with_filter(
 
     let stats = events::compute_stats(&build_events);
     let total_compiled = stats.dups + stats.misses;
-    let total_cacheable =
-        stats.local_hits + stats.prefetch_hits + stats.remote_hits + total_compiled;
     let total_hits = stats.local_hits + stats.prefetch_hits + stats.remote_hits;
+    let total_cacheable = total_hits + total_compiled;
     let bypass = build_bypass_analysis(&build_events, top);
     let timeline = build_report_timeline(&build_events);
     let trace_events = build_trace_events(&build_events);
@@ -1239,13 +1267,23 @@ pub fn generate_report_with_filter(
     // Build CrateDetail list
     let all_events: Vec<CrateDetail> = build_events
         .iter()
-        .filter(|e| !matches!(e.result, EventResult::Skipped | EventResult::Passthrough))
+        .filter(|e| {
+            !matches!(
+                events::cache_outcome(e),
+                EventResult::Skipped | EventResult::Passthrough
+            )
+        })
         .map(to_crate_detail)
         .collect();
 
     let mut misses: Vec<CrateDetail> = build_events
         .iter()
-        .filter(|e| matches!(e.result, EventResult::Dup | EventResult::Miss))
+        .filter(|e| {
+            matches!(
+                events::cache_outcome(e),
+                EventResult::Dup | EventResult::Miss
+            )
+        })
         .map(to_crate_detail)
         .collect();
     misses.sort_by_key(|entry| std::cmp::Reverse(entry.compile_time_ms));
@@ -1268,7 +1306,7 @@ pub fn generate_report_with_filter(
         .map(|e| ErrorDetail {
             crate_name: e.crate_name.clone(),
             cache_key: e.cache_key.clone(),
-            timestamp: e.ts.to_rfc3339(),
+            timestamp: kache_protocol::time::rfc3339(e.ts),
         })
         .collect();
 
@@ -1303,12 +1341,12 @@ pub fn generate_report_with_filter(
         Some(analysis)
     };
 
-    // Prefetch
+    let credited_hits = stats.prefetch_hits + prefetch_served_local_hits(&build_events, &transfers);
     let prefetch = PrefetchAnalysis {
-        prefetch_hits: stats.prefetch_hits,
+        prefetch_hits: credited_hits,
         total_hits,
         contribution_pct: if total_hits > 0 {
-            (stats.prefetch_hits as f64 / total_hits as f64) * 100.0
+            (credited_hits as f64 / total_hits as f64) * 100.0
         } else {
             0.0
         },
@@ -1357,11 +1395,11 @@ pub fn generate_report_with_filter(
     // to zeroed dedup stats rather than failing the whole report.
     let restored_bytes = stats.reflinked_bytes + stats.hardlinked_bytes + stats.copied_bytes;
     let inventory =
-        crate::store_view::read_report(config, now.timestamp(), eviction_evidence::HORIZON_SECS)
+        crate::store_view::read_report(config, now.as_second(), eviction_evidence::HORIZON_SECS)
             .unwrap_or_default();
     let eviction_evidence = Some(eviction_evidence::collect(
         inventory.eviction_evidence,
-        now.timestamp(),
+        now.as_second(),
     ));
     let blob_stats = inventory.blob_stats;
     let stores = inventory.stores;
@@ -1416,11 +1454,16 @@ pub fn generate_report_with_filter(
         schema_version: REPORT_SCHEMA_VERSION,
         meta: ReportMeta {
             kache_version: crate::VERSION.to_string(),
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: kache_protocol::time::rfc3339(jiff::Timestamp::now()),
             since_hours: window.hours(),
             since_secs: window.secs(),
             since: window.label(),
             root_filter: root_filter.clone(),
+            commands: if session.is_none() {
+                observed_commands(&build_events)
+            } else {
+                Vec::new()
+            },
             session,
         },
         summary: ReportSummary {
@@ -1441,20 +1484,13 @@ pub fn generate_report_with_filter(
             store_failures: stats.store_failures,
             fallbacks: bypass.fallbacks,
             total_duration_ms: stats.total_elapsed_ms,
-            cache_efficiency_pct: {
-                let denom = stats.hit_compile_time_ms + stats.miss_compile_time_ms;
-                if denom > 0 {
-                    let raw = (stats.hit_compile_time_ms as f64 / denom as f64) * 100.0;
-                    (raw * 10.0).round() / 10.0
-                } else {
-                    0.0
-                }
-            },
+            cache_efficiency_pct: weighted.map_or(0.0, |w| (w * 10.0).round() / 10.0),
         },
         timeline,
         timing: TimingBreakdown {
             hit_time_ms: stats.hit_elapsed_ms,
             miss_time_ms: stats.miss_elapsed_ms,
+            waited_other_time_ms: stats.waited_other_elapsed_ms,
             avg_hit_ms: (avg_hit_ms * 10.0).round() / 10.0,
             avg_miss_ms: (avg_miss_ms * 10.0).round() / 10.0,
             avg_hit_overhead_ms: (avg_hit_overhead * 10.0).round() / 10.0,
@@ -1519,6 +1555,16 @@ pub fn generate_report_with_filter(
     })
 }
 
+fn observed_commands(events: &[BuildEvent]) -> Vec<kache_protocol::CargoCommand> {
+    events
+        .iter()
+        .filter_map(|event| event.cargo_command.as_ref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
 /// Select by completion timestamp, not append order: wrappers finish in parallel.
 /// Session IDs belong to a root. Events without IDs can only support an inferred
 /// activity group; they cannot identify individual Cargo invocations.
@@ -1531,7 +1577,8 @@ fn select_last_build(events: &mut Vec<BuildEvent>) -> Result<ReportSession> {
         !latest.root.is_empty(),
         "The latest compiler event has no recorded root; use --root to select a known build tree."
     );
-    let session = ReportSession {
+    let mut session = ReportSession {
+        commands: Vec::new(),
         root: latest.root.clone(),
         session_id: latest.session_id.clone(),
         inferred: latest.session_id.is_empty(),
@@ -1544,8 +1591,8 @@ fn select_last_build(events: &mut Vec<BuildEvent>) -> Result<ReportSession> {
         let mut first = events.len();
         for (index, event) in events.iter().enumerate().rev() {
             if !event.session_id.is_empty()
-                || start.signed_duration_since(event.ts)
-                    >= chrono::Duration::seconds(session.inactivity_secs as i64)
+                || start.duration_since(event.ts)
+                    >= jiff::SignedDuration::from_secs(session.inactivity_secs as i64)
             {
                 break;
             }
@@ -1556,6 +1603,7 @@ fn select_last_build(events: &mut Vec<BuildEvent>) -> Result<ReportSession> {
     } else {
         events.retain(|event| event.session_id == session.session_id);
     }
+    session.commands = observed_commands(events);
     Ok(session)
 }
 
@@ -1584,7 +1632,7 @@ fn event_matches_root(event: &BuildEvent, root: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with(std::path::MAIN_SEPARATOR))
 }
 
-fn load_gc_summary_all(config: &Config, cutoff: DateTime<Utc>) -> Option<GcSummary> {
+fn load_gc_summary_all(config: &Config, cutoff: jiff::Timestamp) -> Option<GcSummary> {
     std::iter::once(config.clone())
         .chain(crate::store_view::shard_configs(config))
         .filter_map(|store| load_gc_summary(&store.cache_dir, cutoff))
@@ -1592,7 +1640,7 @@ fn load_gc_summary_all(config: &Config, cutoff: DateTime<Utc>) -> Option<GcSumma
             // load_gc_summary has already validated both timestamps.
             total.last_run = [total.last_run, next.last_run]
                 .into_iter()
-                .max_by_key(|time| DateTime::parse_from_rfc3339(time).unwrap())
+                .max_by_key(|time| kache_protocol::time::parse_rfc3339(time).unwrap())
                 .unwrap();
             total.entries_evicted += next.entries_evicted;
             total.bytes_freed += next.bytes_freed;
@@ -1604,13 +1652,13 @@ fn load_gc_summary_all(config: &Config, cutoff: DateTime<Utc>) -> Option<GcSumma
 }
 
 /// Load GC stats from gc_stats.json if GC ran at or after `cutoff`.
-fn load_gc_summary(cache_dir: &std::path::Path, cutoff: DateTime<Utc>) -> Option<GcSummary> {
+fn load_gc_summary(cache_dir: &std::path::Path, cutoff: jiff::Timestamp) -> Option<GcSummary> {
     let path = cache_dir.join("gc_stats.json");
     let content = std::fs::read_to_string(&path).ok()?;
     let persisted: GcStatsPersisted = serde_json::from_str(&content).ok()?;
 
     // Only include if GC ran within the report window
-    let last_run = chrono::DateTime::parse_from_rfc3339(&persisted.last_run).ok()?;
+    let last_run = kache_protocol::time::parse_rfc3339(&persisted.last_run)?;
     if last_run < cutoff {
         return None;
     }
@@ -1645,7 +1693,7 @@ fn build_report_timeline(events: &[BuildEvent]) -> ReportTimeline {
     for event in events {
         start = start.min(event_start(event));
         end = end.max(event.ts);
-        match event.result {
+        match events::cache_outcome(event) {
             EventResult::LocalHit | EventResult::PrefetchHit | EventResult::RemoteHit => {
                 cacheable_count += 1;
                 hit_count += 1;
@@ -1672,16 +1720,16 @@ fn build_report_timeline(events: &[BuildEvent]) -> ReportTimeline {
     }
 
     let duration_ms = end
-        .signed_duration_since(start)
-        .num_milliseconds()
+        .duration_since(start)
+        .as_millis()
         .try_into()
         .unwrap_or(0);
 
     ReportTimeline {
-        start_time: Some(start.to_rfc3339()),
-        end_time: Some(end.to_rfc3339()),
-        start_unix_ms: Some(start.timestamp_millis()),
-        end_unix_ms: Some(end.timestamp_millis()),
+        start_time: Some(kache_protocol::time::rfc3339(start)),
+        end_time: Some(kache_protocol::time::rfc3339(end)),
+        start_unix_ms: Some(start.as_millisecond()),
+        end_unix_ms: Some(end.as_millisecond()),
         duration_ms,
         event_count: events.len(),
         cacheable_count,
@@ -1711,12 +1759,12 @@ fn build_trace_events(events: &[BuildEvent]) -> Vec<TraceEvent> {
 /// `0..N` lane ids never leak OS thread ids (#456).
 fn assign_trace_lanes(events: &[BuildEvent]) -> Vec<u32> {
     let mut order: Vec<usize> = (0..events.len()).collect();
-    order.sort_by_key(|&i| (event_start(&events[i]).timestamp_micros(), i));
+    order.sort_by_key(|&i| (event_start(&events[i]).as_microsecond(), i));
 
     let mut lane_free_at: Vec<i64> = Vec::new();
     let mut lanes = vec![0u32; events.len()];
     for &i in &order {
-        let start = event_start(&events[i]).timestamp_micros();
+        let start = event_start(&events[i]).as_microsecond();
         let end = start.saturating_add(events[i].elapsed_ms.saturating_mul(1000) as i64);
         let lane = match lane_free_at.iter().position(|&free| free <= start) {
             Some(l) => {
@@ -1757,7 +1805,7 @@ fn to_trace_event(event: &BuildEvent, lane: u32) -> TraceEvent {
         name: format!("{label}: {}", event.crate_name),
         cat: "kache".to_string(),
         ph: "X".to_string(),
-        ts: start.timestamp_micros(),
+        ts: start.as_microsecond(),
         dur: event.elapsed_ms.saturating_mul(1000),
         pid: 1,
         tid: lane,
@@ -1928,6 +1976,7 @@ fn to_crate_detail(e: &BuildEvent) -> CrateDetail {
     let overhead = e.overhead_ms();
     let (start_time, end_time, start_unix_ms, end_unix_ms) = event_timeline(e);
     CrateDetail {
+        cargo_command: e.cargo_command.clone(),
         crate_name: e.crate_name.clone(),
         root: e.root.clone(),
         result: e.result.to_string(),
@@ -1996,8 +2045,6 @@ pub(crate) fn build_bypass_analysis(events: &[BuildEvent], top: usize) -> Bypass
                 && passthrough_category(&detail.reason) != "not-a-compile"
         })
         .count();
-    let (uncached_compiles, edit_rebuilds, uncached_compile_time_ms) =
-        uncached_compile_totals(events);
     let skipped = details
         .iter()
         .filter(|detail| detail.result == "skipped")
@@ -2056,31 +2103,35 @@ pub(crate) fn build_bypass_analysis(events: &[BuildEvent], top: usize) -> Bypass
     BypassAnalysis {
         passthroughs,
         probes,
-        edit_rebuilds,
-        uncached_compiles,
-        uncached_compile_time_ms,
         seeds: seed_summary(events),
         skipped,
         fallbacks,
         direct_passthroughs,
         reasons,
         slowest: details,
+        ..uncached_compile_totals(events)
     }
 }
 
-/// Uncached compiles, the edit rebuilds among them, and their wrapper time.
-fn uncached_compile_totals(events: &[BuildEvent]) -> (usize, usize, u64) {
-    let mut compiles = 0;
-    let mut edit_rebuilds = 0;
-    let mut elapsed_ms = 0u64;
+/// Count compiles without a stored output and their overlap with cache misses.
+fn uncached_compile_totals(events: &[BuildEvent]) -> BypassAnalysis {
+    let mut bypass = BypassAnalysis::default();
     for event in events.iter().filter(|event| ran_compiler_uncached(event)) {
-        compiles += 1;
+        bypass.uncached_compiles += 1;
+        bypass.uncached_compile_time_ms = bypass
+            .uncached_compile_time_ms
+            .saturating_add(event.elapsed_ms);
         if is_edit_rebuild(&event.passthrough_reason) {
-            edit_rebuilds += 1;
+            bypass.edit_rebuilds += 1;
         }
-        elapsed_ms = elapsed_ms.saturating_add(event.elapsed_ms);
+        if events::cache_outcome(event) == EventResult::Miss {
+            bypass.declined_stores += 1;
+            bypass.declined_store_elapsed_ms = bypass
+                .declined_store_elapsed_ms
+                .saturating_add(event.elapsed_ms);
+        }
     }
-    (compiles, edit_rebuilds, elapsed_ms)
+    bypass
 }
 
 /// A compile kache ran and did not store: a passthrough it ran directly, or
@@ -2130,15 +2181,63 @@ pub(crate) fn uncached_reason_label(reason: &str) -> Option<&'static str> {
         "adaptive active" => Some(
             "edit rebuild: rustc rebuilt a crate still being edited incrementally (adaptive active)",
         ),
+        "inputs-changed" => Some("inputs changed, so this compile was not stored"),
+        "build-script-inputs-changed" => {
+            Some("build-script inputs changed, so this compile was not stored")
+        }
         _ => None,
     }
 }
 
 /// A passthrough reason as a report row shows it.
 pub(crate) fn uncached_reason_words(reason: &str) -> String {
-    uncached_reason_label(reason)
-        .map(str::to_string)
-        .unwrap_or_else(|| reason.to_string())
+    let reason = reason.trim();
+    if let Some(label) = uncached_reason_label(reason) {
+        return label.to_string();
+    }
+    // Legacy events wrote `refused: detail` with no category.
+    if let Some(detail) = reason.strip_prefix("refused: ") {
+        return detail_words(detail);
+    }
+    match reason.split_once('|') {
+        Some((kind, detail)) => format!(
+            "{}: {}",
+            kind_words(kind.trim()),
+            detail_words(detail.trim())
+        ),
+        None => detail_words(reason),
+    }
+}
+
+fn kind_words(kind: &str) -> String {
+    match kind {
+        "not-a-compile" => "not a compile".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// One clause of a refusal. Joined clauses stay separate sentences.
+fn detail_words(detail: &str) -> String {
+    if detail.contains("; ") {
+        return detail
+            .split("; ")
+            .map(detail_words)
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    if let Some(label) = uncached_reason_label(detail) {
+        return label.to_string();
+    }
+    if detail == "build-script run not recorded: it ran over an existing OUT_DIR" {
+        return "build script ran over an existing OUT_DIR, so kache did not record it".to_string();
+    }
+    if let Some(rest) = detail.strip_suffix(" — not yet") {
+        return format!("{rest}, not cached yet");
+    }
+    if let Some(rest) = detail.strip_suffix(" (not yet supported)") {
+        return format!("{rest}, not cached yet");
+    }
+    detail.to_string()
 }
 
 fn to_bypass_detail(e: &BuildEvent) -> BypassDetail {
@@ -2162,7 +2261,7 @@ fn to_bypass_detail(e: &BuildEvent) -> BypassDetail {
         end_unix_ms,
         elapsed_ms: e.elapsed_ms,
         exit_code: e.exit_code,
-        timestamp: e.ts.to_rfc3339(),
+        timestamp: kache_protocol::time::rfc3339(e.ts),
     }
 }
 
@@ -2202,16 +2301,127 @@ fn bypass_reason_words(reason: &BypassReason) -> String {
 fn event_timeline(e: &BuildEvent) -> (String, String, i64, i64) {
     let start = event_start(e);
     (
-        start.to_rfc3339(),
-        e.ts.to_rfc3339(),
-        start.timestamp_millis(),
-        e.ts.timestamp_millis(),
+        kache_protocol::time::rfc3339(start),
+        kache_protocol::time::rfc3339(e.ts),
+        start.as_millisecond(),
+        e.ts.as_millisecond(),
     )
 }
 
-fn event_start(e: &BuildEvent) -> DateTime<Utc> {
+/// Local hits on keys a prefetch download imported before the hit, each key
+/// once per prefetch session. The wrapper finds these entries locally and
+/// records a `local_hit`.
+fn prefetch_served_local_hits<'a>(
+    build_events: &[BuildEvent],
+    transfers: &'a [TransferEvent],
+) -> usize {
+    use kache_core::timeline::PrefetchOperation;
+    use std::collections::{HashMap, HashSet};
+
+    let mut imported_at = HashMap::new();
+    let mut record = |key: &'a str, session: &'a str, at: u64| {
+        if !key.is_empty() && at > 0 {
+            let earliest = imported_at.entry((key, session)).or_insert(at);
+            *earliest = (*earliest).min(at);
+        }
+    };
+    for transfer in transfers {
+        if transfer.direction != TransferDirection::Download {
+            continue;
+        }
+        if let Some(accounting) = &transfer.accounting {
+            if accounting.operation == PrefetchOperation::List {
+                continue;
+            }
+            if !accounting.entries.is_empty() {
+                for entry in &accounting.entries {
+                    if entry.outcome == "completed" {
+                        record(
+                            entry.cache_key.as_str(),
+                            entry.prefetch.session_id.as_str(),
+                            entry.finished_at_ms,
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(origin) = &transfer.prefetch
+            && transfer.ok
+            && matches!(transfer.outcome.as_str(), "completed" | "")
+        {
+            record(
+                transfer.cache_key.as_str(),
+                origin.session_id.as_str(),
+                transfer.finished_at_unix_ms,
+            );
+        }
+    }
+    if imported_at.is_empty() {
+        return 0;
+    }
+    // Compiler events arrive in completion order. A later local hit cannot
+    // make a download timely if this build had already asked for the key.
+    let mut first_demands = HashMap::new();
+    for event in build_events {
+        let session = event.session_id.as_str();
+        let key = event.cache_key.as_str();
+        let fallback = if (event.is_hit()
+            || matches!(
+                events::cache_outcome(event),
+                EventResult::Miss | EventResult::Dup
+            ))
+            && !event.demands.iter().any(|demand| demand.cache_key == key)
+        {
+            Some((
+                key,
+                u64::try_from(event_start(event).as_millisecond()).unwrap_or(0),
+            ))
+        } else {
+            None
+        };
+        for (candidate, at) in event
+            .demands
+            .iter()
+            .map(|d| (d.cache_key.as_str(), d.first_demand_at_ms))
+            .chain(fallback)
+        {
+            if imported_at.contains_key(&(candidate, session))
+                || imported_at.contains_key(&(candidate, ""))
+            {
+                let first = first_demands.entry((candidate, session)).or_insert(at);
+                *first = (*first).min(at);
+            }
+        }
+    }
+    let mut local = HashSet::new();
+    let mut explicit = HashSet::new();
+    for event in build_events {
+        let served = match event.result {
+            EventResult::PrefetchHit => &mut explicit,
+            // Older local hits did not identify which store served them.
+            EventResult::LocalHit if event.schema >= 28 && !event.readonly_store => &mut local,
+            _ => continue,
+        };
+        let key = event.cache_key.as_str();
+        let Some(demand) = first_demands.get(&(key, event.session_id.as_str())) else {
+            continue;
+        };
+        // Prefer a receipt from this build. Unscoped prefetches also warm the
+        // shared writable store, and may be credited once across sessions.
+        if let Some(receipt) = [(key, event.session_id.as_str()), (key, "")]
+            .into_iter()
+            .find(|receipt| imported_at.get(receipt).is_some_and(|at| at <= demand))
+        {
+            served.insert(receipt);
+        }
+    }
+    local.difference(&explicit).count()
+}
+
+fn event_start(e: &BuildEvent) -> jiff::Timestamp {
     let elapsed_ms = i64::try_from(e.elapsed_ms).unwrap_or(i64::MAX);
-    e.ts.checked_sub_signed(chrono::Duration::milliseconds(elapsed_ms))
+    e.ts.checked_sub(jiff::SignedDuration::from_millis(elapsed_ms))
         .unwrap_or(e.ts)
 }
 
@@ -3177,6 +3387,12 @@ pub fn redaction_terms(report: &BuildReport, extra: &[&std::path::Path]) -> Vec<
     }
     if let Some(session) = &report.meta.session {
         add(&session.root);
+        for command in &session.commands {
+            add(&command.cwd);
+        }
+    }
+    for command in &report.meta.commands {
+        add(&command.cwd);
     }
     for detail in report
         .top_misses
@@ -3238,6 +3454,12 @@ pub fn redact_report(report: &mut BuildReport) {
     }
     if let Some(session) = report.meta.session.as_mut() {
         redact_owned(&mut session.root);
+        for command in &mut session.commands {
+            redact_owned(&mut command.cwd);
+        }
+    }
+    for command in &mut report.meta.commands {
+        redact_owned(&mut command.cwd);
     }
     for event in &mut report.trace_events {
         redact_trace_args(&mut event.args);
@@ -3251,6 +3473,9 @@ pub fn redact_report(report: &mut BuildReport) {
         redact_owned(&mut detail.root);
         redact_owned(&mut detail.cache_key);
         redact_owned(&mut detail.object_output);
+        if let Some(command) = &mut detail.cargo_command {
+            redact_owned(&mut command.cwd);
+        }
     }
     for error in &mut report.errors_detail {
         redact_owned(&mut error.cache_key);
@@ -3344,17 +3569,51 @@ fn human_download_phase(phase: &str) -> &str {
     }
 }
 
-/// Per-phase rows of the Markdown timing table, as a share of `total_ms`
-/// (tracked wrapper time). Dep-info is indented under key because it is
-/// inside it; unattributed is what the phases leave of the overhead.
-fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
-    let mut row = |label: String, ms: u64| {
-        lines.push(format!(
-            "| {label} | {} | {:.1}% |",
-            crate::term::duration_ms(ms),
-            pct_of(ms, total_ms)
+/// One Markdown timing-table row: a label, its time and its share of
+/// `total_ms`.
+fn share_row(label: &str, ms: u64, total_ms: u64) -> String {
+    format!(
+        "| {label} | {} | {:.1}% |",
+        crate::term::duration_ms(ms),
+        pct_of(ms, total_ms)
+    )
+}
+
+/// The label of the scheduler-wait row, naming its two parts.
+fn scheduler_wait_label(t: &TimingBreakdown) -> String {
+    format!(
+        "Scheduler wait (flight {}, permit {})",
+        crate::term::duration_ms(t.total_flight_wait_ms),
+        crate::term::duration_ms(t.total_permit_wait_ms)
+    )
+}
+
+/// The timing-table row of pass-through, skipped and failed runs that waited,
+/// as a share of `total_ms`: their waits are in the scheduler-wait row, so
+/// their time belongs in the total.
+fn push_waited_other_row(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
+    if t.waited_other_time_ms > 0 {
+        lines.push(share_row(
+            "Other runs that waited (wrapper total)",
+            t.waited_other_time_ms,
+            total_ms,
         ));
-    };
+    }
+}
+
+/// Whether a report shows the scheduler-wait row: always beside the crate
+/// phases, and on its own when only pass-through, skipped or failed runs
+/// waited.
+fn shows_wait_row(s: &ReportSummary, t: &TimingBreakdown) -> bool {
+    s.total_crates > 0 || t.total_wait_ms > 0
+}
+
+/// Per-phase rows of the Markdown timing table, as a share of `total_ms`
+/// (tracked wrapper time, which includes other runs that waited). Dep-info is
+/// indented under key because it is inside it; unattributed is what the
+/// phases leave of the overhead.
+fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
+    let mut row = |label: String, ms: u64| lines.push(share_row(&label, ms, total_ms));
     row("Startup".to_string(), t.total_startup_ms);
     row("Key computation".to_string(), t.total_key_ms);
     row(
@@ -3365,14 +3624,7 @@ fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) 
         t.total_dep_info_ms,
     );
     row("Lookup".to_string(), t.total_lookup_ms);
-    row(
-        format!(
-            "Scheduler wait (flight {}, permit {})",
-            crate::term::duration_ms(t.total_flight_wait_ms),
-            crate::term::duration_ms(t.total_permit_wait_ms)
-        ),
-        t.total_wait_ms,
-    );
+    row(scheduler_wait_label(t), t.total_wait_ms);
     row("Restore".to_string(), t.total_restore_ms);
     row("Store".to_string(), t.total_store_ms);
     row("Unattributed".to_string(), t.total_unattributed_ms);
@@ -3466,7 +3718,7 @@ pub fn format_markdown(report: &BuildReport) -> String {
     lines.push(String::new());
 
     // Timing table
-    let total_ms = t.hit_time_ms + t.miss_time_ms;
+    let total_ms = t.hit_time_ms + t.miss_time_ms + t.waited_other_time_ms;
     lines.push("#### Timing".to_string());
     lines.push("| Phase | Aggregate time | % of tracked wrapper time |".to_string());
     lines.push("|---|---|---|".to_string());
@@ -3490,8 +3742,15 @@ pub fn format_markdown(report: &BuildReport) -> String {
         crate::term::duration_ms(t.miss_time_ms),
         miss_pct
     ));
+    push_waited_other_row(&mut lines, t, total_ms);
     if s.total_crates > 0 {
         push_phase_rows(&mut lines, t, total_ms);
+    } else if shows_wait_row(s, t) {
+        lines.push(share_row(
+            &scheduler_wait_label(t),
+            t.total_wait_ms,
+            total_ms,
+        ));
     }
     lines.push(String::new());
 
@@ -4145,7 +4404,7 @@ pub fn format_github(report: &BuildReport) -> String {
     }
 
     // ── Timing & Prefetch (collapsed) ──
-    let total_ms = t.hit_time_ms + t.miss_time_ms;
+    let total_ms = t.hit_time_ms + t.miss_time_ms + t.waited_other_time_ms;
     let p = &report.prefetch;
     if total_ms > 0 || p.total_hits > 0 {
         lines.push(String::new());
@@ -4167,6 +4426,7 @@ pub fn format_github(report: &BuildReport) -> String {
                 crate::term::duration_ms(t.miss_time_ms),
                 miss_pct
             ));
+            push_waited_other_row(&mut lines, t, total_ms);
         }
         // Per-crate timing breakdown
         if t.total_key_ms > 0 || t.total_lookup_ms > 0 || t.total_restore_ms > 0 {
@@ -4181,28 +4441,34 @@ pub fn format_github(report: &BuildReport) -> String {
                 t.avg_key_ms, t.avg_lookup_ms, t.avg_store_ms
             ));
         }
-        lines.push(format!(
-            "| Startup | {} aggregate (avg {:.1} ms/crate) |",
-            crate::term::duration_ms(t.total_startup_ms),
-            t.avg_startup_ms
-        ));
-        lines.push(format!(
-            "| Dep-info pre-pass | {} runs, {} aggregate (avg {:.1} ms/run) |",
-            t.dep_info_runs,
-            crate::term::duration_ms(t.total_dep_info_ms),
-            t.avg_dep_info_ms
-        ));
-        lines.push(format!(
-            "| Scheduler wait | {} aggregate (flight {}, permit {}) |",
-            crate::term::duration_ms(t.total_wait_ms),
-            crate::term::duration_ms(t.total_flight_wait_ms),
-            crate::term::duration_ms(t.total_permit_wait_ms)
-        ));
-        lines.push(format!(
-            "| Unattributed | {} aggregate (avg {:.1} ms/crate) |",
-            crate::term::duration_ms(t.total_unattributed_ms),
-            t.avg_unattributed_ms
-        ));
+        if s.total_crates > 0 {
+            lines.push(format!(
+                "| Startup | {} aggregate (avg {:.1} ms/crate) |",
+                crate::term::duration_ms(t.total_startup_ms),
+                t.avg_startup_ms
+            ));
+            lines.push(format!(
+                "| Dep-info pre-pass | {} runs, {} aggregate (avg {:.1} ms/run) |",
+                t.dep_info_runs,
+                crate::term::duration_ms(t.total_dep_info_ms),
+                t.avg_dep_info_ms
+            ));
+        }
+        if shows_wait_row(s, t) {
+            lines.push(format!(
+                "| Scheduler wait | {} aggregate (flight {}, permit {}) |",
+                crate::term::duration_ms(t.total_wait_ms),
+                crate::term::duration_ms(t.total_flight_wait_ms),
+                crate::term::duration_ms(t.total_permit_wait_ms)
+            ));
+        }
+        if s.total_crates > 0 {
+            lines.push(format!(
+                "| Unattributed | {} aggregate (avg {:.1} ms/crate) |",
+                crate::term::duration_ms(t.total_unattributed_ms),
+                t.avg_unattributed_ms
+            ));
+        }
         if p.total_hits > 0 {
             lines.push(String::new());
             lines.push(format!(
@@ -4279,7 +4545,7 @@ pub fn format_text(report: &BuildReport) -> String {
             total_hits,
             s.total_crates,
             s.dups + s.misses,
-            report.bypass.uncached_compiles,
+            report.bypass.compiles_outside_lookup(),
             report.bypass.uncached_compiles + s.store_failures,
         ),
     )];
@@ -4535,6 +4801,8 @@ pub fn format_text(report: &BuildReport) -> String {
             t.avg_dep_info_ms,
             &format!("per run, {} runs", term::count(t.dep_info_runs)),
         ));
+    }
+    if shows_wait_row(s, t) {
         timing.push(vec![
             "Scheduler wait".into(),
             term::duration_ms(t.total_wait_ms),
@@ -4545,6 +4813,8 @@ pub fn format_text(report: &BuildReport) -> String {
                 term::duration_ms(t.total_permit_wait_ms)
             ),
         ]);
+    }
+    if s.total_crates > 0 {
         timing.push(timing_row(
             "Unattributed",
             t.total_unattributed_ms,
@@ -4707,7 +4977,7 @@ pub fn format_text(report: &BuildReport) -> String {
 
 /// The `Hit rate` detail: hits over cacheable crates, and every crate the
 /// compiler ran for. `uncached_compiles` ran outside a lookup (an edit
-/// rebuild, a declined store), so an edit rebuild does not read as
+/// rebuild or keyless skip), so an edit rebuild does not read as
 /// `0 compiled`. `not_cached` adds the misses whose store failed.
 fn hit_rate_detail(
     hits: usize,
@@ -4737,7 +5007,7 @@ fn hit_rate_detail(
 /// `5 compiled`, with how many of them were not cached: the markdown and
 /// GitHub headlines.
 fn compiled_note(summary: &ReportSummary, bypass: &BypassAnalysis) -> String {
-    let compiled = summary.dups + summary.misses + bypass.uncached_compiles;
+    let compiled = summary.dups + summary.misses + bypass.compiles_outside_lookup();
     let not_cached = bypass.uncached_compiles + summary.store_failures;
     if not_cached > 0 {
         format!("{compiled} compiled, {not_cached} not cached")
@@ -4753,10 +5023,12 @@ fn compiles_timing_row(
     timing: &TimingBreakdown,
     bypass: &BypassAnalysis,
 ) -> Vec<String> {
-    let total_ms = timing
-        .miss_time_ms
-        .saturating_add(bypass.uncached_compile_time_ms);
-    let compiled = summary.dups + summary.misses + bypass.uncached_compiles;
+    let total_ms = timing.miss_time_ms.saturating_add(
+        bypass
+            .uncached_compile_time_ms
+            .saturating_sub(bypass.declined_store_elapsed_ms),
+    );
+    let compiled = summary.dups + summary.misses + bypass.compiles_outside_lookup();
     let average = if compiled == 0 {
         0.0
     } else {
@@ -4810,13 +5082,13 @@ fn average_ms(ms: f64) -> String {
 /// An RFC 3339 time in this machine's zone, `Sep 30 01:34`; the input
 /// unchanged when it does not parse.
 fn local_time(rfc3339: &str) -> String {
-    DateTime::parse_from_rfc3339(rfc3339)
+    kache_protocol::time::parse_rfc3339(rfc3339)
         .map(|at| {
-            at.with_timezone(&chrono::Local)
-                .format("%b %d %H:%M")
+            at.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%b %d %H:%M")
                 .to_string()
         })
-        .unwrap_or_else(|_| rfc3339.to_string())
+        .unwrap_or_else(|| rfc3339.to_string())
 }
 
 /// Binary units, `1.5 MiB`: the form the text report prints.

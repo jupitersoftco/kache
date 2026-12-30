@@ -43,6 +43,37 @@ Without an explicit limit, Kache uses 5% of the cache volume, rounded to the
 nearest GiB and bounded between 5 GiB and 100 GiB. When it cannot read the
 volume size it uses 50 GiB.
 
+To scale the budget with the volume instead, set a share:
+
+```toml title="~/.config/kache/config.toml"
+[cache]
+local_max_share = 10   # or "10%"
+```
+
+A share from 1% to 90% replaces the default 5% and drops the 100 GiB cap, so
+10% of a 4 TiB build volume is 410 GiB. The 5 GiB floor stays. `local_max_size`
+still wins when both are set, and `KACHE_MAX_SHARE` overrides the file.
+`kache stats` and `kache gc` show how the budget was derived.
+
+When the store is over its budget, GC first evicts entries built from a
+registry package version that no tracked checkout's `Cargo.lock` lists, such
+as the old version of a dependency you updated. Every checkout Kache has seen
+a build in, or found through Git, counts, so a branch kept in its own worktree
+keeps its versions. If you delete that worktree, a dependency with a recorded
+compile time keeps its normal place for 24 hours after its last use. Then GC
+evicts stale, rarely hit entries that free the most space, and prefers to keep
+the ones that took longer to compile. A large dev build of your own crate that
+was never reused goes sooner once two newer builds of it exist. An entry stored
+or hit in the last two hours goes after every entry idle longer than that,
+however large it is. An executable, such as a test binary, gets this protection
+only after its first hit, so a build that writes many of them does not push out
+older entries that other builds reuse. Fresh
+entries can still be evicted when the older ones do not free enough space.
+Below the budget nothing is evicted. Entries stored by an earlier release,
+imported from a remote, or built from path and git packages never count as
+outdated. If a tracked checkout's lockfile cannot be read, no version counts
+as outdated.
+
 GC compares the limit with eligible registered blob bytes. Blobs retained by
 targets can keep the reported cache above its budget because evicting their
 entries would not release the disk space. `kache stats` reports that split in
@@ -82,14 +113,16 @@ a removal request. Previews show selected and retained targets, recent use,
 freeable estimates, and active-command blockers.
 
 The Cargo shim holds a target-use lease for the whole command, including a
-long-running `cargo run`. Cleanup can therefore retain targets until that
-command exits.
+long-running `cargo run`. On macOS and Windows, cleanup can reclaim unrelated
+targets while the command runs. If Kache cannot determine which directories
+the command might use, it protects all targets. Other platforms keep the
+cache-wide lease so older and newer Kache processes can safely share a cache.
 
-Since v2.1.0, Linux builds include process start times in
-waiting-command records, so a reused PID does not name an unrelated command.
-Older records and unreadable process metadata use conservative liveness checks.
-The shared lock controls removal; records supply the command names shown while
-it is busy.
+On Linux and macOS, Kache records each command's PID and start time. If the OS
+reuses the PID, cleanup drops the stale record from the list of waiting
+commands. If a record lacks a start time or the OS denies access to it, Kache
+keeps the command listed while the PID appears live. The shared lock controls
+when cleanup may remove a target.
 
 Without a terminal, a removal requiring confirmation exits
 nonzero unless you explicitly select a supported noninteractive mode. A failed

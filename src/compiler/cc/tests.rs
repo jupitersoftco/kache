@@ -381,7 +381,7 @@ fn probe_args_strip_terminal_formatting_and_preserve_operands() {
         ] {
             let parsed = CcArgs::parse(&s(&[driver, "-c", flag, "a.c", "-O2"])).unwrap();
             assert_eq!(parsed.probe_args(), s(&["-c", "a.c", "-O2"]));
-            assert_eq!(parsed.config_args(), s(&["-c", "-O2"]));
+            assert_eq!(parsed.config_args(), s(&["-c", "\0source-suffix=c", "-O2"]));
             assert!(parsed.rest.iter().any(|arg| arg == flag));
         }
     }
@@ -414,6 +414,116 @@ fn probe_args_strip_terminal_formatting_and_preserve_operands() {
             "-Xclang",
         ])
     );
+}
+
+/// #1981: the `cc -###` record is keyed by `config_args`, and without `-x`
+/// the driver picks the language from the source suffix. A `.S` file and a
+/// `.c` file with the same flags must not share one record.
+#[test]
+fn config_args_separate_sources_of_different_languages() {
+    let config = |source: &str| {
+        CcArgs::parse(&s(&["cc", "-c", source, "-O2"]))
+            .unwrap()
+            .config_args()
+    };
+    assert_eq!(config("t.c"), s(&["-c", "\0source-suffix=c", "-O2"]));
+    assert_eq!(config("t.S"), s(&["-c", "\0source-suffix=S", "-O2"]));
+    assert_ne!(config("t.c"), config("t.S"));
+    // The marker stands where the source stood, so a `-x` keeps applying
+    // only to the inputs after it.
+    let config_of = |args: &[&str]| CcArgs::parse(&s(args)).unwrap().config_args();
+    assert_eq!(
+        config_of(&["cc", "-c", "-x", "c", "t.S"]),
+        s(&["-c", "-x", "c", "\0source-suffix=S"])
+    );
+    assert_eq!(
+        config_of(&["cc", "-c", "t.S", "-x", "c"]),
+        s(&["-c", "\0source-suffix=S", "-x", "c"])
+    );
+}
+
+/// The suffix is kept with its case: `.S` is assembly the preprocessor
+/// runs over, `.s` is plain assembly, `.C` is C++ and `.c` is C.
+#[test]
+fn config_args_keep_the_source_suffix_case() {
+    let config = |source: &str| {
+        CcArgs::parse(&s(&["cc", "-c", source, "-O2"]))
+            .unwrap()
+            .config_args()
+    };
+    assert_ne!(config("t.S"), config("t.s"));
+    assert_ne!(config("t.C"), config("t.c"));
+}
+
+/// One record still serves every TU of a language: only the suffix of a
+/// source path enters `config_args`.
+#[test]
+fn config_args_share_one_record_across_sources_of_one_language() {
+    let config = |source: &str| {
+        CcArgs::parse(&s(&["cc", "-c", source, "-O2"]))
+            .unwrap()
+            .config_args()
+    };
+    assert_eq!(config("a.c"), config("dir/b.c"));
+    assert_eq!(config("x.y/a.cpp"), config("b.cpp"));
+}
+
+/// The marker reads the extension the way `looks_like_source` does: a dot
+/// in a directory name is not a suffix.
+#[test]
+fn source_suffix_marker_keeps_only_the_file_extension() {
+    assert_eq!(source_suffix_marker("dir/t.S"), "\0source-suffix=S");
+    assert_eq!(source_suffix_marker("x.y/unit"), "\0source-suffix=");
+}
+
+/// Each PIC/PIE spelling emits different code, so each gets its own key.
+/// Unix only: the key runs a shell fixture.
+#[cfg(unix)]
+#[test]
+fn each_pic_spelling_has_its_own_cc_key() {
+    // The key reads the current directory and env through the prefix maps.
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("unit.c");
+    fs::write(&source, "int x;\n").unwrap();
+    let fake_cc =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_cc_diagnostics.sh");
+    let compiler = CcCompiler::new();
+    let file_hasher = crate::cache_key::FileHasher::new();
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = dir.path().join("cache");
+    let key = |flags: &[&str]| {
+        let mut args = vec![
+            fake_cc.to_string_lossy().into_owned(),
+            "-c".into(),
+            source.to_string_lossy().into_owned(),
+        ];
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        compiler
+            .cache_key(
+                &compiler.parse(&args).unwrap(),
+                &KeyCtx {
+                    invocation_env: &crate::invocation::InvocationEnv::capture(),
+                    file_hasher: &file_hasher,
+                    path_normalizer: &path_normalizer,
+                    cache_dir: &cache,
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+            )
+            .unwrap()
+    };
+    let keys: Vec<_> = [&[][..], &["-fPIC"], &["-fpic"], &["-fPIE"], &["-fpie"]]
+        .iter()
+        .map(|flags| key(flags))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -543,7 +653,7 @@ fn terminal_formatting_shares_the_compile_first_read_set_memo() {
         ];
         args.extend(flags.iter().map(|flag| flag.to_string()));
         let parsed = CcArgs::parse(&args).unwrap();
-        cc_preprocess_memo_key(&parsed, &[], "fake clang 1.0").unwrap()
+        test_memo_key(&parsed, &[], "fake clang 1.0").unwrap()
     };
     let baseline = memo(&[]);
     for flag in [
@@ -1347,12 +1457,15 @@ fn parse_std_strips_prefix() {
 
 #[test]
 fn parse_pic_flags() {
-    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fPIC"])).unwrap();
-    assert!(parsed.pic);
-    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fpic"])).unwrap();
-    assert!(parsed.pic);
+    for flag in ["-fPIC", "-fpic", "-fPIE", "-fpie"] {
+        let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", flag])).unwrap();
+        assert_eq!(parsed.pic, Some(flag));
+    }
     let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c"])).unwrap();
-    assert!(!parsed.pic);
+    assert_eq!(parsed.pic, None);
+    // The last spelling wins, as it does for the compiler.
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fPIC", "-fpie"])).unwrap();
+    assert_eq!(parsed.pic, Some("-fpie"));
 }
 
 // ── parser: depinfo ─────────────────────────────────────────
@@ -1948,6 +2061,8 @@ fn cc_flags_table_classifies_known_cache_safe_flags() {
         "-std=c11",
         "-fPIC",
         "-fpic", // modeled codegen
+        "-fPIE",
+        "-fpie",
         "-DFOO=1",
         "-Iinclude",
         "-isystem",
@@ -2542,6 +2657,33 @@ fn classifier_accepts_gdwarf2_issue_838() {
     );
 }
 
+/// Firefox turns this LLVM optimization off for clang and clang-cl from 23.1
+/// (kunobi-ninja/kache#2375). The probe keys it, so a compiler whose
+/// invocation cannot be resolved must not cache it.
+#[test]
+fn classifier_accepts_firefox_slp_copyable_elements() {
+    let flag = "-mllvm=-slp-copyable-elements=false";
+    for argv in [
+        &["clang", "-c", "foo.c", "-o", "foo.o", flag][..],
+        &["clang-cl", "/c", "foo.c", "/Fofoo.obj", flag][..],
+    ] {
+        let descs = refuse_descriptions(argv);
+        assert!(descs.is_empty(), "{argv:?} must cache, got: {descs:?}");
+        let parsed = CcArgs::parse(&s(argv)).unwrap();
+        assert!(cc_flags_need_resolved_invocation(&parsed), "{argv:?}");
+    }
+    for other in [
+        "-mllvm=-slp-copyable-elements",
+        "-mllvm=-slp-copyable-elements=true",
+    ] {
+        let descs = refuse_descriptions(&["clang", "-c", "foo.c", "-o", "foo.o", other]);
+        assert!(
+            descs.iter().any(|d| d.contains("unsupported flag")),
+            "{other} is not listed and must still refuse, got: {descs:?}"
+        );
+    }
+}
+
 /// ring's Darwin build.rs adds `-gfull` so Apple dead stripping can
 /// see used symbols (kunobi-ninja/kache#857). The flag changes DWARF
 /// sections, so it must be `CapturedByProbe`: the resolved `-###`
@@ -3124,7 +3266,7 @@ fn opt_in_link_response_files_are_refused_without_compiler_parsing() {
 }
 
 #[test]
-fn opt_in_link_keys_preserve_unicode17_soname_bytes() {
+fn opt_in_link_keys_preserve_soname_bytes() {
     let _lock = crate::test_support::process_state_test_lock();
     let env = InvocationEnv::capture();
     let dir = tempfile::tempdir().unwrap();
@@ -3147,8 +3289,9 @@ fn opt_in_link_keys_preserve_unicode17_soname_bytes() {
         extra_inputs_digest: None,
         build_script_inputs_digest: None,
     };
-    // Unicode 18 assigns U+1ADE a combining class that merges these names
-    // under NFC. The linker embeds their distinct raw SONAME bytes.
+    // The linker embeds the raw SONAME bytes, so canonically equivalent
+    // names must not share a key. Unicode 18 gives U+1ADE a combining class,
+    // which makes the second pair equivalent too.
     let key = |soname: &str| {
         let argv = vec![
             compiler_program.clone(),
@@ -3162,6 +3305,7 @@ fn opt_in_link_keys_preserve_unicode17_soname_bytes() {
         assert!(compiler.refuse_reasons(&parsed).is_empty());
         compiler.cache_key(&parsed, &ctx).unwrap()
     };
+    assert_ne!(key("lib\u{00e9}.so"), key("libe\u{0301}.so"));
     assert_ne!(key("q\u{1ade}\u{0323}"), key("q\u{0323}\u{1ade}"));
 }
 
@@ -3340,6 +3484,37 @@ fn compile_output_role_survives_arbitrary_filename_extensions() {
         discover_cc_output_artifacts(&preprocess).outputs()[0].store_name,
         "linked.wasm"
     );
+}
+
+#[test]
+fn preprocess_output_is_not_a_dependency_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep = dir.path().join("actual.pp");
+    fs::write(&dep, "out: unit.c").unwrap();
+    for name in ["self-hosting-preprocessed.pp", "unit.d"] {
+        let output = dir.path().join(name);
+        fs::write(&output, "int expanded;").unwrap();
+        let parsed = CcArgs::parse(&s(&[
+            "clang",
+            "-E",
+            "unit.c",
+            "-o",
+            output.to_str().unwrap(),
+            "-MD",
+            "-MF",
+            dep.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let artifacts = discover_cc_output_artifacts(&parsed);
+        let [expansion, sidecar] = artifacts.outputs() else {
+            panic!("expected two outputs")
+        };
+        assert_eq!(expansion.path, output);
+        assert_eq!(expansion.kind, ArtifactKind::Other("unknown-ext"));
+        assert_eq!(classify_by_filename(&expansion.store_name), expansion.kind);
+        assert_eq!(sidecar.path, dep);
+        assert_eq!(sidecar.kind, ArtifactKind::DepInfo);
+    }
 }
 
 #[test]
@@ -4728,29 +4903,32 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
     // The key folds the working directory and keyed variables, which other
     // tests change under this lock.
     let _lock = crate::test_support::process_state_test_lock();
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
-    let today = cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let today = test_memo_key(&parsed, &[], "test compiler version").unwrap();
     assert_eq!(
         today,
-        cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap()
+        test_memo_key(&parsed, &[], "test compiler version").unwrap()
     );
     let before = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v5",
         &parsed,
+        &parsed.probe_args(),
         &[],
         "test compiler version",
+        None,
+        &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
     assert_ne!(today, before);
     let content_only = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v6",
         &parsed,
+        &parsed.probe_args(),
         &[],
         "test compiler version",
+        None,
+        &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
     assert_ne!(
@@ -4760,8 +4938,11 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
     let unguarded = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v7",
         &parsed,
+        &parsed.probe_args(),
         &[],
         "test compiler version",
+        None,
+        &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
     assert_ne!(
@@ -4772,18 +4953,85 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
 
 #[test]
 fn cc_preprocess_memo_key_is_blake3_digest() {
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
-    let key = cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let key = test_memo_key(&parsed, &[], "test compiler version").unwrap();
 
     assert_eq!(key.len(), 64);
     assert!(
         key.bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     );
+}
+
+/// [`cc_preprocess_memo_key`] through a hasher without a hash memo.
+fn test_memo_key(parsed: &CcArgs, maps: &[CcPrefixMap], version: &str) -> Option<String> {
+    cc_preprocess_memo_key(
+        parsed,
+        &parsed.probe_args(),
+        maps,
+        version,
+        None,
+        &crate::cache_key::FileHasher::new(),
+    )
+}
+
+/// A small file that exists, to stand for the compiler: the memo key hashes
+/// the compiler's bytes, and the test binary is large.
+fn memo_test_compiler() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mock_cc_diagnostics.sh")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A store restored on another machine carries its memos there. The same
+/// compiler package installs the same bytes under a new inode and change
+/// time, and the memo must still answer: without it every C compile runs
+/// before kache can look up the key it already holds.
+#[test]
+fn memo_key_follows_the_compiler_bytes_not_its_inode() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = dir.path().join("cc");
+    std::fs::write(&compiler, b"compiler build 1").unwrap();
+    let parsed = CcArgs::parse(&[
+        compiler.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        "memo-source.c".to_string(),
+    ])
+    .unwrap();
+    let key = || test_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let installed = key();
+
+    let staged = dir.path().join("cc.new");
+    std::fs::copy(&compiler, &staged).unwrap();
+    std::fs::rename(&staged, &compiler).unwrap();
+    assert_eq!(installed, key(), "same bytes, new inode and change time");
+
+    std::fs::write(&compiler, b"compiler build 2").unwrap();
+    assert_ne!(installed, key(), "other bytes under the same name");
+}
+
+/// A Windows checkout is mapped under its path and its real one, which has a
+/// `\\?\` prefix and is longer. The compiler and the search directories have
+/// the first, so a source found under the second was not known as the source.
+#[test]
+fn a_mapped_name_is_first_tried_as_windows_compilers_spell_it() {
+    let maps = prefix_maps_from_roots([
+        (PathBuf::from(r"D:\t\w"), CC_ROOT_SENTINEL),
+        (PathBuf::from(r"\\?\D:\t\w"), CC_ROOT_SENTINEL),
+    ]);
+    assert_eq!(maps[0].from, r"\\?\D:\t\w", "the longest is applied first");
+    for file in [r"\unit.c", r"\b/sys/o.h"] {
+        assert_eq!(
+            cc_unmapped_path_candidates(&format!("{CC_ROOT_SENTINEL}{file}"), &maps),
+            [
+                PathBuf::from(format!(r"D:\t\w{file}")),
+                PathBuf::from(format!(r"\\?\D:\t\w{file}")),
+            ]
+        );
+    }
 }
 
 /// A variable that cannot reach the preprocessor must not give every
@@ -4957,10 +5205,7 @@ fn cc_memo_paths_map_out_and_back_across_checkouts() {
 #[test]
 fn cc_preprocess_memo_key_follows_the_source_content() {
     let _lock = crate::test_support::process_state_test_lock();
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("parser.c");
     let parsed = CcArgs::parse(&[
@@ -4969,7 +5214,7 @@ fn cc_preprocess_memo_key_follows_the_source_content() {
         source.to_string_lossy().into_owned(),
     ])
     .unwrap();
-    let key = || cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let key = || test_memo_key(&parsed, &[], "test compiler version").unwrap();
     std::fs::write(&source, "int grammar = 1;\n").unwrap();
     let one = key();
     assert_eq!(one, key(), "the same bytes key the same");
@@ -5022,16 +5267,13 @@ fn apply_cc_prefix_maps_to_bytes_skips_without_missing_a_prefix() {
 
 #[test]
 fn cc_preprocess_memo_key_ignores_only_volatile_environment() {
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
-    let baseline = cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let baseline = test_memo_key(&parsed, &[], "test compiler version").unwrap();
     let key = |name: &str, value: &str| {
         let mut invocation = parsed.clone();
         invocation.invocation_env.set(name, value);
-        cc_preprocess_memo_key(&invocation, &[], "test compiler version").unwrap()
+        test_memo_key(&invocation, &[], "test compiler version").unwrap()
     };
     for (name, value) in [
         ("_", "/usr/bin/whatever"),
@@ -5189,14 +5431,86 @@ fn compose_cc_args_handles_double_dash_as_first_token() {
 #[cfg(unix)]
 #[test]
 fn preprocess_hash_bails_on_empty_stdout() {
-    // `true` ignores args and prints nothing → empty preprocessor
-    // output, which the tripwire refuses. (A legitimately empty TU —
-    // all comments / all `#if 0` — also lands here; refusing to cache
-    // it is a safe non-cache, the conservative trade-off.)
+    // An empty stdout from a driver that ignores its arguments is
+    // insufficient to prove that the translation unit is empty.
     let parsed = CcArgs::parse(&s(&["true", "-c", "a.c"])).unwrap();
     let err =
         preprocess_hash(&parsed, &[], &crate::cache_key::FileHasher::new(), false).unwrap_err();
     assert!(err.to_string().contains("no output"), "got: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_expansion_requires_gnu_flags_and_a_captured_read_set() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    fs::write(cwd.join("unit.c"), "/* empty */\n").unwrap();
+    let env = InvocationEnv::from_parts(
+        [("PATH", "/usr/bin:/bin")],
+        Some(cwd.clone()),
+        None,
+        cwd.clone(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+
+    for (program, capture) in [("cc", false), ("clang-cl", true)] {
+        let driver = cwd.join(program);
+        kache_fs::testutil::write_executable(
+            &driver,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -dependency-file)
+            shift
+            shift
+            printf '__kache_preprocess_memo: unit.c\n' > "$1"
+            ;;
+        -o)
+            shift
+            : > "$1"
+            ;;
+    esac
+    shift
+done
+"#,
+        );
+        let parsed =
+            CcArgs::parse_for(&s(&[driver.to_str().unwrap(), "-c", "unit.c"]), &env).unwrap();
+        let error = preprocess_hash(&parsed, &[], &hasher, capture).unwrap_err();
+        assert!(
+            error.to_string().contains("no output"),
+            "{program}: {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_gnu_expansion_requires_a_successful_probe_and_empty_output_file() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "a.c"])).unwrap();
+    for (status, content, confirmed) in [
+        (0, Some(&b""[..]), true),
+        (0, Some(&b"int x;"[..]), false),
+        (0, None, false),
+        (1 << 8, Some(&b""[..]), false),
+    ] {
+        let result = confirms_empty_gnu_expansion(&parsed, &[], |args| {
+            assert_eq!(&args[..3], &["-E", "-P", "a.c"]);
+            assert_eq!(args[3], "-o");
+            if let Some(content) = content {
+                std::fs::write(&args[4], content)?;
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(result, confirmed);
+    }
 }
 
 #[test]
@@ -5397,6 +5711,7 @@ fn cc_prefix_map_targets_are_absolute_distinct_and_carry_no_sentinel() {
         CC_SOURCE_SENTINEL,
         CC_BASE_SENTINEL,
         CC_SDKROOT_SENTINEL,
+        CC_RESOURCE_DIR_SENTINEL,
     ];
     for c in all {
         assert!(c.starts_with('/'), "cc target must be absolute: {c}");
@@ -5543,6 +5858,11 @@ fn assembler_file_reads_and_macros_are_refused() {
     assert_eq!(found(".macro blob f\n.incbin \\f\n.endm"), Some(".incbin"));
     assert_eq!(found(".include \"macros.s\""), Some(".include"));
     assert_eq!(found(".include\"macros.s\""), Some(".include"));
+    // The assembler skips a comment before the operand.
+    assert_eq!(
+        found(r#"__asm__(".incbin/**/\"p.bin\"\n");"#),
+        Some(".incbin")
+    );
 
     assert_eq!(found("opts.include(\"x\");"), None);
     assert_eq!(found("cfg.include = \"x\";"), None);
@@ -5564,14 +5884,51 @@ fn assembler_file_reads_and_macros_are_refused() {
     assert_eq!(found(r#"__asm__(".macro emit\n.endm\n");"#), Some(".macro"));
     assert_eq!(found(".macros x"), None);
     assert_eq!(found("cfg.macro(x);"), None);
-    assert_eq!(found(".endm"), None);
 
     // `.rept` bodies take `\()`, which splits a directive name in two.
     assert_eq!(
         found(".rept 1\n.inc\\()bin \"p.bin\"\n.endr"),
         Some(".rept")
     );
-    assert_eq!(found(".inc\\()bin \"p.bin\""), Some(r"\()"));
+
+    // Openers have spellings the list above lacks, but every body needs its
+    // closing directive: `.irep` is GNU as for `.irp`, `.rep` is `.rept`,
+    // and a count may follow the name with no blank.
+    assert_eq!(
+        found(".irep op,incbin\n.\\op \"p.bin\"\n.endr"),
+        Some(".endr")
+    );
+    for opener in [
+        ".IREPC c,ab",
+        ".irp\"op\",x",
+        ".rept(1)",
+        ".rept-1+2",
+        ".rep~-2",
+        ".REP!0",
+    ] {
+        assert_eq!(
+            found(&format!("{opener}\n.endr")),
+            Some(".endr"),
+            "{opener}"
+        );
+    }
+    assert_eq!(
+        found(".rep(1)\n.rep(1)\n.inc\\\\()()bin \"p.bin\"\n.endr\n.endr"),
+        Some(".endr")
+    );
+    assert_eq!(found(".macro\"emit\"\n.endmacro"), Some(".endmacro"));
+    assert_eq!(found(".endm"), Some(".endm"));
+    // The opener may come from another file; the body still closes here.
+    assert_eq!(found("OPEN\\()bin \"p.bin\"\n.ENDR"), Some(".endr"));
+    assert_eq!(found(".endrx"), None);
+
+    // Outside a body the assembler rejects `\()`, so it is not refused on
+    // its own: libstdc++'s <regex> scanner spells it.
+    assert_eq!(found(".inc\\()bin \"p.bin\""), None);
+    assert_eq!(found(r#"const char* s = ".[\\()*+?{|^$";"#), None);
+    // zstd's sequence fields and comments.
+    assert_eq!(found("outSeqs[i].rep = 0;"), None);
+    assert_eq!(found(" * ZSTD_Sequence.rep is effectively unused."), None);
     assert_eq!(found(".altmacro\n"), Some(".altmacro"));
     assert_eq!(found(".altmacro_x"), None);
 
@@ -5585,6 +5942,28 @@ fn assembler_file_reads_and_macros_are_refused() {
         Some(".incbin")
     );
     assert_eq!(found("void f() { asm((text())); }"), Some("asm((...))"));
+}
+
+/// The compile-first path scans each file as written, before the
+/// preprocessor joins a line that ends in a backslash to the next one.
+#[test]
+fn raw_scan_reads_continued_lines_both_ways() {
+    let found = |text: &str| cc_raw_assembler_hidden_input(text.as_bytes());
+    assert_eq!(found(".inc\\\nbin \"p.bin\""), Some(".incbin"));
+    assert_eq!(found(".inc\\ \t\r\nbin \"p.bin\""), Some(".incbin"));
+    assert_eq!(found(".rep(1)\n.end\\\nr"), Some(".endr"));
+    assert_eq!(
+        found("__asm__(\".inc\\\nbin \\\"p.bin\\\"\");"),
+        Some(".incbin")
+    );
+    // A plain `.s` file is not preprocessed: `.endr` closes a body there.
+    assert_eq!(found(".endr\\\nx"), Some(".endr"));
+    assert_eq!(found("#define F(x) \\\n  ((x) + 1)\n"), None);
+
+    let join = |text: &str| cc_join_continued_lines(text.as_bytes()).map(String::from_utf8);
+    assert_eq!(join("a\\\nb\\ \t\r\nc\\\\\nd"), Some(Ok("abc\\d".into())));
+    assert_eq!(join(r"a\b \ c\"), None);
+    assert_eq!(join("a\\ \rb"), None);
 }
 
 /// C23 delimited escapes survive `-E` as written, so only the string
@@ -5605,6 +5984,19 @@ fn real_probe_refuses_a_directive_behind_a_delimited_escape() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains(".incbin"), "{refused}");
+}
+
+#[test]
+fn assembler_scan_handles_each_possible_marker_on_its_own() {
+    let escaped = br#""\x2e" "incbin \"payload\"""#;
+    for scan in [cc_assembler_hidden_input, cc_raw_assembler_hidden_input] {
+        assert_eq!(scan(b"int value;"), None);
+        assert_eq!(scan(b".endm"), Some(".endm"));
+        assert_eq!(scan(escaped), Some(".incbin"));
+    }
+    let computed = b"__asm__(expression);";
+    assert_eq!(cc_assembler_hidden_input(computed), Some("asm((...))"));
+    assert_eq!(cc_raw_assembler_hidden_input(computed), None);
 }
 
 /// #1015: an `asm` string hides a directive from a plain text search when
@@ -5748,6 +6140,14 @@ fn real_probe_refuses_sources_that_incbin_a_file() {
     let repeated = write("rept.S", ".rept 1\n.inc\\()bin \"payload.bin\"\n.endr\n");
     let refused = probe(repeated).unwrap_err().to_string();
     assert!(refused.contains(".rept"), "{refused}");
+
+    let counted = write("count.S", ".rept(1)\n.inc\\()bin \"payload.bin\"\n.endr\n");
+    let refused = probe(counted).unwrap_err().to_string();
+    assert!(refused.contains(".endr"), "{refused}");
+
+    // libstdc++'s <regex> scanner spells this string.
+    let regex = write("regex.c", "const char *special = \".[\\\\()*+?{|^$\";\n");
+    assert!(probe(regex).is_ok());
 
     let split = write(
         "split.c",
@@ -6305,8 +6705,7 @@ fn cc_prefix_maps_cfg_isysroot_wins_over_sdkroot_env() {
     );
 }
 
-/// No `-isysroot` and no `SDKROOT` → no `<SDKROOT>` map (the bare
-/// `cc -c` / non-Apple case is left untouched; issue #78 follow-up).
+/// No `-isysroot`, no `SDKROOT` and no probed SDK → no `<SDKROOT>` map.
 #[test]
 fn cc_prefix_maps_cfg_no_sdk_adds_no_sdkroot_map() {
     let parsed =
@@ -7590,7 +7989,7 @@ exit 0
         !preprocess_log.exists(),
         "a captured read set must not preprocess"
     );
-    let memo_key = cc_preprocess_memo_key(&parsed, &maps, "fixture gcc 1.0").unwrap();
+    let memo_key = test_memo_key(&parsed, &maps, "fixture gcc 1.0").unwrap();
     compiler.commit_preprocess_memo(&new_hasher());
     let id_order = cache
         .db()
@@ -8015,6 +8414,126 @@ fn header_probe_indirect_paste_that_can_spell_has_include_is_refused() {
     }
 }
 
+/// Clang's stdint.h builds its limits by pasting a suffix to a number, next to
+/// glibc's definitions of the same names. `#if INT64_MAX == ...` left hundreds
+/// of Firefox's C and C++ units uncached.
+#[test]
+fn header_probe_paste_onto_a_number_cannot_spell_a_probe() {
+    let stdint = "#define __int_c_join(a, b) a ## b\n\
+        #define __int_c(v, suffix) __int_c_join(v, suffix)\n\
+        #define __uint_c(v, suffix) __int_c_join(v##U, suffix)\n\
+        #define __int64_c_suffix __INT64_C_SUFFIX__\n\
+        #define INT64_C(v) __int_c(v, __int64_c_suffix)\n\
+        #define UINT64_C(v) __uint_c(v, __int64_c_suffix)\n\
+        #define INT64_C(c) c ## L\n\
+        #define UINT64_C(c) c ## UL\n\
+        #define INT64_MAX INT64_C(9223372036854775807)\n\
+        #define INT64_MIN (-INT64_C(9223372036854775807)-1)\n\
+        #define UINT64_MAX UINT64_C(18446744073709551615)\n\
+        #define __UINTPTR_MAX UINT64_MAX\n\
+        #define UINTPTR_MAX __UINTPTR_MAX\n";
+    for condition in [
+        "INT64_MAX == 1",
+        "INT64_MIN == 1",
+        "UINT64_MAX == 1",
+        "UINTPTR_MAX == UINT64_MAX",
+    ] {
+        assert_indirect_paste_resolved(&format!("{stdint}#if {condition}\n#endif\n"));
+    }
+    // The same helpers can still spell a probe, with or without `##` in the
+    // argument.
+    for probe in [
+        "__int_c(__has_, include)(<optional.h>)",
+        "__int_c_join(__has##_, include)(<optional.h>)",
+    ] {
+        assert_indirect_paste_refused(&format!(
+            "{stdint}#define PROBE {probe}\n#if PROBE\n#endif\n"
+        ));
+    }
+}
+
+/// A macro used without arguments is followed into its body, and every way its
+/// body can still reach a probe is refused.
+#[test]
+fn header_probe_paste_behind_an_object_macro_is_refused_when_it_can_spell_a_probe() {
+    let helpers = "#define JOIN(a, b) a##b\n#define CALL(f) f(<optional.h>)\n";
+    for text in [
+        // The operator itself, one and two macros away.
+        "#define OP JOIN(__has_, include)\n#if CALL(OP)\n#endif\n",
+        "#define OP JOIN(__has_, include)\n#define OUTER OP\n#if CALL(OUTER)\n#endif\n",
+        // An operand that is a macro may expand to any text.
+        "#define TAIL include\n#define OP JOIN(__has_, TAIL)\n#if CALL(OP)\n#endif\n",
+        // The helper's name alone: its arguments come from somewhere else.
+        "#define OP JOIN\n#define APPLY(f, args) f args\n#if APPLY(OP, (__has_, include))(<optional.h>)\n#endif\n",
+        // Only the second definition can spell it.
+        "#define OP 1\n#define OP JOIN(__has_, include)\n#if CALL(OP)\n#endif\n",
+        // A macro that reaches itself is not followed forever.
+        "#define OP JOIN(1, 2) LOOP\n#define LOOP OP JOIN(__has_, include)\n#if CALL(OP)\n#endif\n",
+        // An operand pasted in the argument, by name and by value.
+        "#define HALF(x) JOIN(x##has_, include)\n#if HALF(__)(<optional.h>)\n#endif\n",
+        "#define AB __has_\n#define TWICE(x, y) JOIN(x, y)\n#define OP TWICE(A##B, include)\n#if CALL(OP)\n#endif\n",
+        // Nothing asks the store for `AB`, so it may be a macro not seen here.
+        "#define TWICE(x, y) JOIN(x, y)\n#define OP TWICE(A##B, include)\n#if CALL(OP)\n#endif\n",
+        "#define HALF(x) JOIN(x##_, include)\n#if HALF(1 + 2)\n#endif\n",
+        // The pasted name is a macro that pastes the probe. `ZERO` is there
+        // because a bare use beside the paste must not decide the answer.
+        "#define FOO(x) __has_ ## include(x)\n#if JOIN(FO, O)(<optional.h>)\n#endif\n",
+        "#define FOO(x) __has_ ## include(x)\n#define ZERO 0\n#define WRAP(a, b) ZERO + JOIN(a, b)\n#if WRAP(FO, O)(<optional.h>)\n#endif\n",
+        "#define FOO __has_ ## include\n#define OP FO ## O\n#if CALL(OP)\n#endif\n",
+        // The number is followed by the half that the next paste completes.
+        "#define TAIL 2 __has_\n#define HALF(p) JOIN(1##p, include)\n#define OUTER(x) HALF(x)\n#if CALL(OUTER(TAIL))\n#endif\n",
+    ] {
+        assert_indirect_paste_refused(&format!("{helpers}{text}"));
+    }
+    for text in [
+        "#define OP JOIN(1, 2)\n#define OUTER OP\n#if OUTER\n#endif\n",
+        "#define SUFFIX L\n#define OP JOIN(1, SUFFIX)\n#if OP\n#endif\n",
+        "#define HALF(x) JOIN(x##U, L)\n#if HALF(7)\n#endif\n",
+        // Passed by name, so only its body shows that it pastes a number.
+        "#define HALF(x, y) JOIN(x##U, y)\n#define OVER(n) (n > HALF(7, include))\n#if CALL(OVER)\n#endif\n",
+        // Passed by name, and no argument can make its paste a probe.
+        "#define FIX(x) FIXED_ ## x\n#if CALL(FIX)\n#endif\n",
+        // The pasted name is a macro whose own paste is harmless.
+        "#define FOO(x) FIXED_ ## x\n#if JOIN(FO, O)(1)\n#endif\n",
+    ] {
+        assert_indirect_paste_resolved(&format!("{helpers}{text}"));
+    }
+}
+
+/// Macros that share helpers form a graph with 2^40 paths here. Each is
+/// followed once, so a key is not held up by walking them all.
+#[test]
+fn header_probe_paste_follows_a_shared_object_macro_once() {
+    let mut text = String::from("#define JOIN(a, b) a##b\n#define A0 1\n#define B0 1\n");
+    for level in 1..=40 {
+        let below = level - 1;
+        text.push_str(&format!(
+            "#define A{level} A{below} B{below}\n#define B{level} B{below} A{below}\n"
+        ));
+    }
+    text.push_str("#define CALL(f) f(<optional.h>)\n#define OP A40 JOIN(__has_, include)\n#if CALL(OP)\n#endif\n");
+    assert_indirect_paste_refused(&text);
+}
+
+#[test]
+fn header_probe_paste_refuses_a_macro_chain_too_deep_to_follow() {
+    let chain = |depth: usize| {
+        let mut text = String::from("#define JOIN(a, b) a##b\n#define Z1 JOIN(1, 2)\n");
+        for level in 2..=depth {
+            text.push_str(&format!("#define Z{level} Z{}\n", level - 1));
+        }
+        // Its arguments could spell a probe, so `WRAP` is followed.
+        text.push_str(&format!(
+            "#define WRAP(a, b) Z{depth} JOIN(a, b)\n#if WRAP(3, 4)\n#endif\n"
+        ));
+        text
+    };
+    // `WRAP` itself is the first of the macros followed.
+    assert_indirect_paste_resolved(&chain(CC_PASTE_FOLLOW_DEPTH - 1));
+    assert_indirect_paste_refused(&chain(CC_PASTE_FOLLOW_DEPTH));
+    assert_indirect_paste_refused(&chain(100_000));
+}
+
 #[test]
 fn header_probe_scanner_binds_constant_arguments_to_token_paste_helpers() {
     let text = b"#define JOIN3(a,b,c) a##b##c\n#define INT_MAX_FOR(n) JOIN3(INT,n,_MAX)\n#define INT64_MAX 1\n#define HAS(x) __has_include(x)\n#if INT_MAX_FOR(64) && HAS(<optional.h>)\n#endif\n";
@@ -8360,14 +8879,23 @@ fn a_probe_rechecks_a_symlink_whose_target_appears_after_the_key() {
     let temp = tempfile::tempdir().unwrap();
     let (parsed, source, include) =
         probing_unit(temp.path(), "#if __has_include(<optional.h>)\n#endif\n");
-    let target = temp.path().join("target");
+    // Outside every listed directory, so only the probe's own stamp can
+    // notice the target appearing.
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let target = elsewhere.join("target");
     std::os::unix::fs::symlink(&target, include.join("optional.h")).unwrap();
+    for dir in [&include, &temp.path().to_path_buf()] {
+        settle(dir);
+    }
     let names =
         cc_shadowing_names(&parsed, &[source], &crate::cache_key::FileHasher::new()).unwrap();
     let (digest, stamps) = digest_cc_shadowing_names_stamped(&parsed, &names, None).unwrap();
     assert!(
-        stamps.is_none(),
-        "a directory stamp cannot prove symlink target availability"
+        stamps.as_ref().is_some_and(|stamps| stamps
+            .iter()
+            .any(|(_, stamp)| *stamp == CcListingStamp::Available(false))),
+        "settled directories vouch for a probed unit, with the probe stamped beside them"
     );
     let compiler = CcCompiler::new();
     compiler
@@ -8377,10 +8905,35 @@ fn a_probe_rechecks_a_symlink_whose_target_appears_after_the_key() {
             names: Some(names),
             stamps,
             order: None,
+            lookups: None,
         }));
     assert!(compiler.include_dir_names_still_match(&parsed));
     fs::write(&target, "int value;\n").unwrap();
     assert!(!compiler.include_dir_names_still_match(&parsed));
+}
+
+#[test]
+fn an_availability_stamp_holds_only_while_the_answer_is_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let candidate = temp.path().join("optional.h");
+    assert!(CcListingStamp::Available(false).holds(&candidate));
+    assert!(!CcListingStamp::Available(true).holds(&candidate));
+    fs::write(&candidate, "int x;\n").unwrap();
+    assert!(CcListingStamp::Available(true).holds(&candidate));
+    assert!(!CcListingStamp::Available(false).holds(&candidate));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_absent_stamp_breaks_when_a_dangling_symlink_appears() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let stamp = CcListingStamp::take(&missing).unwrap();
+    assert_eq!(stamp, CcListingStamp::Absent);
+    assert!(stamp.holds(&missing));
+    std::os::unix::fs::symlink(temp.path().join("nowhere"), &missing).unwrap();
+    assert!(!stamp.holds(&missing));
+    assert_eq!(CcListingStamp::take(&missing), None);
 }
 
 #[cfg(unix)]
@@ -9076,6 +9629,7 @@ fn a_stamped_recheck_notices_a_header_added_after_the_key() {
                 names: Some(names.clone()),
                 stamps,
                 order: None,
+                lookups: None,
             }));
         stamped
     };
@@ -9137,6 +9691,390 @@ fn listing_stamps_break_on_any_entry_change() {
     assert!(stamp.holds(&dir));
     fs::remove_file(dir.join("a.h")).unwrap();
     assert!(!stamp.holds(&dir));
+}
+
+/// A held listing serves later units only while its directory is exactly as
+/// it was when read.
+#[cfg(unix)]
+#[test]
+fn a_held_listing_is_used_until_its_directory_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("include");
+    fs::create_dir(&dir).unwrap();
+    let stamp = || crate::cache_key::FileFingerprint::from_path(&dir).unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    let add = |name: &str| {
+        let before = stamp();
+        fs::write(dir.join(name), "").unwrap();
+        // The same mtime each time: only the ctime tells the changes apart,
+        // once the filesystem's clock has ticked.
+        loop {
+            fs::File::open(&dir).unwrap().set_modified(past).unwrap();
+            if stamp().ctime_ns != before.ctime_ns {
+                break;
+            }
+        }
+    };
+    let shared = std::sync::Mutex::new(CcSharedListings::default());
+    let listed = std::cell::Cell::new(0);
+    let read = |now_ns: i64| {
+        let list = |dir: &Path| {
+            listed.set(listed.get() + 1);
+            CcDirectoryListing::read(dir)
+        };
+        let listing = CcStampedListing::read_through(&dir, now_ns, &shared, list)
+            .unwrap()
+            .listing;
+        (listing.map(|listing| listing.names.len()), listed.get())
+    };
+    let now = crate::cache_key::wall_clock_ns();
+    let settled = now + 10_000_000_000;
+
+    add("a.h");
+    assert_eq!(read(now), (Some(1), 1));
+    assert_eq!(read(now), (Some(1), 2), "its ctime is still recent");
+    assert_eq!(read(settled), (Some(1), 3));
+    assert_eq!(read(settled), (Some(1), 3), "held");
+    let weight = CcDirectoryListing::read(&dir).unwrap().unwrap().weight();
+    assert_eq!(shared.lock().unwrap().weight, weight);
+
+    add("b.h");
+    assert_eq!(read(settled), (Some(2), 4));
+    assert_eq!(read(settled), (Some(2), 4), "held");
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(read(settled), (None, 5));
+}
+
+/// One directory has many `../` spellings, and is listed once for all.
+#[cfg(unix)]
+#[test]
+fn a_held_listing_answers_for_every_path_to_its_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    for dir in ["a", "b"] {
+        fs::create_dir(temp.path().join(dir)).unwrap();
+        settle(&temp.path().join(dir));
+    }
+    let shared = std::sync::Mutex::new(CcSharedListings::default());
+    let settled = crate::cache_key::wall_clock_ns() + 10_000_000_000;
+    let listed = std::cell::RefCell::new(Vec::new());
+    for path in ["a", "b/../a", "b", "a/../b"] {
+        CcStampedListing::read_through(&temp.path().join(path), settled, &shared, |dir| {
+            listed.borrow_mut().push(path);
+            CcDirectoryListing::read(dir)
+        })
+        .unwrap();
+    }
+    assert_eq!(listed.into_inner(), ["a", "b"]);
+
+    let fingerprint = crate::cache_key::FileFingerprint::from_path(&temp.path().join("a")).unwrap();
+    let on = |device| CcListedDirectory::new(&fingerprint, device);
+    assert_eq!(on(1), on(1));
+    assert_ne!(on(1), on(2), "inodes repeat across devices");
+}
+
+#[test]
+fn a_candidate_counts_as_new_from_any_write_on_the_way_to_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("a/sub")).unwrap();
+    fs::write(root.join("a/sub/x.h"), "").unwrap();
+    fs::write(root.join("a/y.h"), "").unwrap();
+    let mtime = |path: &str| {
+        crate::cache_key::FileFingerprint::from_path(&root.join(path))
+            .unwrap()
+            .mtime_ns
+    };
+    let written = |dir: &str, operand: &str, since: i64| {
+        cc_candidate_written_since(&root.join(dir), Path::new(operand), since)
+    };
+    let long_ago = 1;
+    let later = mtime("a/sub/x.h") + 60_000_000_000;
+    assert!(written("a", "sub/x.h", long_ago));
+    assert!(!written("a", "sub/x.h", later));
+    assert!(!written("a", "missing.h", long_ago));
+    assert!(written("a", "sub/missing.h", long_ago), "`sub` is new");
+    assert!(!written("a", "../missing.h", long_ago), "`..` was there");
+    assert!(written("a/sub", "../y.h", long_ago));
+
+    // A link counts by its own stamp and by its target's.
+    #[cfg(unix)]
+    {
+        let since = later;
+        let now = std::time::SystemTime::now();
+        fs::File::open(root.join("a/y.h"))
+            .unwrap()
+            .set_modified(now + std::time::Duration::from_secs(3600))
+            .unwrap();
+        assert!(written("a", "y.h", since));
+        std::os::unix::fs::symlink("y.h", root.join("a/link.h")).unwrap();
+        assert!(written("a", "link.h", since), "the target is new");
+        std::os::unix::fs::symlink("gone.h", root.join("a/dangling.h")).unwrap();
+        assert!(written("a", "dangling.h", long_ago), "the link is new");
+    }
+}
+
+/// Renaming leaves a directory's own mtime, which tells it from a write.
+#[cfg(unix)]
+#[test]
+fn what_arrived_during_a_run_is_told_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for file in ["src/w.h", "a/sys/x.h", "stage/w.h"] {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+    for dir in ["src", "a", "a/sys", "stage", "."] {
+        settle(&root.join(dir));
+    }
+    let long_after = crate::cache_key::stamp_clock_ns() + 60_000_000_000;
+    let long_before = crate::cache_key::stamp_clock_ns() - 5_000_000_000;
+    let moved = |dir: &str, since| {
+        let kept = HashSet::from([temp.path(), root.as_path()]);
+        CcWays::new(since, kept).changed(&root.join(dir))
+    };
+    // `settle` sets the mtime as a rename leaves it: only the ctime is new.
+    assert!(moved("src", long_before));
+    assert!(!moved("src", long_after));
+    assert!(!moved("missing", long_before));
+    fs::write(root.join("w.o"), "").unwrap();
+    fs::write(root.join("a/w.o"), "").unwrap();
+    assert!(!moved("a", long_before), "written to");
+    assert!(moved("a/sys", long_before));
+    fs::write(root.join("a/sys/w.o"), "").unwrap();
+    assert!(!moved("a/sys", long_before));
+    settle(&root.join("a"));
+    assert!(moved("a/sys", long_before), "`a` was moved");
+    settle(&root.join("a/sys"));
+    let kept = [root.join("a"), root.join("a/sys")];
+    for (kept, changed) in [(&kept[..1], true), (&kept[1..], false)] {
+        let kept = kept.iter().map(PathBuf::as_path).collect();
+        let mut ways = CcWays::new(long_before, kept);
+        // The second answer comes from the first.
+        for file in ["a/sys/x.h", "a/sys/x.h", "a/sys/y.h"] {
+            assert_eq!(ways.changed(&root.join(file)), changed, "{file}");
+        }
+    }
+    fs::write(root.join("a/sys/v.o"), "").unwrap();
+
+    let destination = |path: &str| {
+        let path = root.join(path);
+        let leads = lookups::Destination::of(&path);
+        lookups::Destinations::from([(path, leads)])
+    };
+    let absent = lookups::Destinations::from([(root.join("a"), None)]);
+    let reads = [root.join("src/w.h")];
+    let found = [(root.join("a"), PathBuf::from("sys/x.h"))];
+    let arrivals =
+        |before, after, found: &[_], since| cc_arrivals(Some(before), after, &reads, found, since);
+    let a = destination("a");
+    let later = Some(long_after);
+    assert_eq!(arrivals(&a, &a, &found, later), CcArrivals::None);
+    assert_eq!(arrivals(&absent, &a, &found, later), CcArrivals::Found);
+    assert_eq!(arrivals(&absent, &a, &[], later), CcArrivals::None);
+    assert_eq!(arrivals(&a, &absent, &[], later), CcArrivals::Replaced);
+    // The includer's directory was moved, then only the candidate's.
+    let since = Some(long_before);
+    assert_eq!(arrivals(&a, &a, &[], since), CcArrivals::Replaced);
+    fs::write(root.join("src/w.o"), "").unwrap();
+    assert_eq!(arrivals(&a, &a, &[], since), CcArrivals::None);
+    assert_eq!(arrivals(&a, &a, &found, since), CcArrivals::Found);
+    assert_eq!(arrivals(&a, &a, &found, None), CcArrivals::None);
+    assert_eq!(arrivals(&absent, &a, &found, None), CcArrivals::Found);
+    fs::write(root.join("a/v.o"), "").unwrap();
+    assert!(!moved("a/sys", long_before));
+    assert_eq!(
+        arrivals(&a, &a, &found, since),
+        CcArrivals::Found,
+        "the header is new"
+    );
+    assert_eq!(
+        cc_arrivals(None, &a, &reads, &found, later),
+        CcArrivals::None
+    );
+}
+
+/// Links count by when they were made, also behind other links, and a
+/// directory only when the one above it changed too.
+#[cfg(unix)]
+#[test]
+fn a_way_changes_with_its_links_and_renames() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["c", "g/v1", "g/v2"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("x.h"), "").unwrap();
+        settle(&root.join(dir));
+    }
+    symlink("cur", root.join("g/cfg")).unwrap();
+    symlink("v1", root.join("g/cur")).unwrap();
+    symlink("../g/cfg", root.join("c/cfg")).unwrap();
+    symlink("loop", root.join("c/loop")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let since = crate::cache_key::stamp_clock_ns();
+    let kept = root.join("g");
+    let changed = |path: &str, kept: &[&Path]| {
+        CcWays::new(since, kept.iter().copied().collect()).changed(&root.join(path))
+    };
+    for path in ["c/cfg/x.h", "c/loop/x.h", "c/../c/x.h", "g/v1/x.h"] {
+        assert!(!changed(path, &[]), "{path}");
+    }
+
+    let mode = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(root.join("g/v1"), mode).unwrap();
+    assert!(!changed("g/v1/x.h", &[]), "`g` is as it was");
+    fs::remove_file(root.join("g/cur")).unwrap();
+    assert!(
+        changed("g/v1/x.h", &[]),
+        "`v1` may have come with the write"
+    );
+    assert!(!changed("g/v2/x.h", &[]));
+    symlink("v2", root.join("g/cur")).unwrap();
+    assert!(changed("c/cfg/x.h", &[]));
+    assert!(changed("c/cfg/x.h", &[&kept]), "the link is below `g`");
+    let cur = root.join("g/cur");
+    assert!(changed("g/cur/x.h", &[]));
+    assert!(!changed("g/cur/x.h", &[&cur]));
+
+    // Another spelling of a kept directory, after a retargeted link or not.
+    let v1 = root.join("g/v1");
+    assert!(changed("c/../g/v1/x.h", &[]));
+    assert!(!changed("c/../g/v1/x.h", &[&v1]));
+    assert!(changed("g/cur/../v1/x.h", &[&v1]));
+
+    // Put back or never moved: a header that was read is taken to be the
+    // same, and one that was not is asked about.
+    let v1_leads = lookups::Destination::of(&v1);
+    let leads = lookups::Destinations::from([(v1.clone(), v1_leads)]);
+    let arrivals =
+        |reads: &[_], found: &[_]| cc_arrivals(Some(&leads), &leads, reads, found, Some(since));
+    let unread = (v1.clone(), PathBuf::from("x.h"));
+    assert_eq!(arrivals(&[v1.join("x.h")], &[]), CcArrivals::None);
+    assert_eq!(arrivals(&[], &[unread]), CcArrivals::Found);
+}
+
+/// The includes of a fresh read set become the proof of its memo, unless a
+/// file they find came too late for the compile.
+#[test]
+fn the_includes_of_a_read_set_are_kept_with_its_memo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("unit.c");
+    fs::write(&source, "#ifdef NO\n#include \"no.h\"\n#endif\n").unwrap();
+    fs::write(root.join("no.h"), "int no;\n").unwrap();
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.to_path_buf()),
+        None,
+        root.to_path_buf(),
+    );
+    let parsed = CcArgs::parse_for(&s(&["cc", "-c", "unit.c"]), &env).unwrap();
+    let hasher = crate::cache_key::FileHasher::new();
+    let names = cc_shadowing_names(&parsed, std::slice::from_ref(&source), &hasher).unwrap();
+    let compiler = CcCompiler::new();
+    let earlier = |memo: &str| Some((memo.to_owned(), vec!["earlier".to_owned()]));
+    let look_up = |names: &CcShadowingNames, accepted: Option<(String, Vec<String>)>, complete| {
+        compiler
+            .pending_preprocess_memo
+            .replace(Some(PendingCcPreprocessMemo {
+                memo_key: "key".into(),
+                preprocessed_hash: "memo".into(),
+                fingerprints: Vec::new(),
+                prefix_maps: Vec::new(),
+                captured: true,
+                shadowing: None,
+                lookups: None,
+            }));
+        let search = lookups::IncludeSearch::new(&parsed, &parsed, &[], false).unwrap();
+        let sources = std::slice::from_ref(&source);
+        compiler.look_up_includes(search, sources, names, accepted.clone(), &hasher, |found| {
+            assert_eq!(found, [(root.to_path_buf(), PathBuf::from("no.h"))]);
+            complete
+        })
+    };
+    let keyed = look_up(&names, earlier("memo"), true).unwrap();
+    assert_eq!(keyed.memo, "memo");
+    assert!(keyed.hold());
+    let proof = || {
+        let pending = compiler.pending_preprocess_memo.borrow();
+        let proof = pending.as_ref().unwrap().lookups.clone().unwrap();
+        lookups::Proof::decode(&proof).unwrap()
+    };
+    assert_eq!(&proof().operands, keyed.lookups.operands());
+    assert_eq!(proof().contents, lookups::contents_digest(&names.contents));
+    assert_eq!(proof().answers, [keyed.answers.as_str(), "earlier"]);
+    look_up(&names, earlier("another memo"), true).unwrap();
+    assert_eq!(proof().answers, [keyed.answers.as_str()]);
+
+    assert!(look_up(&names, None, false).is_err());
+    assert!(
+        compiler.pending_preprocess_memo.borrow().is_none(),
+        "nothing is recorded"
+    );
+    let mut other = names.clone();
+    other.contents = vec!["other".into()];
+    assert!(look_up(&other, None, true).is_err());
+
+    // A key stands while its includes find the same files.
+    let (digest, stamps) = digest_cc_shadowing_names_stamped(&parsed, &names, None).unwrap();
+    compiler
+        .pending_include_dir_digest
+        .replace(Some(PendingIncludeDirDigest {
+            digest,
+            names: Some(names),
+            stamps,
+            order: None,
+            lookups: Some(keyed),
+        }));
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    fs::remove_file(root.join("no.h")).unwrap();
+    assert!(!compiler.include_dir_names_still_match(&parsed));
+}
+
+/// A symlink that leads elsewhere while it is listed must not leave the other
+/// directory's names under this one's fingerprint.
+#[cfg(unix)]
+#[test]
+fn a_listing_read_while_its_symlink_moved_is_not_held() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("include");
+    for (dir, header) in [("a", "a.h"), ("b", "b.h")] {
+        let dir = temp.path().join(dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(header), "").unwrap();
+        settle(&dir);
+    }
+    let lead_to = |dir: &str| {
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+    };
+    let shared = std::sync::Mutex::new(CcSharedListings::default());
+    let settled = crate::cache_key::wall_clock_ns() + 10_000_000_000;
+    lead_to("a");
+    let moved = |dir: &Path| {
+        lead_to("b");
+        CcDirectoryListing::read(dir)
+    };
+    CcStampedListing::read_through(&link, settled, &shared, moved).unwrap();
+    lead_to("a");
+    let read = CcStampedListing::read_through(&link, settled, &shared, CcDirectoryListing::read);
+    let names = &read.unwrap().listing.unwrap().names;
+    assert!(names.contains(OsStr::new("a.h")), "{names:?}");
+}
+
+#[test]
+fn a_listing_weighs_its_names_once_per_set() {
+    let weight = |names: &[&str], folded: bool| {
+        CcDirectoryListing {
+            names: names.iter().map(std::ffi::OsString::from).collect(),
+            folded: folded.then(|| names.iter().map(|name| name.to_string()).collect()),
+        }
+        .weight()
+    };
+    assert_eq!(weight(&[], false), 256);
+    assert_eq!(weight(&["a", "bcd"], false), 256 + 49 + 51);
+    assert_eq!(weight(&["a", "bcd"], true), 256 + 2 * (49 + 51));
 }
 
 /// The case probe agrees with the filesystem, and a listing it cannot
@@ -9375,6 +10313,7 @@ fn direct_inputs_digest_follows_names_and_content_only() {
             mtime_ns: 2,
             ctime_ns: 3,
             inode: 4,
+            refs_id: None,
         },
         observed_ns: 0,
     };
@@ -9715,10 +10654,7 @@ fn dependency_out_dir_maps_drop_the_metadata_hash() {
     );
 
     // The same memo, then: `-I` differs only by the hash.
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let memo = |maps: &[CcPrefixMap], include: &str| {
         let parsed = CcArgs::parse(&[
             compiler.clone(),
@@ -9727,7 +10663,7 @@ fn dependency_out_dir_maps_drop_the_metadata_hash() {
             format!("-I{include}"),
         ])
         .unwrap();
-        cc_preprocess_memo_key(&parsed, maps, "test compiler version").unwrap()
+        test_memo_key(&parsed, maps, "test compiler version").unwrap()
     };
     assert_eq!(memo(&check, check_z), memo(&test, test_z));
     assert_ne!(
@@ -9838,10 +10774,7 @@ fn dependency_out_dir_maps_drop_the_metadata_hash() {
 /// two build directories share the memo, unmapped they do not.
 #[test]
 fn memo_key_maps_environment_values_like_arguments() {
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
     let maps_for = |job: &str| {
         vec![CcPrefixMap {
@@ -9855,7 +10788,7 @@ fn memo_key_maps_environment_values_like_arguments() {
             "CPATH",
             format!("/work/{job}/target/debug/build/kt-sys-1/out/include"),
         );
-        cc_preprocess_memo_key(&invocation, &maps_for(job), "test compiler version").unwrap()
+        test_memo_key(&invocation, &maps_for(job), "test compiler version").unwrap()
     };
     let a = key("job-a");
     let b = key("job-b");
@@ -9867,7 +10800,7 @@ fn memo_key_maps_environment_values_like_arguments() {
     elsewhere_invocation
         .invocation_env
         .set("CPATH", "/elsewhere/include");
-    let elsewhere = cc_preprocess_memo_key(
+    let elsewhere = test_memo_key(
         &elsewhere_invocation,
         &maps_for("job-a"),
         "test compiler version",
@@ -10049,6 +10982,7 @@ fn only_a_captured_memo_is_handed_to_the_daemon_and_discarding_forgets_it() {
             mtime_ns: 2,
             ctime_ns: 3,
             inode: 4,
+            refs_id: None,
         },
         observed_ns: 3 + crate::cache_key::HASH_SETTLE_NS,
     };
@@ -10059,6 +10993,7 @@ fn only_a_captured_memo_is_handed_to_the_daemon_and_discarding_forgets_it() {
         prefix_maps: Vec::new(),
         captured,
         shadowing: None,
+        lookups: Some(b"proof".to_vec()),
     };
     let compiler = CcCompiler::new();
     assert!(compiler.captured_preprocess_memo().is_none());
@@ -10074,6 +11009,7 @@ fn only_a_captured_memo_is_handed_to_the_daemon_and_discarding_forgets_it() {
     let memo = compiler.captured_preprocess_memo().unwrap();
     assert_eq!(memo.memo_key, "k".repeat(64));
     assert_eq!(memo.preprocessed_hash, "p".repeat(64));
+    assert_eq!(memo.lookups.as_deref(), Some(&b"proof"[..]));
     assert_eq!(
         memo.inputs,
         vec![crate::daemon_publish::memo_input_for_wire(&input)]
@@ -10158,6 +11094,121 @@ fn a_memo_identity_is_portable_only_when_every_root_is_mapped() {
         ),
         "a working directory the catch-all sentinel stands for is this checkout's"
     );
+    let source_only = vec![
+        CcPrefixMap {
+            from: "/tmp/oot-build".to_string(),
+            to: CC_BUILD_SENTINEL.to_string(),
+        },
+        CcPrefixMap {
+            from: "/src/lib".to_string(),
+            to: CC_SOURCE_SENTINEL.to_string(),
+        },
+        CcPrefixMap {
+            from: "/tmp/checkout".to_string(),
+            to: CC_BASE_SENTINEL.to_string(),
+        },
+    ];
+    assert!(
+        !cc_memo_identity_portable(
+            &parse(&["cc", "-I/tmp/checkout/include", "-c", "/src/lib/a.c"]),
+            Path::new("/tmp/checkout/build"),
+            &source_only
+        ),
+        "a source only the source sentinel covers"
+    );
+    // The maps the wrapper derives for a build directory beside the sources:
+    // the working directory takes the build sentinel, and the root covers it.
+    #[cfg(unix)]
+    {
+        let beside = parse(&[
+            "cc",
+            "-I/work/checkout/include",
+            "-I.",
+            "-c",
+            "/work/checkout/src/a.c",
+        ]);
+        let derived = cc_prefix_maps_for(&beside, cwd);
+        assert_eq!(
+            cc_mapped_path(cwd, &derived),
+            CC_BUILD_SENTINEL,
+            "{derived:?}"
+        );
+        assert!(
+            cc_memo_identity_portable(&beside, cwd, &derived),
+            "{derived:?}"
+        );
+    }
+}
+
+/// pkg-config flags name `-I` directories under the sysroot. They are the
+/// toolchain's, so they do not make the identity this checkout's own.
+#[test]
+fn an_include_under_the_named_sysroot_keeps_a_memo_identity_portable() {
+    let maps = vec![CcPrefixMap {
+        from: "/work/checkout".to_string(),
+        to: CC_ROOT_SENTINEL.to_string(),
+    }];
+    let portable_from = |cwd: &str, flags: &[&str], source: &str| {
+        let mut argv = vec!["cc".to_string()];
+        argv.extend(flags.iter().map(|flag| (*flag).to_string()));
+        argv.extend(["-c".to_string(), source.to_string()]);
+        cc_memo_identity_portable(&CcArgs::parse(&argv).unwrap(), Path::new(cwd), &maps)
+    };
+    let portable = |flags: &[&str]| portable_from("/work/checkout/build", flags, "a.c");
+    let gtk = "-I/toolchain/sysroot/usr/include/gtk-3.0";
+
+    assert!(portable(&["--sysroot", "/toolchain/sysroot", gtk]));
+    assert!(portable(&["--sysroot=/toolchain/sysroot", gtk]));
+    assert!(portable(&["-isysroot", "/toolchain/sysroot", gtk]));
+    assert!(!portable(&[gtk]), "no sysroot named");
+    assert!(
+        !portable(&["--sysroot=/toolchain/sysroot", "-I/tmp/gen"]),
+        "a directory outside the sysroot"
+    );
+    assert!(
+        !portable(&[
+            "--sysroot=/toolchain/sysroot",
+            "-I/toolchain/sysroot-other/include"
+        ]),
+        "a sibling whose name starts the same"
+    );
+    assert!(
+        !portable(&["--sysroot=/", "-I/tmp/gen"]),
+        "`/` as the sysroot covers every path and vouches for none"
+    );
+    assert!(
+        !portable(&[
+            "--sysroot=/toolchain/sysroot",
+            "-I/toolchain/sysroot/../../tmp/gen"
+        ]),
+        "a `..` that climbs out of the sysroot"
+    );
+    assert!(
+        !portable(&[
+            "--sysroot=/toolchain/old",
+            "--sysroot=/toolchain/sysroot",
+            "-I/toolchain/old/include"
+        ]),
+        "a sysroot a later flag replaced"
+    );
+    // Only `-I` directories: a working directory or a source under the
+    // sysroot is still this checkout's.
+    assert!(
+        !portable_from(
+            "/toolchain/sysroot/work",
+            &["--sysroot=/toolchain/sysroot"],
+            "/work/checkout/a.c"
+        ),
+        "a working directory under the sysroot"
+    );
+    assert!(
+        !portable_from(
+            "/work/checkout/build",
+            &["--sysroot=/toolchain/sysroot"],
+            "/toolchain/sysroot/src/a.c"
+        ),
+        "a source under the sysroot"
+    );
 }
 
 #[test]
@@ -10177,10 +11228,7 @@ fn a_memo_hash_carries_the_path_bound_flag() {
 #[test]
 fn memo_key_ignores_the_order_of_the_prefix_maps() {
     let _lock = crate::test_support::process_state_test_lock();
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
     let map = |from: &str, to: &str| CcPrefixMap {
         from: from.to_string(),
@@ -10195,13 +11243,13 @@ fn memo_key_ignores_the_order_of_the_prefix_maps() {
         map("/tmp/oot-build", CC_BUILD_SENTINEL),
     ];
     assert_eq!(
-        cc_preprocess_memo_key(&parsed, &short_base, "v").unwrap(),
-        cc_preprocess_memo_key(&parsed, &long_base, "v").unwrap()
+        test_memo_key(&parsed, &short_base, "v").unwrap(),
+        test_memo_key(&parsed, &long_base, "v").unwrap()
     );
     let other_targets = vec![map("/work/a/oot-build", CC_BUILD_SENTINEL)];
     assert_ne!(
-        cc_preprocess_memo_key(&parsed, &short_base, "v").unwrap(),
-        cc_preprocess_memo_key(&parsed, &other_targets, "v").unwrap(),
+        test_memo_key(&parsed, &short_base, "v").unwrap(),
+        test_memo_key(&parsed, &other_targets, "v").unwrap(),
         "a different set of targets is a different mapping"
     );
 }
@@ -10316,7 +11364,6 @@ mod properties {
 
     /// Modeled flags outside the families `modeled_value_change` varies.
     const NEUTRAL_UNITS: &[&[&str]] = &[
-        &["-fPIC"],
         &["-Iinclude"],
         &["-Wall"],
         &["-MD"],
@@ -10374,7 +11421,13 @@ mod properties {
     /// flags; `-D` reaches the key through the preprocessor argv instead.
     fn keyed_fields(
         parsed: &CcArgs,
-    ) -> (Option<OptLevel>, Option<u8>, Option<String>, bool, String) {
+    ) -> (
+        Option<OptLevel>,
+        Option<u8>,
+        Option<String>,
+        Option<&'static str>,
+        String,
+    ) {
         (
             parsed.optimization,
             parsed.debug_level,
@@ -10401,6 +11454,11 @@ mod properties {
                 false
             )),
             distinct(&["-g0", "-g1", "-g2", "-g3"]).prop_map(move |(a, b)| (one(a), one(b), false)),
+            distinct(&["-fPIC", "-fpic", "-fPIE", "-fpie"]).prop_map(move |(a, b)| (
+                one(a),
+                one(b),
+                false
+            )),
             distinct(&[
                 "-std=c99",
                 "-std=c11",
@@ -10711,6 +11769,488 @@ fn clang_cl_dash_system_include_consumes_only_its_value() {
     assert_eq!(args[at + 1], "/sdk/include");
 }
 
+/// A check from Firefox's configure on Windows, where the compiler runs
+/// against the Visual Studio toolchain `mach bootstrap` downloads (#1825).
+fn firefox_winsysroot_argv(root: &str) -> Vec<String> {
+    s(&[
+        "clang-cl",
+        "-fms-compatibility-version=19.51",
+        "-winsysroot",
+        root,
+        "conftest.c",
+        "-c",
+        "-IC:/Users/u/.mozbuild/vs/VC/Tools/MSVC/14.51.36231/include",
+    ])
+}
+
+#[test]
+fn clang_cl_toolchain_root_is_cacheable_and_keyed_by_the_probe() {
+    use crate::compiler::flags::{Dialect, FlagClass};
+    for flag in [
+        "/winsysroot",
+        "-winsysroot",
+        "/winsysrootC:\\vs",
+        "-winsysroot/opt/vs",
+    ] {
+        assert_eq!(
+            classify_cc_flag(flag, Dialect::Cl),
+            Some(FlagClass::CapturedByProbe),
+            "{flag}"
+        );
+    }
+    // gcc and clang have no such flag, and clang's own spelling of it is
+    // not one kache knows.
+    assert_eq!(classify_cc_flag("-winsysroot", Dialect::Gnu), None);
+    for dialect in [Dialect::Gnu, Dialect::Cl] {
+        assert_eq!(
+            classify_cc_flag("-Xmicrosoft-windows-sys-root", dialect),
+            None,
+            "{dialect:?}"
+        );
+    }
+
+    // The root is the flag's value under either spelling of a path, and the
+    // token after it is still classified.
+    for root in ["C:/Users/u/.mozbuild/vs", "/home/u/.mozbuild/vs"] {
+        let parsed = CcArgs::parse(&firefox_winsysroot_argv(root)).unwrap();
+        let reasons = parsed.refuse_reasons(&[]);
+        assert!(reasons.is_empty(), "{root}: {reasons:?}");
+        assert_eq!(parsed.sources, [PathBuf::from("conftest.c")]);
+        assert!(cc_flags_need_resolved_invocation(&parsed), "{root}");
+        let args = build_preprocess_args(&parsed);
+        let at = args.iter().position(|arg| arg == "-winsysroot").unwrap();
+        assert_eq!(args[at + 1], root, "the preprocessor needs the root too");
+    }
+    let reasons = refuse_descriptions(&["clang-cl", "-c", "/winsysroot", "/vs", "/unknown", "a.c"]);
+    assert!(reasons.iter().any(|reason| reason.contains("/unknown")));
+    assert!(!reasons.iter().any(|reason| reason.contains("/vs")));
+}
+
+#[test]
+fn a_toolchain_root_is_named_only_by_its_own_flag() {
+    let names = |argv: &[&str]| cc_names_toolchain_root(&CcArgs::parse(&s(argv)).unwrap());
+    for argv in [
+        ["clang-cl", "-c", "/winsysroot", "vs", "a.c"].as_slice(),
+        &["clang-cl", "-c", "-winsysroot", "vs", "a.c"],
+        &["clang-cl", "-c", "/winsysrootvs", "a.c"],
+        &["clang-cl", "-c", "a.c", "-Iinclude", "-winsysroot=vs"],
+        &[
+            "clang",
+            "--driver-mode=cl",
+            "-c",
+            "a.c",
+            "-winsysroot",
+            "vs",
+        ],
+        // The clang driver's spellings, forwarded past clang-cl.
+        &[
+            "clang-cl",
+            "-c",
+            "a.c",
+            "/clang:-Xmicrosoft-windows-sys-root",
+            "/clang:vs",
+        ],
+        &[
+            "clang-cl",
+            "-c",
+            "-clang:-Xmicrosoft-windows-sdk-root",
+            "-clang:kits",
+            "a.c",
+        ],
+    ] {
+        assert!(names(argv), "{argv:?}");
+    }
+    for argv in [
+        ["clang-cl", "-c", "a.c"].as_slice(),
+        // The value of another flag.
+        &["clang-cl", "-c", "/imsvc", "-winsysroot", "a.c"],
+        &[
+            "clang-cl",
+            "-c",
+            "-Iinclude",
+            "/imsvc",
+            "/winsysroot",
+            "a.c",
+        ],
+        // gcc and clang have no such flag.
+        &["clang", "-c", "-winsysroot", "vs", "a.c"],
+        // Another forwarded flag, and a forwarded value that reads like one.
+        &["clang-cl", "-c", "/clang:-fno-finite-math-only", "a.c"],
+        &[
+            "clang-cl",
+            "-c",
+            "/clang:Xmicrosoft-windows-sys-root",
+            "a.c",
+        ],
+        &["clang-cl", "-c", "-Xmicrosoft-windows-sys-root", "a.c"],
+    ] {
+        assert!(!names(argv), "{argv:?}");
+    }
+
+    // clang-cl takes arguments from `CL` and `_CL_` as well.
+    let names_under = |program: &str, variable: &str, value: &str| {
+        let env = InvocationEnv::from_parts([(variable, value)], None, None, PathBuf::from("/"));
+        cc_names_toolchain_root(&CcArgs::parse_for(&s(&[program, "-c", "a.c"]), &env).unwrap())
+    };
+    for (variable, value) in [
+        ("CL", "/winsysroot C:\\vs"),
+        ("_CL_", "/O2 -winsysroot vs"),
+        ("CL", "/clang:-Xmicrosoft-windows-sdk-root /clang:kits"),
+    ] {
+        assert!(
+            names_under("clang-cl", variable, value),
+            "{variable}={value}"
+        );
+        assert!(!names_under("clang", variable, value), "{variable}={value}");
+    }
+    assert!(!names_under("clang-cl", "CL", "/O2"));
+    assert!(!names_under("clang-cl", "CFLAGS", "/winsysroot vs"));
+}
+
+/// A clang-cl whose `-###` follows the `selected` file. Any other call is the
+/// preprocessor: it prints the expansion and, where asked, the read set.
+#[cfg(unix)]
+fn toolchain_root_driver(root: &Path) -> PathBuf {
+    let program = root.join("clang-cl");
+    kache_fs::testutil::write_executable(
+        &program,
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'clang version 19.0.0\n'; exit 0 ;;
+    -###)
+        IFS= read -r selected < selected || exit 1
+        printf ' "clang" "-cc1" "-internal-isystem" "vs/VC/Tools/MSVC/%s/include" "unit.c"\n' "$selected" >&2
+        exit 0 ;;
+esac
+depfile=
+for arg do
+    if [ "$depfile" = next ] && [ "$arg" != -Xclang ]; then depfile=$arg; fi
+    if [ "$arg" = -dependency-file ]; then depfile=next; fi
+done
+if [ -n "$depfile" ]; then printf '__kache_preprocess_memo: unit.c\n' > "$depfile"; fi
+printf 'int unit;\n'
+"#,
+    );
+    fs::write(root.join("unit.c"), "int unit;\n").unwrap();
+    program
+}
+
+/// The compile runs between the key and the store. A root that resolves
+/// differently afterwards may have changed under the compile.
+#[cfg(unix)]
+#[test]
+fn a_keyed_toolchain_root_has_moved_once_the_driver_answers_differently() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let program = toolchain_root_driver(&root);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    let select = |version: &str| fs::write(root.join("selected"), format!("{version}\n")).unwrap();
+    let parse = |flags: &[&str]| {
+        let mut argv = vec![program.to_string_lossy().into_owned(), "/c".into()];
+        argv.extend(flags.iter().map(|flag| flag.to_string()));
+        argv.extend(["unit.c".into(), "/Founit.obj".into()]);
+        CcArgs::parse_for(&argv, &env).unwrap()
+    };
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let key = |parsed: &CcArgs, discovery: CcKeyDiscovery| {
+        let ctx = KeyCtx {
+            invocation_env: &env,
+            file_hasher: &hasher,
+            path_normalizer: &normalizer,
+            cache_dir: cache.path(),
+            key_salt: None,
+            key_env_vars: &[],
+            extra_inputs_digest: None,
+            build_script_inputs_digest: None,
+        };
+        match compiler.cache_key_with(parsed, &ctx, discovery) {
+            Ok(CcKeyOutcome::Key(key)) => Ok(key),
+            Ok(CcKeyOutcome::Deferred(_)) => panic!("nothing here defers"),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let rooted = parse(&["-winsysroot", "vs"]);
+
+    select("14.40");
+    assert!(!compiler.toolchain_root_moved(), "nothing is keyed");
+    let first = key(&rooted, CcKeyDiscovery::Expansion).unwrap();
+    assert!(!compiler.toolchain_root_moved());
+    // Asked once. What the driver says later belongs to another compile.
+    select("14.51");
+    assert!(!compiler.toolchain_root_moved());
+
+    // The key follows the driver, not the record of an earlier answer.
+    let newer = key(&rooted, CcKeyDiscovery::Expansion).unwrap();
+    assert_ne!(newer, first);
+    select("14.40");
+    assert!(compiler.toolchain_root_moved());
+    select("14.51");
+    assert!(compiler.toolchain_root_moved(), "asked once");
+    select("14.40");
+    assert_eq!(key(&rooted, CcKeyDiscovery::Expansion).unwrap(), first);
+
+    // A driver that stops answering has moved, and keys nothing.
+    fs::remove_file(root.join("selected")).unwrap();
+    assert!(compiler.toolchain_root_moved());
+    let refused = key(&rooted, CcKeyDiscovery::Expansion).unwrap_err();
+    assert!(
+        refused.contains("did not resolve the toolchain root"),
+        "{refused}"
+    );
+    assert!(!compiler.toolchain_root_moved(), "nothing is keyed");
+
+    // A compile that ran before its key has no answer to be compared with.
+    select("14.40");
+    let captured = || {
+        let maps = cc_prefix_maps(&rooted, &[]);
+        let source = root.join("unit.c");
+        CcKeyDiscovery::Captured(CcCapturedInputs {
+            fingerprints: hasher
+                .cc_preprocess_fingerprints(
+                    &[(cc_mapped_path(&source, &maps), source.clone())],
+                    &cc_prefix_maps_key(&maps),
+                    &|path| cc_mapped_content_hash(path, &maps),
+                )
+                .unwrap(),
+            path_bound: false,
+            inputs_changed: false,
+        })
+    };
+    let refused = key(&rooted, captured()).unwrap_err();
+    assert!(
+        refused.contains("cannot be keyed after its compile"),
+        "{refused}"
+    );
+    assert!(!compiler.toolchain_root_moved(), "nothing is keyed");
+
+    // Without a root the record answers and nothing is compared.
+    let plain = parse(&[]);
+    let recorded = key(&plain, CcKeyDiscovery::Expansion).unwrap();
+    select("14.51");
+    assert!(!compiler.toolchain_root_moved());
+    assert_eq!(key(&plain, CcKeyDiscovery::Expansion).unwrap(), recorded);
+    key(&plain, captured()).unwrap();
+}
+
+/// The preprocessor runs after the driver answered. On a hit nothing compiles,
+/// so the read set is the only thing that could be recorded under an answer
+/// the tools no longer give.
+#[cfg(unix)]
+#[test]
+fn a_read_set_is_recorded_only_while_the_driver_repeats_its_answer() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let program = toolchain_root_driver(&root);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    use crate::cache_key::FileHashCache;
+    let index = tempfile::tempdir().unwrap();
+    let cache = FileHashCache::open(&index.path().join("index.db")).unwrap();
+    let hasher =
+        || crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+    let recorded = || {
+        cache
+            .db()
+            .query_row("SELECT COUNT(*) FROM cc_preprocess_memos", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let select = |version: &str| fs::write(root.join("selected"), format!("{version}\n")).unwrap();
+    let argv = s(&[
+        &program.to_string_lossy(),
+        "/c",
+        "-winsysroot",
+        "vs",
+        "unit.c",
+        "/Founit.obj",
+    ]);
+    let parsed = CcArgs::parse_for(&argv, &env).unwrap();
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let key = || {
+        compiler
+            .cache_key_with(
+                &parsed,
+                &KeyCtx {
+                    invocation_env: &env,
+                    file_hasher: &hasher(),
+                    path_normalizer: &normalizer,
+                    cache_dir: index.path(),
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+                CcKeyDiscovery::Expansion,
+            )
+            .unwrap();
+    };
+    crate::test_support::settle_writes(&[&root]);
+
+    select("14.40");
+    key();
+    select("14.51");
+    compiler.commit_preprocess_memo(&hasher());
+    assert_eq!(recorded(), 0, "the tools changed under the preprocessor");
+
+    key();
+    compiler.commit_preprocess_memo(&hasher());
+    assert_eq!(recorded(), 1);
+}
+
+/// The driver picks tools and SDK from what is installed under the root. The
+/// recorded read set says nothing about that choice, so it stands only for
+/// the answer the driver gave when it was recorded.
+#[test]
+fn a_read_set_memo_stands_only_for_the_driver_answer_it_was_recorded_under() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let parsed = CcArgs::parse(&[
+        memo_test_compiler(),
+        "--driver-mode=cl".to_string(),
+        "-c".to_string(),
+        "-winsysroot".to_string(),
+        "/vs".to_string(),
+        "a.c".to_string(),
+    ])
+    .unwrap();
+    let key = |driver: Option<&crate::probe::DriverAnswer>| {
+        cc_preprocess_memo_key(
+            &parsed,
+            &parsed.probe_args(),
+            &[],
+            "test compiler version",
+            driver,
+            &crate::cache_key::FileHasher::new(),
+        )
+        .unwrap()
+    };
+    let answer = |tokens: &[&str], include_dirs: &[&str]| crate::probe::DriverAnswer {
+        tokens: s(tokens),
+        include_dirs: s(include_dirs),
+    };
+    let tokens = ["-cc1", "-fms-compatibility-version=19.40"];
+    let recorded = answer(
+        &tokens,
+        &["/vs/VC/Tools/MSVC/14.40/include", "/vs/kit/ucrt"],
+    );
+    let under = key(Some(&recorded));
+    assert_eq!(under, key(Some(&recorded.clone())));
+    assert_ne!(under, key(None));
+    for other in [
+        // A newer version installed beside the old one.
+        answer(
+            &tokens,
+            &["/vs/VC/Tools/MSVC/14.51/include", "/vs/kit/ucrt"],
+        ),
+        // A directory the driver no longer searches.
+        answer(&tokens, &["/vs/VC/Tools/MSVC/14.40/include"]),
+        // The same directories in another order.
+        answer(
+            &tokens,
+            &["/vs/kit/ucrt", "/vs/VC/Tools/MSVC/14.40/include"],
+        ),
+        // Another compatibility version read from the tools.
+        answer(
+            &["-cc1", "-fms-compatibility-version=19.51"],
+            &["/vs/VC/Tools/MSVC/14.40/include", "/vs/kit/ucrt"],
+        ),
+    ] {
+        assert_ne!(under, key(Some(&other)), "{other:?}");
+    }
+    // A token is not a directory.
+    assert_ne!(
+        key(Some(&answer(&["/vs/kit/ucrt"], &[]))),
+        key(Some(&answer(&[], &["/vs/kit/ucrt"])))
+    );
+}
+
+/// `__has_include(<optional.h>)` can start to hold when the header appears in
+/// a directory only the driver names.
+#[test]
+fn a_header_probe_looks_in_the_directories_the_driver_chose() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().to_path_buf();
+    fs::write(
+        cwd.join("unit.c"),
+        "#if __has_include(<optional.h>)\n#endif\n",
+    )
+    .unwrap();
+    let env = InvocationEnv::from_parts(
+        Vec::<(&str, &str)>::new(),
+        Some(cwd.clone()),
+        None,
+        cwd.clone(),
+    );
+    let parsed =
+        CcArgs::parse_for(&s(&["clang-cl", "-c", "-winsysroot", "vs", "unit.c"]), &env).unwrap();
+    let candidates = |driver_dirs: &[PathBuf]| {
+        let (names, _) = cc_shadowing_names_reusing(
+            &parsed,
+            driver_dirs,
+            &[PathBuf::from("unit.c")],
+            &crate::cache_key::FileHasher::new(),
+            None,
+        )
+        .unwrap();
+        names
+            .probes
+            .into_iter()
+            .filter(|probe| probe.name == Path::new("optional.h"))
+            .flat_map(|probe| probe.candidates)
+            .collect::<Vec<_>>()
+    };
+    let kit = tempfile::tempdir().unwrap();
+    let chosen = [kit.path().join("um"), PathBuf::from("vs/relative")];
+    let with = candidates(&chosen);
+    assert!(
+        with.contains(&kit.path().join("um").join("optional.h")),
+        "{with:?}"
+    );
+    assert!(
+        with.contains(&cwd.join("vs/relative/optional.h")),
+        "{with:?}"
+    );
+    let without = candidates(&[]);
+    assert_eq!(with.len(), without.len() + 2);
+    assert!(!without.iter().any(|path| path.starts_with(kit.path())));
+}
+
+#[test]
+fn opt_in_links_under_a_toolchain_root_are_refused() {
+    let compiler = CcCompiler::new().with_cache_cc_links(true);
+    let refused = |argv: &[&str]| {
+        let parsed = compiler.parse(&s(argv)).unwrap();
+        compiler
+            .refuse_reasons(&parsed)
+            .iter()
+            .any(|reason| matches!(reason, RefuseReason::Unsupported(detail) if detail.contains("/winsysroot")))
+    };
+    assert!(refused(&[
+        "clang-cl",
+        "main.obj",
+        "-winsysroot",
+        "vs",
+        "-o",
+        "app.exe"
+    ]));
+    assert!(!refused(&["clang-cl", "main.obj", "-o", "app.exe"]));
+}
+
 #[test]
 fn clang_cl_double_dash_as_a_flag_value_does_not_end_classification() {
     let reasons = refuse_descriptions(&["clang-cl", "-c", "-I", "--", "/kache-unknown", "foo.c"]);
@@ -10905,7 +12445,8 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
         cwd.join("include/probe.h"),
         cwd.join("include/plain.h"),
     ];
-    let (fresh, derived) = cc_shadowing_names_reusing(&parsed, &inputs, &hasher, None).unwrap();
+    let (fresh, derived) =
+        cc_shadowing_names_reusing(&parsed, &[], &inputs, &hasher, None).unwrap();
     let derived = derived.expect("computed without a stored value");
     assert!(
         fresh
@@ -10917,7 +12458,7 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
     // Listed in another order, the same bytes reuse it and agree.
     let reordered = [inputs[2].clone(), inputs[0].clone(), inputs[1].clone()];
     let (reused, again) =
-        cc_shadowing_names_reusing(&parsed, &reordered, &hasher, Some(&derived)).unwrap();
+        cc_shadowing_names_reusing(&parsed, &[], &reordered, &hasher, Some(&derived)).unwrap();
     assert!(again.is_none(), "a matching derivation is reused");
     assert_eq!(digest(&reused), digest(&fresh));
     assert_eq!(reused.probes.len(), fresh.probes.len());
@@ -10929,7 +12470,7 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
     .unwrap();
     let hasher = crate::cache_key::FileHasher::new();
     let (changed, recomputed) =
-        cc_shadowing_names_reusing(&parsed, &inputs, &hasher, Some(&derived)).unwrap();
+        cc_shadowing_names_reusing(&parsed, &[], &inputs, &hasher, Some(&derived)).unwrap();
     assert!(
         recomputed.is_some(),
         "a derivation for other bytes is ignored"
@@ -10947,7 +12488,7 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
     )
     .unwrap();
     let (_, redone) =
-        cc_shadowing_names_reusing(&defined, &inputs, &hasher, recomputed.as_deref()).unwrap();
+        cc_shadowing_names_reusing(&defined, &[], &inputs, &hasher, recomputed.as_deref()).unwrap();
     assert!(redone.is_some());
 }
 
@@ -10963,16 +12504,16 @@ fn parsed_scan_cache_stays_within_its_limit() {
     assert_eq!(cache.weight, 10);
     // Larger than the whole limit: never held.
     assert!(cache.admit("huge".into(), scan(), 11, 10).is_none());
-    assert!(!cache.scans.contains_key("huge"));
+    assert!(!cache.held.contains_key("huge"));
     // One more byte starts over with only the newcomer.
     let evicted = cache.admit("c".into(), scan(), 1, 10).unwrap();
-    assert_eq!(evicted.scans.len(), 2);
+    assert_eq!(evicted.held.len(), 2);
     assert_eq!(cache.weight, 1);
-    assert!(cache.scans.contains_key("c") && cache.scans.len() == 1);
+    assert!(cache.held.contains_key("c") && cache.held.len() == 1);
     // A scan weighing exactly the whole limit still fits.
     let mut whole = CcParsedScans::default();
     assert!(whole.admit("w".into(), scan(), 10, 10).is_none());
-    assert!(whole.scans.contains_key("w"));
+    assert!(whole.held.contains_key("w"));
 }
 
 #[test]
@@ -11000,6 +12541,7 @@ fn a_newline_alias_keeps_regex_semantics() {
             macros: &macros,
             pastes: &pastes,
             verdicts: Default::default(),
+            bare_verdicts: Default::default(),
         }
         .spells_alias("^a.*b$", &HashSet::from([alias.to_owned()]))
         .unwrap()
@@ -11085,13 +12627,13 @@ fn stored_scans_load_only_the_macros_a_conditional_reaches() {
     // Scan once so the store holds them, then forget the parsed scans.
     for header in ["benign.h", "probe.h"] {
         let hasher = crate::cache_key::FileHasher::persistent(&db);
-        let _ = cc_shadowing_names_reusing(&parsed, &inputs(header), &hasher, None);
+        let _ = cc_shadowing_names_reusing(&parsed, &[], &inputs(header), &hasher, None);
     }
     for path in inputs("benign.h").iter().chain(&inputs("probe.h")[2..]) {
         let content = blake3::hash(&fs::read(cwd.join(path)).unwrap())
             .to_hex()
             .to_string();
-        cc_parsed_scans().scans.remove(&content);
+        cc_parsed_scans().held.remove(&content);
     }
 
     // The unit's own source was scanned, never stored.
@@ -11124,11 +12666,11 @@ fn stored_scans_load_only_the_macros_a_conditional_reaches() {
     let mut names: Vec<_> = reached.keys().map(|(_, name)| name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["CAT", "CAT_"], "the symbol table is never loaded");
-    cc_shadowing_names_reusing(&parsed, &inputs("benign.h"), &hasher, None).unwrap();
+    cc_shadowing_names_reusing(&parsed, &[], &inputs("benign.h"), &hasher, None).unwrap();
 
     // The constructor lives in another header than the conditional.
     let refused = |hasher: &crate::cache_key::FileHasher<'_>| {
-        let error = cc_shadowing_names_reusing(&parsed, &inputs("probe.h"), hasher, None)
+        let error = cc_shadowing_names_reusing(&parsed, &[], &inputs("probe.h"), hasher, None)
             .err()
             .expect("a pasted probe must be refused from stored scans");
         assert!(
@@ -11385,6 +12927,82 @@ fn reordered_include_dirs_share_a_key_only_when_order_cannot_matter() {
             true,
         ),
         (
+            "#include_next only its own run directory provides",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/m.h", "#include_next <m.h>\n"),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            false,
+        ),
+        (
+            "#include_next another run directory provides too",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/m.h", "#include_next <m.h>\n"),
+                ("c/m.h", "int c;\n"),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            true,
+        ),
+        (
+            "a nested #include_next only its own run directory provides",
+            &[
+                ("unit.c", "#include <sys/x.h>\n"),
+                ("a/sys/x.h", "#include_next <sys/x.h>\n"),
+                ("c/sys/y.h", "int c;\n"),
+            ],
+            &["unit.c", "a/sys/x.h"],
+            &[],
+            false,
+        ),
+        (
+            "a nested #include_next another run directory provides too",
+            &[
+                ("unit.c", "#include <sys/x.h>\n"),
+                ("a/sys/x.h", "#include_next <sys/x.h>\n"),
+                ("c/sys/x.h", "int c;\n"),
+            ],
+            &["unit.c", "a/sys/x.h"],
+            &[],
+            true,
+        ),
+        (
+            "a computed #include_next in a run directory",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/m.h", "#define H <m.h>\n#include_next H\n"),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            true,
+        ),
+        (
+            "#include_next below two run directories",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/sub/m.h", "#include_next <m.h>\n"),
+            ],
+            &["unit.c", "a/sub/m.h"],
+            &["-Ia/sub"],
+            true,
+        ),
+        (
+            "__has_include_next beside an #include_next of its own name",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                (
+                    "a/m.h",
+                    "#if __has_include_next(<m.h>)\n#include_next <m.h>\n#endif\n",
+                ),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            true,
+        ),
+        (
             "__has_include_next in a run directory",
             &[
                 ("unit.c", "#include <a.h>\n"),
@@ -11543,6 +13161,62 @@ fn include_order_keys_track_the_search_path_itself() {
     assert!(!compiler.include_dir_names_still_match(&parsed));
 }
 
+/// `c` is searched last in both orders, so only the order check notices that
+/// it now provides the name `a/m.h` continues to.
+#[cfg(unix)]
+#[test]
+fn a_run_directory_gaining_an_include_next_target_changes_the_key() {
+    let _lock = crate::test_support::process_state_test_lock();
+    for name in ["m.h", "sys/m.h"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let home = format!("a/{name}");
+        for (path, content) in [
+            ("unit.c", format!("#include <{name}>\n")),
+            (home.as_str(), format!("#include_next <{name}>\n")),
+            ("b/b.h", "int b;\n".to_string()),
+            ("c/c.h", "int c;\n".to_string()),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let read = ["unit.c", home.as_str()];
+        let key = |dirs: &[&str]| key_with_include_order(&root, dirs, &[], &read).0;
+        let before = key(&["a", "b", "c"]);
+        assert_eq!(key(&["b", "a", "c"]), before, "{name}");
+
+        let gained = root.join("c").join(name);
+        fs::create_dir_all(gained.parent().unwrap()).unwrap();
+        fs::write(&gained, "int gained;\n").unwrap();
+        let after = key(&["a", "b", "c"]);
+        assert_ne!(after, before, "{name}");
+        assert_ne!(key(&["b", "a", "c"]), after, "{name}");
+    }
+}
+
+/// The skipped home directory still takes its slot in the nested listings.
+#[test]
+fn a_skipped_run_directory_keeps_its_nested_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let dirs = ["home", "other", "last"].map(|dir| directory.path().join(dir));
+    for dir in [&dirs[0], &dirs[2]] {
+        fs::create_dir_all(dir.join("sys")).unwrap();
+        fs::write(dir.join("sys/x.h"), "").unwrap();
+    }
+    fs::create_dir_all(&dirs[1]).unwrap();
+    let mut listings = CcDirectoryListings::default();
+    let mut providers = |except, name: &str| {
+        cc_run_providers(&dirs, except, Path::new(name), &mut listings).unwrap()
+    };
+    assert_eq!(providers(Some(0), "sys/x.h"), 1);
+    // The same listings again, now counting every directory.
+    assert_eq!(providers(None, "sys/x.h"), 2);
+    assert_eq!(providers(Some(1), "sys/x.h"), 2);
+    assert_eq!(providers(Some(2), "sys/x.h"), 1);
+    assert_eq!(providers(Some(0), "sys/y.h"), 0);
+}
+
 #[test]
 fn include_order_sorts_only_adjacent_reorderable_operands() {
     let root = tempfile::tempdir().unwrap();
@@ -11617,11 +13291,33 @@ fn include_operands_are_read_from_the_directive() {
     );
     assert!(!plain.searches_next && !plain.unplaced_include);
     // Twice, so a toggled flag would read as unset.
-    assert!(scan("#include_next <a.h>\n#include_next <b.h>\n").searches_next);
+    let next = scan("#include_next <b.h>\n#include_next <a.h>\n#include_next <b.h>\n");
+    assert!(next.searches_next && !next.probes_next);
+    assert_eq!(next.next_includes, ["a.h", "b.h"]);
+    assert!(scan("#if __has_include_next(<a.h>)\n#endif\n").probes_next);
     assert!(
         scan("#define N __has_include_next\n#if __has_include_next(<a.h>)\n#endif\n").searches_next
     );
-    assert!(scan("#include H\n#include G\n").unplaced_include);
+    assert!(!plain.computed_include && plain.climbing_includes.is_empty());
+    let computed = scan("#include H\n#include G\n");
+    assert!(computed.unplaced_include && computed.computed_include);
+    let climbing = scan(
+        "#include \"../b.h\"\n#include <a/../a.h>\n#include \"../b.h\"\n\
+         #include_next \"../n.h\"\n#include_next <../m.h>\n#include_next \"../n.h\"\n",
+    );
+    assert!(climbing.unplaced_include && !climbing.computed_include);
+    assert!(climbing.includes.is_empty() && climbing.next_includes.is_empty());
+    assert_eq!(
+        climbing.climbing_includes,
+        [
+            ("../b.h", true),
+            ("../m.h", false),
+            ("../n.h", false),
+            ("a/../a.h", false)
+        ]
+        .map(|(n, q)| (n.to_string(), q))
+    );
+    assert_eq!(climbing.climbing_next, ["../m.h", "../n.h"]);
     for unplaced in [
         "#include H\n",
         "#include <..\\a.h>\n",
@@ -11839,4 +13535,1884 @@ fn only_the_nix_store_and_profiles_are_system_paths() {
     ] {
         assert_eq!(cc_system_path(path), system, "{path}");
     }
+}
+
+/// #1946: gcc's first cc1 line for `-c t.S` is the `-E -lang-asm`
+/// preprocess that `-E t.S` runs, so the resolved tokens match. The mode
+/// must still separate the keys: one entry holds an object, the other
+/// preprocessor output.
+#[cfg(unix)]
+#[test]
+fn preprocess_and_compile_of_one_source_never_share_a_key() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("t.S"), ".text\n").unwrap();
+    let program = root.join("cc");
+    kache_fs::testutil::write_executable(
+        &program,
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'fixture gcc 1.0\n'; exit 0 ;;
+    -###) printf '"cc1" "-E" "-lang-asm" "t.S"\n' >&2; exit 0 ;;
+esac
+exit 1
+"#,
+    );
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.to_path_buf()),
+        None,
+        root.to_path_buf(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    let key = |args: &[&str]| {
+        let mut argv = vec![program.to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|arg| arg.to_string()));
+        let parsed = CcArgs::parse_for(&argv, &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        let source = root.join("t.S");
+        let fingerprints = hasher
+            .cc_preprocess_fingerprints(
+                &[(cc_mapped_path(&source, &maps), source.clone())],
+                &cc_prefix_maps_key(&maps),
+                &|path| cc_mapped_content_hash(path, &maps),
+            )
+            .unwrap();
+        let outcome = CcCompiler::new()
+            .with_invocation_env(&env)
+            .cache_key_with(
+                &parsed,
+                &KeyCtx {
+                    invocation_env: &env,
+                    file_hasher: &hasher,
+                    path_normalizer: &normalizer,
+                    cache_dir: cache.path(),
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+                CcKeyDiscovery::Captured(CcCapturedInputs {
+                    fingerprints,
+                    path_bound: false,
+                    inputs_changed: false,
+                }),
+            )
+            .unwrap();
+        match outcome {
+            CcKeyOutcome::Key(key) => key,
+            CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+        }
+    };
+    let compile = key(&["-c", "t.S", "-o", "t.o"]);
+    assert_eq!(compile, key(&["-c", "t.S", "-o", "t.o"]));
+    assert_ne!(key(&["-E", "t.S"]), compile);
+}
+
+/// #1981: the `cc -###` record used to be keyed without the source, so a
+/// store that had resolved `t.S` first served its `-lang-asm` line to a later
+/// `t.c` with the same flags. `t.c`'s key then depended on what the store had
+/// seen before. Each suffix now resolves its own record.
+#[cfg(unix)]
+#[test]
+fn a_c_compile_keys_alike_whatever_language_the_store_probed_first() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("t.S"), ".text\n").unwrap();
+    fs::write(root.join("t.c"), "int t;\n").unwrap();
+    let program = root.join("cc");
+    // The loop visits each argument once and every branch exits.
+    kache_fs::testutil::write_executable(
+        &program,
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'fixture gcc 1.0\n'; exit 0 ;;
+    -###)
+        for arg in "$@"; do
+            case "$arg" in
+                *.S) printf '"cc1" "-E" "-lang-asm" "%s"\n' "$arg" >&2; exit 0 ;;
+                *.c) printf '"cc1" "-quiet" "%s"\n' "$arg" >&2; exit 0 ;;
+            esac
+        done
+        exit 1 ;;
+esac
+exit 1
+"#,
+    );
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.to_path_buf()),
+        None,
+        root.to_path_buf(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let key = |cache: &Path, source: &str| {
+        let argv = s(&[&program.to_string_lossy(), "-c", source, "-o", "t.o"]);
+        let parsed = CcArgs::parse_for(&argv, &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        let source = root.join(source);
+        let fingerprints = hasher
+            .cc_preprocess_fingerprints(
+                &[(cc_mapped_path(&source, &maps), source.clone())],
+                &cc_prefix_maps_key(&maps),
+                &|path| cc_mapped_content_hash(path, &maps),
+            )
+            .unwrap();
+        let outcome = CcCompiler::new()
+            .with_invocation_env(&env)
+            .cache_key_with(
+                &parsed,
+                &KeyCtx {
+                    invocation_env: &env,
+                    file_hasher: &hasher,
+                    path_normalizer: &normalizer,
+                    cache_dir: cache,
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+                CcKeyDiscovery::Captured(CcCapturedInputs {
+                    fingerprints,
+                    path_bound: false,
+                    inputs_changed: false,
+                }),
+            )
+            .unwrap();
+        match outcome {
+            CcKeyOutcome::Key(key) => key,
+            CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+        }
+    };
+    let c_only = tempfile::tempdir().unwrap();
+    let assembly_first = tempfile::tempdir().unwrap();
+    let fresh = key(c_only.path(), "t.c");
+    key(assembly_first.path(), "t.S");
+    assert_eq!(
+        key(assembly_first.path(), "t.c"),
+        fresh,
+        "t.c must not be keyed from the record t.S filled"
+    );
+
+    // If the fixture's `-###` lines stopped resolving, both records would
+    // hold no tokens and the keys above would agree on any code. Load each
+    // stored record with the request the cc key builds. A fresh accounting
+    // scope counts a probe that runs instead of loading.
+    let stored_tokens = |source: &str| {
+        let argv = s(&[&program.to_string_lossy(), "-c", source, "-o", "t.o"]);
+        let parsed = CcArgs::parse_for(&argv, &env).unwrap();
+        let _scope = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
+        let record = crate::probe::probe_for(
+            assembly_first.path(),
+            &crate::probe::CcProber,
+            &crate::probe::ProbeRequest {
+                compiler: &parsed.program,
+                args: &parsed.probe_args(),
+                key_args: &parsed.config_args(),
+                per_tu_paths: &cc_resolved_per_tu_paths(&parsed),
+                windows_aware: true,
+            },
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::opcounts::probe_runs(),
+            0,
+            "the {source} request must load the stored record"
+        );
+        record.resolved_tokens
+    };
+    let assembly = stored_tokens("t.S").expect("the t.S record holds resolved tokens");
+    assert!(
+        assembly.iter().any(|token| token == "-lang-asm"),
+        "the t.S record holds the assembler line: {assembly:?}"
+    );
+    let c = stored_tokens("t.c").expect("the t.c record holds resolved tokens");
+    assert!(
+        !c.iter().any(|token| token == "-lang-asm"),
+        "the t.c record holds its own line: {c:?}"
+    );
+    // `-quiet` is dropped from gnu cc1 lines, so only the blanked source
+    // survives.
+    assert_eq!(c, s(&["<path>"]));
+}
+
+/// A stand-in driver whose `-###` prints what gcc prints for each source:
+/// the `cc1` line, which never carries assembler (`-Wa,`) options. With
+/// `resolves = false` its `-###` fails, like a driver kache cannot resolve.
+#[cfg(unix)]
+fn gcc_like_driver(root: &Path, resolves: bool) -> PathBuf {
+    let program = root.join("cc");
+    let dry_run = if resolves {
+        r#"-###)
+        for arg in "$@"; do
+            case "$arg" in
+                *.S) printf '"cc1" "-E" "-lang-asm" "%s"\n' "$arg" >&2; exit 0 ;;
+                *.c) printf '"cc1" "-quiet" "%s"\n' "$arg" >&2; exit 0 ;;
+            esac
+        done
+        exit 1 ;;"#
+    } else {
+        "-###) exit 1 ;;"
+    };
+    kache_fs::testutil::write_executable(
+        &program,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n    --version) printf 'fixture gcc 1.0\\n'; exit 0 ;;\n    {dry_run}\nesac\nexit 1\n"
+        ),
+    );
+    program
+}
+
+/// The key of a compile-first run of `args` whose read set is `source`.
+#[cfg(unix)]
+fn captured_key(
+    program: &Path,
+    env: &InvocationEnv,
+    cache: &Path,
+    args: &[&str],
+    source: &str,
+) -> String {
+    let hasher = crate::cache_key::FileHasher::new_for(env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let mut argv = vec![program.to_string_lossy().into_owned()];
+    argv.extend(args.iter().map(|arg| arg.to_string()));
+    let parsed = CcArgs::parse_for(&argv, env).unwrap();
+    let maps = cc_prefix_maps(&parsed, &[]);
+    let source = env.cwd().unwrap().join(source);
+    let fingerprints = hasher
+        .cc_preprocess_fingerprints(
+            &[(cc_mapped_path(&source, &maps), source.clone())],
+            &cc_prefix_maps_key(&maps),
+            &|path| cc_mapped_content_hash(path, &maps),
+        )
+        .unwrap();
+    let outcome = CcCompiler::new()
+        .with_invocation_env(env)
+        .cache_key_with(
+            &parsed,
+            &KeyCtx {
+                invocation_env: env,
+                file_hasher: &hasher,
+                path_normalizer: &normalizer,
+                cache_dir: cache,
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+            CcKeyDiscovery::Captured(CcCapturedInputs {
+                fingerprints,
+                path_bound: false,
+                inputs_changed: false,
+            }),
+        )
+        .unwrap();
+    match outcome {
+        CcKeyOutcome::Key(key) => key,
+        CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+    }
+}
+
+/// gcc hands `-Wa,` options to the separate `as` subprocess only, so its
+/// `cc1` line for `-c t.S` is the same with and without
+/// `-Wa,--noexecstack`. The objects still differ: one has a
+/// `.note.GNU-stack` section, the other asks the linker for an executable
+/// stack. The key must not depend on the probe to tell them apart.
+#[cfg(unix)]
+#[test]
+fn assembler_noexecstack_keys_an_assembler_source_under_gcc() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("t.S"), ".text\nf:\n ret\n").unwrap();
+    let program = gcc_like_driver(root, true);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.to_path_buf()),
+        None,
+        root.to_path_buf(),
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let plain = captured_key(
+        &program,
+        &env,
+        cache.path(),
+        &["-c", "t.S", "-o", "t.o"],
+        "t.S",
+    );
+    let hardened = captured_key(
+        &program,
+        &env,
+        cache.path(),
+        &["-Wa,--noexecstack", "-c", "t.S", "-o", "t.o"],
+        "t.S",
+    );
+    assert_ne!(plain, hardened);
+}
+
+/// A compile-first key is the digest of what the compile read, so the
+/// date the build pins for `__DATE__` / `__TIME__` reaches it only if the
+/// key folds it. Two builds exporting different dates must not share an
+/// object that bakes one of them.
+#[cfg(unix)]
+#[test]
+fn exported_source_date_epoch_keys_a_compile_first_object() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    fs::write(
+        root.join("t.c"),
+        "const char *built = __DATE__ \" \" __TIME__;\n",
+    )
+    .unwrap();
+    let program = gcc_like_driver(root, true);
+    let env_with = |epoch: &str| {
+        InvocationEnv::from_parts(
+            [("SOURCE_DATE_EPOCH", epoch)],
+            Some(root.to_path_buf()),
+            None,
+            root.to_path_buf(),
+        )
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let args = ["-c", "t.c", "-o", "t.o"];
+    let first = captured_key(
+        &program,
+        &env_with("1700000000"),
+        cache.path(),
+        &args,
+        "t.c",
+    );
+    let second = captured_key(
+        &program,
+        &env_with("1800000000"),
+        cache.path(),
+        &args,
+        "t.c",
+    );
+    assert_ne!(first, second);
+    let mut passthrough = env_with("1700000000");
+    passthrough.set("KACHE_CC_SOURCE_DATE_EPOCH", "passthrough");
+    assert_eq!(
+        first,
+        captured_key(&program, &passthrough, cache.path(), &args, "t.c")
+    );
+}
+
+/// The wrapper sends a hidden-input refusal directly to the compiler, even
+/// when a fallback cache is configured. No time-dependent entry is created.
+#[test]
+fn an_unpinned_wall_clock_compile_has_no_cache_key() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let env = InvocationEnv::from_parts(
+        [("KACHE_CC_SOURCE_DATE_EPOCH", "passthrough")],
+        Some(dir.to_owned()),
+        None,
+        dir.to_owned(),
+    );
+    let compiler = CcCompiler::for_invocation(Vec::new(), &env);
+    let parsed = compiler
+        .parse(&s(&["cc", "-c", "t.c", "-o", "t.o"]))
+        .unwrap();
+    let file_hasher = crate::cache_key::FileHasher::new_for(&env);
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let ctx = KeyCtx {
+        invocation_env: &env,
+        file_hasher: &file_hasher,
+        path_normalizer: &path_normalizer,
+        cache_dir: dir,
+        key_salt: None,
+        key_env_vars: &[],
+        extra_inputs_digest: None,
+        build_script_inputs_digest: None,
+    };
+    let error = compiler.cache_key(&parsed, &ctx).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CcHiddenInput>(),
+        Some(CcHiddenInput::WallClock)
+    ));
+    assert!(error.to_string().contains("SOURCE_DATE_EPOCH"));
+}
+
+/// Without a resolved `cc1` line the read-set digest is all that stands
+/// for the preprocessor, and it cannot see a `-D` value. Two compiles of
+/// one source that differ only in a define must not share a key.
+#[cfg(unix)]
+#[test]
+fn defines_key_a_compile_first_object_when_the_probe_does_not_resolve() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkout = temp.path().join("work/checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let root = checkout.as_path();
+    fs::write(root.join("t.c"), "int value = VALUE;\n").unwrap();
+    let program = gcc_like_driver(root, false);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.to_path_buf()),
+        None,
+        root.to_path_buf(),
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let one = captured_key(
+        &program,
+        &env,
+        cache.path(),
+        &["-DVALUE=1", "-c", "t.c", "-o", "t.o"],
+        "t.c",
+    );
+    let two = captured_key(
+        &program,
+        &env,
+        cache.path(),
+        &["-DVALUE=2", "-c", "t.c", "-o", "t.o"],
+        "t.c",
+    );
+    assert_ne!(one, two);
+
+    // Prefix maps rewrite paths in compiler metadata, but a macro can embed
+    // either spelling as literal data in the object.
+    let parsed = CcArgs::parse_for(&s(&["gcc", "-c", "t.c", "-o", "t.o"]), &env).unwrap();
+    let maps = cc_prefix_maps(&parsed, &[]);
+    let map = maps
+        .iter()
+        .find(|map| map.from == root.to_string_lossy())
+        .unwrap();
+    let literal_key = |value: &str| {
+        let define = format!("-DVALUE=\"{value}/lib\"");
+        captured_key(
+            &program,
+            &env,
+            cache.path(),
+            &[&define, "-c", "t.c", "-o", "t.o"],
+            "t.c",
+        )
+    };
+    assert_ne!(literal_key(&map.from), literal_key(&map.to));
+}
+
+/// clang's `-Qunused-arguments` never reaches `cc1`, but it decides whether
+/// `-Werror` fails a compile on an unused driver argument. Like
+/// `-fuse-ld=`, it is cacheable once keyed by its spelling.
+#[test]
+fn unused_arguments_switch_is_raw_keyed_and_cacheable() {
+    let args = [
+        "clang",
+        "-Werror",
+        "-Qunused-arguments",
+        "-c",
+        "foo.c",
+        "-o",
+        "foo.o",
+    ];
+    let descs = refuse_descriptions(&args);
+    assert!(
+        descs.is_empty(),
+        "-Qunused-arguments should cache: {descs:?}"
+    );
+    let raw = |args: &[&str]| cc_raw_flags_for_key(&CcArgs::parse(&s(args)).unwrap(), &[]);
+    let without: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|arg| *arg != "-Qunused-arguments")
+        .collect();
+    assert_ne!(raw(&args), raw(&without));
+}
+
+#[test]
+fn directive_search_checks_each_dot_and_preserves_word_boundaries() {
+    let text = b".include2 .include_more ..InClUdE \"x\"\n.include";
+    assert_eq!(
+        cc_directive_operands(text, b".include").collect::<Vec<_>>(),
+        [b" \"x\"\n.include".as_slice(), b"".as_slice()]
+    );
+}
+
+#[test]
+fn shadow_names_match_a_full_search_of_include_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let parsed = CcArgs::parse_for(
+        &s(&[
+            "clang",
+            "-Isrc",
+            "-Isrc/lib",
+            "-Iother/map.h",
+            "-c",
+            "src/unit.c",
+        ]),
+        &env,
+    )
+    .unwrap();
+    let inputs = [
+        "src/unit.c",
+        "src/lib/sub/a.h",
+        "src/lib/sub/b.h",
+        "other/map.h",
+        "other/x.h",
+    ]
+    .map(|name| root.join(name));
+    for input in &inputs {
+        fs::create_dir_all(input.parent().unwrap()).unwrap();
+        fs::write(input, "/* header */\n").unwrap();
+    }
+    let names = cc_shadowing_names(
+        &parsed,
+        &inputs,
+        &crate::cache_key::FileHasher::new_for(&env),
+    )
+    .unwrap();
+    let dirs = cc_user_include_dirs(&parsed, &root);
+    let mut expected = std::collections::BTreeSet::new();
+    let mut reached = std::collections::BTreeSet::new();
+    for input in &inputs {
+        expected.insert(PathBuf::from(input.file_name().unwrap()));
+        let matches = dirs.iter().filter_map(|dir| input.strip_prefix(dir).ok());
+        reached.extend(matches.clone().map(Path::to_path_buf));
+        if let Some(shortest) = matches.min_by_key(|path| path.components().count()) {
+            expected.insert(shortest.to_path_buf());
+        }
+    }
+    assert_eq!(names.names, expected);
+    assert_eq!(names.reached_as, reached);
+}
+
+#[test]
+fn expansion_with_a_configured_root_inside_another_path_stays_portable() {
+    let maps = [CcPrefixMap {
+        from: "/opt/shared".to_string(),
+        to: "/kache/base-dir-0".to_string(),
+    }];
+    let bytes = br#"const char *s = "/other/opt/shared/data";"#;
+    let expansion = hash_cc_expansion(bytes.to_vec(), &maps);
+    assert!(!expansion.path_bound);
+    assert_eq!(expansion.hash, blake3::hash(bytes).to_hex().to_string());
+}
+
+#[test]
+fn nested_search_extends_only_until_the_first_provider_and_keeps_absences() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = ["first", "second", "last"].map(|d| temp.path().join(d));
+    for dir in &dirs {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::create_dir_all(dirs[1].join("sub")).unwrap();
+    fs::create_dir_all(dirs[2].join("sub")).unwrap();
+    fs::write(dirs[1].join("sub/a.h"), "").unwrap();
+    fs::write(dirs[2].join("sub/b.h"), "").unwrap();
+    fs::create_dir_all(dirs[0].join("other")).unwrap();
+    fs::write(dirs[0].join("other/a.h"), "").unwrap();
+
+    let mut listings = CcDirectoryListings::default();
+    let find = |listings: &mut CcDirectoryListings, name: &str| {
+        cc_first_include_dir_providing_cached(&dirs, Path::new(name), listings).unwrap()
+    };
+    assert_eq!(find(&mut listings, "sub/a.h"), Some(1));
+    assert!(!listings.listings.contains_key(&dirs[2].join("sub")));
+    assert_eq!(find(&mut listings, "sub/b.h"), Some(2));
+    assert_eq!(find(&mut listings, "sub/no.h"), None);
+    assert_eq!(find(&mut listings, "other/a.h"), Some(0));
+    assert_eq!(find(&mut listings, "sub/a.h"), Some(1));
+    let missing = dirs[0].join("sub");
+    let stamp = listings.listings[&missing].stamp.as_ref().unwrap();
+    assert!(stamp.holds(&missing));
+    fs::create_dir(&missing).unwrap();
+    fs::write(missing.join("a.h"), "").unwrap();
+    assert!(!stamp.holds(&missing));
+    assert_eq!(
+        find(&mut CcDirectoryListings::default(), "sub/a.h"),
+        Some(0)
+    );
+}
+
+#[test]
+fn nested_search_drops_positions_when_switching_from_run_to_digest_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut dirs = ["first", "second"].map(|d| temp.path().join(d));
+    for dir in &dirs {
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/common.h"), "").unwrap();
+    }
+    fs::write(dirs[0].join("sub/unique.h"), "").unwrap();
+    let mut listings = CcDirectoryListings::default();
+    assert_eq!(
+        cc_run_providers(&dirs, None, Path::new("sub/common.h"), &mut listings).unwrap(),
+        2
+    );
+    assert_eq!(
+        cc_run_providers(&dirs, None, Path::new("sub/unique.h"), &mut listings).unwrap(),
+        1
+    );
+    let mut listings = listings.by_path(&dirs);
+    dirs.reverse();
+    assert_eq!(
+        cc_first_include_dir_providing_cached(&dirs, Path::new("sub/unique.h"), &mut listings)
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[test]
+fn capture_reuses_the_assembler_verdict_from_the_unmapped_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unit.h");
+    let maps = [CcPrefixMap {
+        from: "/src".to_owned(),
+        to: "/mapped".to_owned(),
+    }];
+    let mut scans = CcCaptureScans::default();
+    assert!(scans.mapped(&path, &maps).is_none());
+    assert!(scans.scan(&path).is_none());
+
+    let original = b"#define ROOT \"/src/path\"\n.incbin \"payload\"\n";
+    fs::write(&path, original).unwrap();
+    let hashes = scans.mapped(&path, &maps).unwrap();
+    assert_eq!(hashes.raw, blake3::hash(original).to_hex().to_string());
+    assert_ne!(hashes.raw, hashes.mapped);
+
+    // A later read would see clean text. The verdict must travel with
+    // the exact hash the fingerprint pass checked.
+    let clean = b"int x;\n";
+    fs::write(&path, clean).unwrap();
+    assert_eq!(scans.scan(&path), Some((hashes.raw, Some(".incbin"))));
+    let fresh = CcCaptureScans::default();
+    assert_eq!(
+        fresh.scan(&path),
+        Some((blake3::hash(clean).to_hex().to_string(), None))
+    );
+}
+
+/// The deterministic maps with `probed` added, as a key computes them.
+fn cc_prefix_maps_cfg_with_probed(
+    parsed: &CcArgs,
+    cwd: &Path,
+    base_dir: Option<&Path>,
+    sdk_root: Option<&Path>,
+    configured_base_dirs: &[String],
+    probed: &CcProbedPaths,
+) -> Vec<CcPrefixMap> {
+    let mut maps = cc_prefix_maps_cfg(parsed, cwd, base_dir, sdk_root, configured_base_dirs);
+    push_probed_path_maps(&mut maps, parsed, cwd, probed);
+    maps
+}
+
+#[test]
+fn cc_prefix_maps_probed_isysroot_fallback_normalizes_identically_across_sdks() {
+    let cwd = Path::new("/work/checkout");
+    let parsed =
+        CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
+    let sdk_a = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.4.sdk";
+    let sdk_b = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.4.sdk";
+
+    let maps_a = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(PathBuf::from(sdk_a)),
+            resource_dir: None,
+        },
+    );
+    let maps_b = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(PathBuf::from(sdk_b)),
+            resource_dir: None,
+        },
+    );
+
+    let tok_a = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{sdk_a}/usr/include").into_bytes(),
+        &maps_a,
+    );
+    let tok_b = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{sdk_b}/usr/include").into_bytes(),
+        &maps_b,
+    );
+    assert_eq!(tok_a, tok_b);
+    assert_eq!(
+        String::from_utf8_lossy(&tok_a),
+        format!("-internal-isystem{CC_SDKROOT_SENTINEL}/usr/include")
+    );
+    assert_eq!(
+        cc_mapped_path(
+            &PathBuf::from(format!("{sdk_a}/usr/include/stdint.h")),
+            &maps_a
+        ),
+        cc_mapped_path(
+            &PathBuf::from(format!("{sdk_b}/usr/include/stdint.h")),
+            &maps_b
+        ),
+    );
+    assert!(
+        file_prefix_map_args(&maps_a)
+            .iter()
+            .any(|arg| arg == &format!("-ffile-prefix-map={sdk_a}={CC_SDKROOT_SENTINEL}"))
+    );
+}
+
+#[test]
+fn cc_prefix_maps_probed_resource_dir_normalizes_identically_across_installs() {
+    let cwd = Path::new("/work/checkout");
+    let parsed =
+        CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
+    let res_a = "/Library/Developer/CommandLineTools/usr/lib/clang/21";
+    let res_b = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21";
+
+    let maps_a = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: None,
+            resource_dir: Some(PathBuf::from(res_a)),
+        },
+    );
+    let maps_b = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: None,
+            resource_dir: Some(PathBuf::from(res_b)),
+        },
+    );
+
+    let tok_a = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{res_a}/include").into_bytes(),
+        &maps_a,
+    );
+    let tok_b = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{res_b}/include").into_bytes(),
+        &maps_b,
+    );
+    assert_eq!(tok_a, tok_b);
+    assert_eq!(
+        String::from_utf8_lossy(&tok_a),
+        format!("-internal-isystem{CC_RESOURCE_DIR_SENTINEL}/include")
+    );
+    assert_eq!(
+        cc_mapped_path(&PathBuf::from(format!("{res_a}/include/stddef.h")), &maps_a),
+        format!("{CC_RESOURCE_DIR_SENTINEL}/include/stddef.h")
+    );
+    assert_eq!(
+        cc_mapped_path(&PathBuf::from(format!("{res_a}/include/stddef.h")), &maps_a),
+        cc_mapped_path(&PathBuf::from(format!("{res_b}/include/stddef.h")), &maps_b),
+    );
+    assert!(
+        file_prefix_map_args(&maps_a)
+            .iter()
+            .any(|arg| arg == &format!("-ffile-prefix-map={res_a}={CC_RESOURCE_DIR_SENTINEL}"))
+    );
+
+    // Empty probed resource_dir produces no resource-dir map.
+    let empty_res = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: None,
+            resource_dir: Some(PathBuf::from("")),
+        },
+    );
+    assert!(!empty_res.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL));
+
+    // Dialect::Cl stays empty even with probed paths.
+    let cl = CcArgs::parse(&s(&["clang-cl", "/c", "foo.c", "/Fofoo.obj"])).unwrap();
+    assert!(
+        cc_prefix_maps_cfg_with_probed(
+            &cl,
+            cwd,
+            None,
+            None,
+            &[],
+            &CcProbedPaths {
+                isysroot: Some(PathBuf::from("/sdk")),
+                resource_dir: Some(PathBuf::from(res_a)),
+            },
+        )
+        .is_empty()
+    );
+
+    // KACHE_CC_PATH_NORMALIZE=0 stays empty even with probed paths.
+    let mut off_parsed = parsed.clone();
+    off_parsed
+        .invocation_env
+        .set("KACHE_CC_PATH_NORMALIZE", "0");
+    assert!(
+        cc_prefix_maps_with_probed(
+            &off_parsed,
+            &[],
+            &CcProbedPaths {
+                isysroot: Some(PathBuf::from("/sdk")),
+                resource_dir: Some(PathBuf::from(res_a)),
+            },
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn cc_prefix_maps_isysroot_precedence_explicit_over_env_over_probed() {
+    let cwd = Path::new("/work/checkout");
+    let explicit = "/explicit/MacOSX.sdk";
+    let env_sdk = "/env/MacOSX.sdk";
+    let probed_sdk = "/probed/MacOSX.sdk";
+    let probed = CcProbedPaths {
+        isysroot: Some(PathBuf::from(probed_sdk)),
+        resource_dir: None,
+    };
+
+    // 1. Explicit -isysroot beats both SDKROOT env and probed -isysroot.
+    let parsed_explicit = CcArgs::parse(&s(&[
+        "cc",
+        "-isysroot",
+        explicit,
+        "-c",
+        "/work/checkout/src/foo.c",
+        "-o",
+        "foo.o",
+    ]))
+    .unwrap();
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed_explicit,
+        cwd,
+        None,
+        Some(Path::new(env_sdk)),
+        &[],
+        &probed,
+    );
+    assert!(
+        maps.iter()
+            .any(|m| m.from == explicit && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(!maps.iter().any(|m| m.from == env_sdk));
+    assert!(!maps.iter().any(|m| m.from == probed_sdk));
+
+    // 2. SDKROOT env beats probed -isysroot.
+    let parsed_bare =
+        CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed_bare,
+        cwd,
+        None,
+        Some(Path::new(env_sdk)),
+        &[],
+        &probed,
+    );
+    assert!(
+        maps.iter()
+            .any(|m| m.from == env_sdk && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(!maps.iter().any(|m| m.from == probed_sdk));
+
+    // 3. Empty SDKROOT falls through to probed -isysroot.
+    let maps =
+        cc_prefix_maps_cfg_with_probed(&parsed_bare, cwd, None, Some(Path::new("")), &[], &probed);
+    assert!(
+        maps.iter()
+            .any(|m| m.from == probed_sdk && m.to == CC_SDKROOT_SENTINEL)
+    );
+
+    // 4. Empty probed -isysroot adds no SDK map.
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed_bare,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(PathBuf::from("")),
+            resource_dir: None,
+        },
+    );
+    assert!(!maps.iter().any(|m| m.to == CC_SDKROOT_SENTINEL));
+}
+
+#[cfg(unix)]
+#[test]
+fn cc_prefix_maps_canonicalizes_symlinked_sdk_and_resource_dir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let work = dir.path().join("work");
+    let sdk_real = dir.path().join("SDKs/MacOSX26.4.sdk");
+    let sdk_link = dir.path().join("SDKs/MacOSX.sdk");
+    let res_real = dir.path().join("clang/21.0.0");
+    let res_link = dir.path().join("clang/current");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&sdk_real).unwrap();
+    std::fs::create_dir_all(&res_real).unwrap();
+    std::os::unix::fs::symlink(&sdk_real, &sdk_link).unwrap();
+    std::os::unix::fs::symlink(&res_real, &res_link).unwrap();
+
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-o", "foo.o"])).unwrap();
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        &work,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(sdk_link.clone()),
+            resource_dir: Some(res_link.clone()),
+        },
+    );
+
+    let sdk_canon = std::fs::canonicalize(&sdk_real).unwrap();
+    let res_canon = std::fs::canonicalize(&res_real).unwrap();
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == sdk_link && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == sdk_canon && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == res_link && m.to == CC_RESOURCE_DIR_SENTINEL)
+    );
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == res_canon && m.to == CC_RESOURCE_DIR_SENTINEL)
+    );
+
+    // Deduplicated and sorted longest-from-first.
+    let froms: std::collections::HashSet<&str> = maps.iter().map(|m| m.from.as_str()).collect();
+    assert_eq!(froms.len(), maps.len());
+    assert!(maps.windows(2).all(|w| w[0].from.len() >= w[1].from.len()));
+}
+
+#[test]
+fn probed_paths_are_added_to_the_remembered_prefix_maps() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let env = InvocationEnv::from_parts(
+        Vec::<(String, String)>::new(),
+        Some(dir.path().to_path_buf()),
+        None,
+        dir.path().to_path_buf(),
+    );
+    let parsed = CcArgs::parse_for(&s(&["cc", "-c", "a.c", "-o", "a.o"]), &env).unwrap();
+    let without = cc_prefix_maps_with_probed(&parsed, &[], &CcProbedPaths::default());
+    assert!(!without.iter().any(|m| m.to == CC_SDKROOT_SENTINEL));
+    assert!(!without.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL));
+
+    let probed = CcProbedPaths {
+        isysroot: Some(dir.path().join("MacOSX.sdk")),
+        resource_dir: Some(dir.path().join("clang-21")),
+    };
+    let with = cc_prefix_maps_with_probed(&parsed, &[], &probed);
+    assert!(with.iter().any(
+        |m| Path::new(&m.from) == dir.path().join("MacOSX.sdk") && m.to == CC_SDKROOT_SENTINEL
+    ));
+    assert!(
+        with.iter()
+            .any(|m| Path::new(&m.from) == dir.path().join("clang-21")
+                && m.to == CC_RESOURCE_DIR_SENTINEL)
+    );
+    // What was remembered is the maps without them.
+    assert_eq!(cc_prefix_maps(&parsed, &[]), without);
+}
+
+/// Keys `work/unit.c` from a captured read set with a fixture clang that
+/// prints `version` and resolves an SDK and a resource directory under
+/// `install`. `read` is relative to `root`.
+#[cfg(unix)]
+fn key_under_clang_install(root: &Path, install: &str, version: &str, read: &[&str]) -> String {
+    let work = root.join("work");
+    let install = root.join(install);
+    let program = install.join("cc");
+    fs::create_dir_all(&install).unwrap();
+    kache_fs::testutil::write_executable(
+        &program,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+    --version) echo '{version}'; exit 0 ;;
+    -###) echo ' "/bin/clang" "-cc1" "-resource-dir" "{install}/clang" "-isysroot" "{install}/sdk" "unit.c"' >&2; exit 0 ;;
+esac
+exit 1
+"#,
+            install = install.display()
+        ),
+    );
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(work.clone()),
+        None,
+        root.to_path_buf(),
+    );
+    let argv = [program.to_str().unwrap(), "-c", "unit.c", "-o", "unit.o"];
+    let parsed = CcArgs::parse_for(&s(&argv), &env).unwrap();
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    let ctx = KeyCtx {
+        invocation_env: &env,
+        file_hasher: &hasher,
+        path_normalizer: &normalizer,
+        cache_dir: cache.path(),
+        key_salt: None,
+        key_env_vars: &[],
+        extra_inputs_digest: None,
+        build_script_inputs_digest: None,
+    };
+    let captured = |maps: &[CcPrefixMap]| {
+        let read = read
+            .iter()
+            .map(|path| {
+                let path = root.join(path);
+                (cc_mapped_path(&path, maps), path)
+            })
+            .collect::<Vec<_>>();
+        CcKeyDiscovery::Captured(CcCapturedInputs {
+            fingerprints: hasher
+                .cc_preprocess_fingerprints(&read, &cc_prefix_maps_key(maps), &|path| {
+                    cc_mapped_content_hash(path, maps)
+                })
+                .unwrap(),
+            path_bound: false,
+            inputs_changed: false,
+        })
+    };
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    // The first key only teaches the compiler its probed paths, which name
+    // the read set as a real compile would.
+    let mut key = String::new();
+    for _ in 0..2 {
+        let maps = compiler.prefix_maps(&parsed);
+        key = match compiler
+            .cache_key_with(&parsed, &ctx, captured(&maps))
+            .unwrap()
+        {
+            CcKeyOutcome::Key(key) => key,
+            CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+        };
+    }
+    key
+}
+
+/// Two installs of one Apple toolchain share a key. Any other clang keeps
+/// its install path in the key: the version line does not name the build.
+#[cfg(unix)]
+#[test]
+fn only_apple_clang_shares_a_key_across_install_paths() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for (path, content) in [
+        ("work/unit.c", "#include <x.h>\n"),
+        ("one/clang/include/x.h", "int x;\n"),
+        ("two/clang/include/x.h", "int x;\n"),
+        ("one/sdk/usr/include/x.h", "int x;\n"),
+        ("two/sdk/usr/include/x.h", "int x;\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    for header in ["clang/include/x.h", "sdk/usr/include/x.h"] {
+        let key = |install: &str, version: &str| {
+            let header = format!("{install}/{header}");
+            key_under_clang_install(&root, install, version, &["work/unit.c", &header])
+        };
+        let apple = "Apple clang version 17.0.0 (clang-1700.0.13.5)";
+        assert_eq!(key("one", apple), key("two", apple), "{header}");
+        let other = "clang version 17.0.0";
+        assert_ne!(key("one", other), key("two", other), "{header}");
+    }
+}
+
+/// The unit reads nothing from the SDK, so only the probe's answer shows that
+/// the SDK changed.
+#[cfg(unix)]
+#[test]
+fn a_header_probe_the_probed_sdk_answers_is_keyed() {
+    let _lock = crate::test_support::process_state_test_lock();
+    for header in ["sdk/usr/include/opt.h", "sdk/opt.h"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir(root.join("work")).unwrap();
+        fs::write(
+            root.join("work/unit.c"),
+            "#if __has_include(<opt.h>)\nint opt;\n#endif\n",
+        )
+        .unwrap();
+        let key = || {
+            key_under_clang_install(
+                &root,
+                "one",
+                "Apple clang version 17.0.0 (clang-1700.0.13.5)",
+                &["work/unit.c"],
+            )
+        };
+        let without = key();
+        assert_eq!(key(), without, "{header}: unstable key");
+        let header_path = root.join("one").join(header);
+        fs::create_dir_all(header_path.parent().unwrap()).unwrap();
+        fs::write(&header_path, "").unwrap();
+        assert_ne!(key(), without, "{header}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bare_cc_maps_probed_sdk_and_resource_dir_end_to_end() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cache = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("unit.c");
+    std::fs::write(
+        &src,
+        "#include <stddef.h>\n#include <stdint.h>\nsize_t f(uint32_t x) { return (size_t)x; }\n",
+    )
+    .unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "SDKROOT" && k != "KACHE_CC_PATH_NORMALIZE" && k != "KACHE_BASE_DIR")
+        .collect();
+    vars.push(("SOURCE_DATE_EPOCH".into(), "0".into()));
+    let env = InvocationEnv::from_parts(
+        vars,
+        Some(dir.path().to_path_buf()),
+        None,
+        dir.path().to_path_buf(),
+    );
+    let parsed =
+        CcArgs::parse_for(&s(&["cc", "-c", "-g", "unit.c", "-o", "unit.o"]), &env).unwrap();
+    let compiler = CcCompiler::for_invocation(Vec::new(), &env);
+    let hasher = crate::cache_key::FileHasher::new();
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let ctx = KeyCtx {
+        cache_dir: cache.path(),
+        file_hasher: &hasher,
+        path_normalizer: &normalizer,
+        key_env_vars: &[],
+        key_salt: None,
+        extra_inputs_digest: None,
+        build_script_inputs_digest: None,
+        invocation_env: &env,
+    };
+    let outcome = compiler
+        .cache_key_with(&parsed, &ctx, CcKeyDiscovery::Deferrable)
+        .expect("bare macOS cc key probe succeeds");
+    assert!(matches!(
+        outcome,
+        CcKeyOutcome::Key(_) | CcKeyOutcome::Deferred(_)
+    ));
+
+    let version = env
+        .command("cc")
+        .unwrap()
+        .arg("--version")
+        .output()
+        .expect("run cc --version");
+    assert!(version.status.success(), "cc --version: {version:?}");
+    let version = String::from_utf8(version.stdout).unwrap();
+    let version = version.lines().next().unwrap_or_default();
+
+    let maps = compiler.prefix_maps(&parsed);
+    // Nix builds with its own clang, whose version line does not name the build.
+    if !version.starts_with("Apple clang") {
+        assert!(version.contains("clang version"), "unknown cc: {version:?}");
+        assert!(
+            !maps
+                .iter()
+                .any(|m| m.to == CC_SDKROOT_SENTINEL || m.to == CC_RESOURCE_DIR_SENTINEL),
+            "{version} must keep its raw SDK and resource paths: {maps:?}"
+        );
+        return;
+    }
+    assert!(
+        maps.iter().any(|m| m.to == CC_SDKROOT_SENTINEL),
+        "bare macOS cc must derive SDKROOT map from probe: {maps:?}"
+    );
+    assert!(
+        maps.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL),
+        "bare macOS cc must derive resource-dir map from probe: {maps:?}"
+    );
+
+    let (result, captured) = compiler
+        .execute_capturing_inputs(&parsed, &hasher)
+        .expect("bare macOS cc compile succeeds");
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    let captured = captured.expect("captured inputs present");
+    assert!(
+        !captured.path_bound,
+        "a `-g` object must not spell a mapped SDK or toolchain path"
+    );
+    assert!(
+        captured
+            .fingerprints
+            .iter()
+            .any(|fp| fp.name.starts_with(CC_SDKROOT_SENTINEL)),
+        "captured inputs must normalize SDK headers to {CC_SDKROOT_SENTINEL}: {:?}",
+        captured
+            .fingerprints
+            .iter()
+            .map(|fp| &fp.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        captured
+            .fingerprints
+            .iter()
+            .any(|fp| fp.name.starts_with(CC_RESOURCE_DIR_SENTINEL)),
+        "captured inputs must normalize resource-dir headers to {CC_RESOURCE_DIR_SENTINEL}: {:?}",
+        captured
+            .fingerprints
+            .iter()
+            .map(|fp| &fp.name)
+            .collect::<Vec<_>>()
+    );
+    let keyed = compiler
+        .cache_key_with(&parsed, &ctx, CcKeyDiscovery::Captured(captured))
+        .expect("captured key succeeds");
+    assert!(matches!(keyed, CcKeyOutcome::Key(_)));
+}
+
+/// A `PATH` with the real `cc`. The process `PATH` may put a kache shim first,
+/// so it only serves where the system has no `cc`, as in the Nix sandbox.
+#[cfg(unix)]
+fn real_cc_path() -> std::ffi::OsString {
+    if Path::new("/usr/bin/cc").exists() {
+        "/usr/bin:/bin".into()
+    } else {
+        std::env::var_os("PATH").unwrap_or_default()
+    }
+}
+
+/// The key of `cc <args>` run with the real compiler in `dir`.
+#[cfg(unix)]
+fn real_cc_key(dir: &Path, args: &[&str]) -> String {
+    let env = InvocationEnv::from_parts(
+        [("PATH", real_cc_path())],
+        Some(dir.to_path_buf()),
+        None,
+        dir.to_path_buf(),
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let parsed = CcArgs::parse_for(&s(&[&["cc"], args].concat()), &env).unwrap();
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    compiler
+        .cache_key(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &normalizer,
+                cache_dir: cache.path(),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+        )
+        .unwrap()
+}
+
+/// A checkout at `<root>/<name>` with one source and two data directories.
+#[cfg(unix)]
+fn checkout_with(root: &Path, name: &str, source: &str) -> PathBuf {
+    fs::create_dir_all(root).unwrap();
+    let dir = root.canonicalize().unwrap().join("work/tree").join(name);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::create_dir_all(dir.join("include")).unwrap();
+    fs::write(dir.join("sub/t.c"), source).unwrap();
+    dir
+}
+
+/// The digest of the read set does not see a `-D`, and `-E` does not see the
+/// target of a debug map. The tokens have to carry both.
+#[cfg(unix)]
+#[test]
+fn absolute_path_values_key_the_object_they_reach() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let compile = ["-c", "t.c", "-o", "t.o"];
+    for flags in [
+        ["-DP=/opt/one", "-DP=/opt/two"],
+        ["-D|P=/opt/one", "-D|P=/opt/two"],
+        ["-DP=t.o", "-DP=t.c"],
+        ["-ffile-prefix-map=/a=/one", "-ffile-prefix-map=/a=/two"],
+        ["-ffile-prefix-map=/a=/one", "-ffile-prefix-map=/b=/one"],
+        ["-fmacro-prefix-map=/a=/one", "-fmacro-prefix-map=/a=/two"],
+        ["-fdebug-prefix-map=/a=/one", "-fdebug-prefix-map=/a=/two"],
+    ] {
+        let [one, two] = flags.map(|flag| {
+            let flag: Vec<&str> = flag.split('|').collect();
+            real_cc_key(&dir, &[flag.as_slice(), &compile].concat())
+        });
+        assert_ne!(one, two, "{flags:?}");
+    }
+}
+
+/// A `-D` below the checkout keeps sharing until the unit uses it. Then the
+/// object belongs to one checkout, even if it only holds the length.
+#[cfg(unix)]
+#[test]
+fn a_define_below_the_checkout_shares_until_the_unit_uses_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = |name: &str, source: &str| {
+        let dir = checkout_with(temp.path(), name, source);
+        let define = format!("-DP=\"{}/data\"", dir.display());
+        let map = format!("-ffile-prefix-map={}=/src", dir.display());
+        real_cc_key(
+            &dir.join("sub"),
+            &[&define, &map, "-I../include", "-c", "t.c", "-o", "t.o"],
+        )
+    };
+    let unused = "int value;\n";
+    assert_eq!(key("one", unused), key("second", unused));
+    let measured = "int value = sizeof(P);\n";
+    assert_ne!(key("one", measured), key("second", measured));
+}
+
+/// `sub` and the checkout around it are mapped to one target.
+#[cfg(unix)]
+#[test]
+fn a_define_says_which_root_of_the_checkout_it_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "const char *value = P;\n");
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(dir.join("sub")),
+        None,
+        temp.path().join("elsewhere"),
+    );
+    let program = gcc_like_driver(&dir, true);
+    let args = |data: &str| {
+        let define = format!("-DP=\"{}/{data}\"", dir.display());
+        s(&[
+            program.to_str().unwrap(),
+            &define,
+            "-I../include",
+            &format!("-I{}/include", dir.display()),
+            "-c",
+            "t.c",
+            "-o",
+            "t.o",
+        ])
+    };
+    let memo = |data: &str| {
+        let parsed = CcArgs::parse_for(&args(data), &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        let hasher = crate::cache_key::FileHasher::new_for(&env);
+        cc_preprocess_memo_key(&parsed, &parsed.probe_args(), &maps, "v", None, &hasher).unwrap()
+    };
+    assert_ne!(memo("data"), memo("sub/data"));
+    // With an expansion that ignores the value, only the tokens differ.
+    for source in ["const char *value = P;\n", "int value;\n"] {
+        fs::write(dir.join("sub/t.c"), source).unwrap();
+        let key = |data: &str| {
+            let define = args(data)[1].clone();
+            real_cc_key(
+                &dir.join("sub"),
+                &[&define, "-I../include", "-c", "t.c", "-o", "t.o"],
+            )
+        };
+        assert_ne!(key("data"), key("sub/data"), "{source:?}");
+    }
+}
+
+/// Kache 2.6.0 stored one object for both directories, under the tokens spelled
+/// with one target for every root.
+#[test]
+fn a_token_naming_a_root_does_not_find_a_2_6_0_entry() {
+    let maps = ["/w/tree/sub", "/w/tree"].map(|from| CcPrefixMap {
+        from: from.to_string(),
+        to: CC_ROOT_SENTINEL.to_string(),
+    });
+    let stored = |tokens: &[String]| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resolved:");
+        for token in tokens {
+            hasher.update(&apply_cc_prefix_maps_to_bytes(token.clone().into(), &maps));
+            hasher.update(b"\x1f");
+        }
+        hasher.update(b"\n");
+        hasher.finalize()
+    };
+    let now = |tokens: &[String]| {
+        let mut hasher = blake3::Hasher::new();
+        cc_fold_resolved_tokens(&mut hasher, tokens, &maps, "t.c");
+        hasher.finalize()
+    };
+    let [outer, inner, other] =
+        ["/w/tree/data", "/w/tree/sub/data", "/opt/data"].map(|p| s(&["-D", &format!("P={p}")]));
+    assert_eq!(stored(&outer), stored(&inner));
+    assert_ne!(now(&outer), stored(&outer));
+    assert_ne!(now(&inner), stored(&inner));
+    assert_ne!(now(&outer), now(&inner));
+    assert_eq!(now(&other), stored(&other));
+    let twice = [&outer[..], &outer[..]].concat();
+    assert_ne!(now(&twice), stored(&twice));
+}
+
+/// Unquoted, a path is macro-expanded and its spaces collapse, so the
+/// expansion need not show the root the value named.
+#[cfg(unix)]
+#[test]
+fn an_unquoted_root_value_binds_the_unit_that_uses_it() {
+    let text = "#define S(x) #x\n#define X(x) S(x)\n";
+    let used = format!("{text}const char *value = X(P);\n");
+    let called = format!("{text}const char *value = X(P(1));\n");
+    let unused = format!("{text}int value = foo;\n");
+    for (parent, define, source, bound) in [
+        ("foo", "-DP=", &used, true),
+        ("foo", "-DP=", &unused, false),
+        ("two  spaces", "-DP=", &used, true),
+        ("two  spaces", "-DP=", &unused, false),
+        ("foo", "-DP(x)=", &called, true),
+        ("foo", "-DP(x)=", &unused, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = checkout_with(&temp.path().join(parent), "one", source).join("sub");
+        let env = InvocationEnv::from_parts(
+            [("PATH", real_cc_path())],
+            Some(dir.clone()),
+            None,
+            dir.clone(),
+        );
+        let define = format!("{define}{}/data", dir.display());
+        let args = s(&["cc", "-Dfoo=9", &define, "-c", "t.c", "-o", "t.o"]);
+        let parsed = CcArgs::parse_for(&args, &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        let case = format!("{parent} {define} {source}");
+        assert_eq!(cc_root_value_is_used(&parsed, &maps), bound, "{case}");
+        let hasher = crate::cache_key::FileHasher::new_for(&env);
+        let compiler = CcCompiler::new().with_invocation_env(&env);
+        let (result, inputs) = compiler.execute_capturing_inputs(&parsed, &hasher).unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        assert_eq!(inputs.unwrap().path_bound, bound, "{case}");
+        let expansion = run_key_preprocessor(&parsed, &key_preprocess_args(&parsed, &maps));
+        assert!(
+            !hash_cc_expansion(expansion.unwrap().stdout, &maps).path_bound,
+            "the expansion shows the root, so this proves nothing: {case}"
+        );
+    }
+}
+
+/// The key runs the preprocessor first and has to bind the unit as well.
+#[cfg(unix)]
+#[test]
+fn an_unquoted_root_value_keeps_the_key_in_its_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = |parent: &str, quotes: &str, source: &str| {
+        let dir = checkout_with(&temp.path().join(parent), "proj", source);
+        let define = format!("-DP={quotes}{}/data{quotes}", dir.display());
+        real_cc_key(
+            &dir.join("sub"),
+            &[
+                "-Dfoo=9",
+                "-Dbar=9",
+                &define,
+                "-I../include",
+                "-c",
+                "t.c",
+                "-o",
+                "t.o",
+            ],
+        )
+    };
+    // Both directories are macros with one value, so the expansions agree.
+    let used = "#define S(x) sizeof #x\n#define X(x) S(x)\nint value = X(P) > 0;\n";
+    let unused = "int value;\n";
+    // Between two empty strings the path is still not in a string.
+    for quotes in ["", "\"\""] {
+        assert_ne!(key("foo", quotes, used), key("bar", quotes, used));
+        assert_eq!(key("foo", quotes, unused), key("bar", quotes, unused));
+    }
+}
+
+#[test]
+fn value_maps_keep_the_roots_of_one_target_apart() {
+    let map = |from: &str, to: &str| CcPrefixMap {
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    let maps = cc_value_maps(&[
+        map("/w/tree/sub", CC_ROOT_SENTINEL),
+        map("/real/w/tree/sub", CC_ROOT_SENTINEL),
+        map("/w/tree", CC_ROOT_SENTINEL),
+        map("/real/w/tree", CC_ROOT_SENTINEL),
+        map("/w/tree2", CC_ROOT_SENTINEL),
+        map("/w/tree/out", CC_BUILD_SENTINEL),
+        map("/base", "/kache/base-dir-0"),
+        map("/real/base", "/kache/base-dir-0"),
+    ]);
+    let mapped =
+        |text: &str| String::from_utf8(apply_cc_prefix_maps_to_bytes(text.into(), &maps)).unwrap();
+    let root = CC_ROOT_SENTINEL;
+    assert_eq!(mapped("P=/w/tree/data"), format!("P={root}/data"));
+    assert_eq!(mapped("P=/w/tree/sub/data"), format!("P={root}/sub/data"));
+    assert_eq!(mapped("P=/w/tree2/data"), format!("P={root}\u{1e}1/data"));
+    assert_eq!(
+        mapped("P=/real/w/tree/data"),
+        format!("P={root}\u{1e}2/data")
+    );
+    assert_eq!(
+        mapped("P=/real/w/tree/sub/data"),
+        format!("P={root}\u{1e}2/sub/data")
+    );
+    assert_eq!(
+        mapped("P=/w/tree/out/data"),
+        format!("P={CC_BUILD_SENTINEL}/data")
+    );
+    // Configured roots still match only where a path can begin.
+    assert_eq!(mapped("/base/a"), "/kache/base-dir-0/a");
+    assert_eq!(mapped("/real/base/a"), "/kache/base-dir-0\u{1e}1/a");
+    assert_eq!(mapped("x/real/base/a"), "x/real/base/a");
+}
+
+#[test]
+fn root_values_are_the_defines_and_map_targets_naming_a_root() {
+    let maps = [CcPrefixMap {
+        from: "/w/one".to_string(),
+        to: CC_ROOT_SENTINEL.to_string(),
+    }];
+    let values = |args: &[&str]| -> Vec<String> {
+        let parsed = CcArgs::parse(&s(&[&["cc", "-c", "t.c"], args].concat())).unwrap();
+        cc_root_values(&parsed, &maps)
+            .into_iter()
+            .map(|value| String::from_utf8(value).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        values(&["-DA=/w/one/a", "-D", "B=\"/w/one/b\"", "-DC", "-DD=/opt"]),
+        [
+            format!("A={CC_ROOT_SENTINEL}/a"),
+            format!("B=\"{CC_ROOT_SENTINEL}/b\"")
+        ]
+    );
+    // The source of a map only says what is rewritten.
+    assert!(
+        values(&[
+            "-ffile-prefix-map=/w/one=/src",
+            "-I/w/one/include",
+            "-fdebug-prefix-map=/a=/w/one"
+        ])
+        .is_empty()
+    );
+    for flag in ["-ffile-prefix-map", "-fmacro-prefix-map"] {
+        assert_eq!(
+            values(&[&format!("{flag}=/w/one/a=/w/one/b")]),
+            [format!("{CC_ROOT_SENTINEL}/a={CC_ROOT_SENTINEL}/b")]
+        );
+    }
+}
+
+/// A compile-first run sees the object and not the expansion, and `sizeof`
+/// leaves no path in the object.
+#[cfg(unix)]
+#[test]
+fn a_compile_first_object_is_bound_by_the_define_it_measures() {
+    let temp = tempfile::tempdir().unwrap();
+    for (source, bound) in [("int value = sizeof(P);\n", true), ("int value;\n", false)] {
+        let dir = checkout_with(temp.path(), "one", source).join("sub");
+        let env = InvocationEnv::from_parts(
+            [("PATH", real_cc_path())],
+            Some(dir.clone()),
+            None,
+            dir.clone(),
+        );
+        let compiler = CcCompiler::new().with_invocation_env(&env);
+        let hasher = crate::cache_key::FileHasher::new_for(&env);
+        let run = |define: &str| {
+            let args = s(&["cc", define, "-c", "t.c", "-o", "t.o"]);
+            let parsed = CcArgs::parse_for(&args, &env).unwrap();
+            let (result, inputs) = compiler.execute_capturing_inputs(&parsed, &hasher).unwrap();
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            inputs.unwrap().path_bound
+        };
+        assert_eq!(
+            run(&format!("-DP=\"{}/data\"", dir.display())),
+            bound,
+            "{source:?}"
+        );
+        assert!(!run("-DP=\"/opt/data\""), "{source:?}");
+    }
+}
+
+/// Without an expansion to read, a value naming the checkout binds the object.
+#[cfg(unix)]
+#[test]
+fn an_expansion_that_cannot_be_read_binds_a_root_value() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(dir.clone()),
+        None,
+        dir.clone(),
+    );
+    let program = dir.join("cc");
+    for (body, bound) in [
+        ("echo 'int value;'", false),
+        ("echo 'kache_root_value_in_use/data'", true),
+        ("echo 'int value;'; exit 1", true),
+        ("exit 0", true),
+    ] {
+        kache_fs::testutil::write_executable(&program, format!("#!/bin/sh\n{body}\n"));
+        let define = format!("-DP={}/data", dir.display());
+        let args = s(&[program.to_str().unwrap(), &define, "-c", "t.c"]);
+        let parsed = CcArgs::parse_for(&args, &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        assert_eq!(cc_root_value_is_used(&parsed, &maps), bound, "{body}");
+    }
+}
+
+/// `/clang:` forwards the same debug flags, and the last directory counts.
+#[test]
+fn forwarded_debug_flags_fold_the_clang_cl_debug_paths() {
+    let paths = |flags: &[&str]| {
+        let args = [&["clang-cl", "-c", "a.c", "-Foa.obj"], flags].concat();
+        cl_debug_path_inputs(&CcArgs::parse(&s(&args)).unwrap())
+    };
+    for prefix in ["/clang:", "-clang:"] {
+        let paths = paths(&[
+            &format!("{prefix}-gdwarf-4"),
+            &format!("{prefix}-fdebug-compilation-dir=/one"),
+            &format!("{prefix}-ffile-compilation-dir=/two"),
+        ]);
+        assert_eq!(paths.unwrap().last().unwrap(), "dir=/two");
+    }
+    assert_eq!(paths(&["/clang:-g0"]), None);
+    assert_eq!(paths(&["-g0"]), None);
+    assert!(paths(&["-g1"]).is_some());
+    assert_eq!(paths(&["/clang:-O2"]), None);
+}
+
+/// The key has no working directory for a unit without debug info, and the
+/// separate spelling is not read.
+#[test]
+fn forwarded_coverage_and_directory_flags_are_refused() {
+    let refused = |flags: &[&str]| {
+        let args = [&["clang-cl", "-c", "a.c", "-Foa.obj"], flags].concat();
+        CcArgs::parse(&s(&args))
+            .unwrap()
+            .refuse_reasons(&[])
+            .iter()
+            .any(|reason| format!("{reason:?}").contains("coverage or directory flag"))
+    };
+    for prefix in ["/clang:", "-clang:"] {
+        for flag in [
+            "-fcoverage-mapping",
+            "-fcoverage-compilation-dir=/one",
+            "--coverage",
+            "-fprofile-arcs",
+            "-ftest-coverage",
+        ] {
+            assert!(refused(&[&format!("{prefix}{flag}")]), "{flag}");
+        }
+        assert!(refused(&[
+            &format!("{prefix}-fdebug-compilation-dir"),
+            &format!("{prefix}/one")
+        ]));
+        assert!(!refused(&[&format!(
+            "{prefix}-fdebug-compilation-dir=/one"
+        )]));
+        assert!(!refused(&[&format!("{prefix}-O2")]));
+    }
+}
+
+/// CodeView holds the path of the object it was written to.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_codeview_object_name_keys_a_gnu_driver_unit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let key =
+        |target: &str, output: &str| real_cc_key(&dir, &[target, "-g", "-c", "t.c", "-o", output]);
+    let windows = "--target=x86_64-pc-windows-msvc";
+    assert_ne!(key(windows, "one.o"), key(windows, "two.o"));
+    let linux = "--target=x86_64-unknown-linux-gnu";
+    assert_eq!(key(linux, "one.o"), key(linux, "two.o"));
+}
+
+/// The same with a stand-in for clang, which not every platform has. The probe
+/// record is shared and does not hold the name.
+#[cfg(unix)]
+#[test]
+fn a_printed_object_name_keys_a_gnu_driver_unit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(dir.clone()),
+        None,
+        temp.path().join("elsewhere"),
+    );
+    for (named, printed) in [(true, r#""-object-file-name=/w/one.o""#), (false, "")] {
+        let program = dir.join("cc");
+        kache_fs::testutil::write_executable(
+            &program,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --version) echo 'clang version 16.0.6'; exit 0 ;;
+    -###) echo ' "/bin/clang" "-cc1" {printed} "t.c"' >&2; exit 0 ;;
+esac
+exit 1
+"#
+            ),
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let key = |output: &str| {
+            let args = ["-c", "t.c", "-o", output];
+            captured_key(&program, &env, cache.path(), &args, "t.c")
+        };
+        assert_eq!(key("one.o") != key("two.o"), named, "{printed}");
+    }
+}
+
+fn forwarded_depinfo_of(compiler: &str, flags: &[&str]) -> Option<DepInfoSpec> {
+    let args = [&[compiler, "-c", "a.c", "-oout/a.obj"], flags].concat();
+    let args: Vec<&str> = args
+        .into_iter()
+        .flat_map(|arg| match arg.strip_prefix("-o") {
+            Some(path) => vec!["-o", path],
+            None => vec![arg],
+        })
+        .collect();
+    CcArgs::parse(&s(&args)).unwrap().depinfo
+}
+
+#[test]
+fn forwarded_dependency_flags_are_read_as_the_driver_reads_them() {
+    let spec = |include_system, phony_targets, target: &str| {
+        Some(DepInfoSpec {
+            emit: true,
+            include_system,
+            phony_targets,
+            missing_generated: false,
+            output: Some(PathBuf::from("x.d")),
+            target: Some(target.to_string()),
+        })
+    };
+    let read = |flags: &[&str]| forwarded_depinfo_of("clang-cl", flags);
+    // The default target is the object as spelled.
+    assert_eq!(
+        read(&["-clang:-MD", "-clang:-MFx.d"]),
+        spec(true, false, "out/a.obj")
+    );
+    assert_eq!(
+        read(&["/clang:-MF", "/clang:x.d", "/clang:-MP", "/clang:-MMD"]),
+        spec(false, true, "out/a.obj")
+    );
+    // `-MMD` wins in either order.
+    for flags in [["-clang:-MMD", "-clang:-MD"], ["-clang:-MD", "-clang:-MMD"]] {
+        assert_eq!(
+            read(&[&flags[..], &["-clang:-MFx.d"]].concat()),
+            spec(false, false, "out/a.obj")
+        );
+    }
+    assert_eq!(
+        read(&[
+            "-clang:-MD",
+            "-clang:-MFw.d",
+            "-clang:-MFx.d",
+            "-clang:-MTa",
+            "-clang:-MQ",
+            "-clang:b",
+            "-clang:-MV",
+        ]),
+        spec(true, false, "a\n-MQ b")
+    );
+    // Without `-MD` the others do nothing.
+    assert_eq!(read(&["-clang:-MFx.d", "-clang:-MP"]), None);
+    assert_eq!(read(&["/clang:-O2"]), None);
+    assert_eq!(read(&["--", "-clang:-MD", "-clang:-MFx.d"]), None);
+}
+
+#[test]
+fn a_cc1_dependency_file_is_read_under_either_driver() {
+    for compiler in ["clang", "clang-cl"] {
+        let read = |flags: &[&str]| {
+            let forwarded: Vec<&str> = flags.iter().flat_map(|flag| ["-Xclang", flag]).collect();
+            forwarded_depinfo_of(compiler, &forwarded)
+        };
+        let file = ["-dependency-file", "x.d", "-MT", "t"];
+        let plain = DepInfoSpec {
+            emit: true,
+            output: Some(PathBuf::from("x.d")),
+            target: Some("t".to_string()),
+            ..DepInfoSpec::default()
+        };
+        assert_eq!(read(&file), Some(plain.clone()), "{compiler}");
+        assert_eq!(
+            read(&[&file[..], &["-sys-header-deps", "-MP", "-MG"]].concat()),
+            Some(DepInfoSpec {
+                include_system: true,
+                phony_targets: true,
+                missing_generated: true,
+                ..plain
+            }),
+            "{compiler}"
+        );
+    }
+    assert_eq!(
+        forwarded_depinfo_of("clang-cl", &["-Xclang", "-MT", "-Xclang", "t"]),
+        None
+    );
+}
+
+/// A hit could not put these files back.
+#[test]
+fn a_dependency_request_kache_cannot_place_is_refused() {
+    let refused = |compiler: &str, flags: &[&str]| {
+        refuse_descriptions(&[&[compiler, "-c", "a.c", "-o", "a.obj"], flags].concat())
+            .contains(&FORWARDED_DEPINFO_UNSUPPORTED)
+    };
+    for flags in [
+        &["-clang:-MD"][..],
+        &["-clang:-MD", "-clang:-MF"],
+        &["/clang:-MJx.json"],
+        &["/clang:-M"],
+        &["/clang:-Wp,-MD,x.d"],
+        &["/clang:-Xclang", "/clang:-dependency-file", "/clang:x.d"],
+        &["-Xclang", "-dependency-file"],
+        &["-Xclang", "-MT"],
+        &["-Xclang", "-dependency-dot", "-Xclang", "x.dot"],
+        &[
+            "-clang:-MD",
+            "-clang:-MFx.d",
+            "-Xclang",
+            "-dependency-file",
+            "-Xclang",
+            "y.d",
+        ],
+    ] {
+        assert!(refused("clang-cl", flags), "{flags:?}");
+    }
+    let cc1 = ["-Xclang", "-dependency-file", "-Xclang", "x.d"];
+    for driver in ["-MD", "-MMD"] {
+        assert!(refused("clang", &[&cc1[..], &[driver]].concat()));
+        // For clang-cl these select the C runtime.
+        assert!(!refused("clang-cl", &[&cc1[..], &[driver]].concat()));
+    }
+    for flags in [["-clang:-O2"], ["/clang:-gdwarf-4"]] {
+        assert!(!refused("clang-cl", &flags), "{flags:?}");
+    }
+    assert!(!refused("clang", &cc1));
+    assert!(!refused("clang-cl", &["-clang:-MD", "-clang:-MFx.d"]));
 }

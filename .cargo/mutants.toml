@@ -295,9 +295,18 @@ exclude_re = [
     # windows_fingerprint_from_parts decoder and memo eligibility policy have
     # portable tests for all identity, size and timestamp decisions.
     "crates/kache-store/src/file_hash\\.rs:.*\\bwindows_fingerprint\\b",
+    # Off Windows memo_identity_problem always returns None, so replacing it
+    # with None changes nothing Linux can see. The Windows test lane checks a
+    # temporary NTFS directory passes; a kache-store test catches Some(...).
+    "crates/kache-store/src/file_hash\\.rs:.*\\bmemo_identity_problem -> Option<String> with None$",
     # This thread-local failure fixture and its restoration Drop exist only
     # on Windows; they contain no production fingerprint or admission logic.
     "crates/kache-store/src/file_hash\\.rs:.*\\bwith_weak_windows_fingerprints_for_tests(?:::<impl Drop for Restore>::drop)?(?: ->| with|$)",
+    # The Windows boot-time call is cfg(windows), so this Linux lane never
+    # compiles it. The check of what it reads, boot_secs_from_time_of_day,
+    # stays compiled and mutation-tested here; native Windows tests run the
+    # call itself against the machine's own boot.
+    "crates/kache-store/src/file_hash\\.rs:.*\\bwindows_boot_time_secs\\b",
     # Both wrappers are cfg(target_os = "macos"); Linux cannot observe them.
     "src/invocation/unix_broker.rs:.*can_track_client",
     "src/fallback.rs:.*compiler_peer_may_delegate",
@@ -306,6 +315,11 @@ exclude_re = [
     # `dyld_vars` parser stays in scope; Test (macOS) runs the wrappers.
     "crates/kache-client/src/dyld_env.rs:.*restore_dyld_env",
     "crates/kache-client/src/dyld_env.rs:.*own_procargs",
+    # Mutation testing only runs on Linux, where apply_for returns early and
+    # does nothing. Replacing it with an empty function behaves the same way,
+    # so no Linux test can catch that change. The tests that check it sets
+    # DYLD_FALLBACK_LIBRARY_PATH run in the macOS CI job instead.
+    "src/toolchain_dylib\\.rs:.*replace apply_for with \\(\\)$",
     # touch uses two disjoint kernel flags. XOR and OR produce the same mask;
     # symlink and FIFO tests exercise the meaningful removal of either flag.
     "crates/kache-ipc/src/execution/workspace.rs:.*replace \\| with \\^ in touch$",
@@ -313,6 +327,15 @@ exclude_re = [
     # tests check client drive selection and invalid per-drive directories.
     # InvocationEnv's shared resolution and command policy stay in scope.
     "crates/kache-config/src/invocation.rs:.*InvocationEnv::resolve_drive_relative",
+    # A file named under two spellings is a Windows path question too:
+    # plain_spelling is cfg(windows), its stub elsewhere returns None, so
+    # hashed_under_another_spelling returns at its first line on this lane.
+    # Its decision, may_carry_over (settle rule, memo eligibility and the
+    # stamp comparison), is a pure function and stays in scope, as does
+    # hash_and_record. The Windows test
+    # a_windows_file_named_twice_in_one_closure_is_read_once covers the
+    # spellings natively.
+    "src/cache_key\\.rs:.*\\b(plain_spelling|hashed_under_another_spelling)\\b",
     # Like join_inflight_download's deadline: observing < versus <= needs
     # an exact Instant equality. The EOF/exit test covers an alive child
     # both before and beyond the deadline, including the true/== mutants.
@@ -392,7 +415,8 @@ exclude_re = [
     "delete ! in run_monitor",
     # `scheduler/pressure.rs` asks the OS how short memory is: each
     # `read_level` is compiled for one platform and reads live kernel state
-    # (a sysctl on macOS, `/proc` on Linux, nothing elsewhere) that no test
+    # (a sysctl on macOS, `/proc` on Linux, `GlobalMemoryStatusEx` on Windows,
+    # nothing elsewhere) that no test
     # can set, so a replaced body is unobservable here. The choice among
     # readings, `level_from`, the parsers and the ceiling stay in scope and
     # are tested with fixed inputs.
@@ -456,6 +480,11 @@ exclude_re = [
     # `#[cfg(windows)]`, never compiled in this Linux lane, so a mutant
     # inside it changes nothing that runs here.
     "delete ! in fsync_published_blob",
+    # `SourceHandle::held` has two cfg-selected bodies. The Windows body, the
+    # only one that holds anything, is not compiled in this lane, and the
+    # other body already returns None. The Windows test job covers the
+    # share-mode open.
+    "replace SourceHandle::held -> Option<Self> with",
     # The Windows sender of a cc hand-off is `#[cfg(windows)]` and never built
     # here. The Unix sender next to it stays in scope and is tested against a
     # stalled daemon, a complete reply and an early close.
@@ -566,5 +595,14 @@ exclude_re = [
     # Windows startup releases its inherited cwd; native compiler acceptance
     # checks directory removal while the daemon stays alive.
     "release_daemon_working_directory",
+    # The Windows host-config adapter reads %ProgramData% and warns once about
+    # the legacy path. Linux does not compile it; the choice it makes,
+    # `windows_host_config_location`, and `program_data_host_config_path` stay
+    # in scope with Linux-runnable tests.
+    "windows_default_host_config_path",
+    # Linux cannot call LockFileEx or UnlockFileEx. The Windows job verifies
+    # both offsets against old whole-file locks and unlocks a single byte
+    # with both handles still open. Flag selection and error handling run here.
+    "^src/target_use/guard\\.rs:\\d+:\\d+: replace platform::win32_range -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)$",
 
 ]

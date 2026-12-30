@@ -1,6 +1,8 @@
 //! Shared C/C++ memo inputs. Artifact keys and input validation stay compiler-owned.
 
-use crate::file_hash::{FileFingerprint, FileHashCache, file_hash_memo_eligible, stamp_is_settled};
+use crate::file_hash::{
+    FileFingerprint, FileHashCache, file_stamp_memo_eligible, stamp_is_settled,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28,8 +30,11 @@ impl CcPreprocessMemoInput {
     /// write moves it (see [`stamp_is_settled`]). Only such a stamp may stand
     /// in for the content on a later lookup.
     pub fn stamp_settled(&self) -> bool {
-        file_hash_memo_eligible(self.fingerprint.inode, cfg!(windows))
-            && stamp_is_settled(&self.fingerprint, self.observed_ns)
+        file_stamp_memo_eligible(
+            self.fingerprint.inode,
+            self.fingerprint.refs_id,
+            cfg!(windows),
+        ) && stamp_is_settled(&self.fingerprint, self.observed_ns)
     }
 }
 
@@ -50,6 +55,16 @@ pub const UNPROVEN_SIZE: i64 = -1;
 ///    content hash.
 pub const CC_MEMO_RULE: i64 = 1;
 
+/// The prefix on a content hash keying an assembler verdict, one per set of
+/// scan rules. A release reads only its own set: rules differ in both
+/// directions, so a verdict from another set can refuse a file this set
+/// keeps or keep one it refuses.
+///
+/// `asm2:`: a closing `.endr`, `.endm` or `.endmacro` refuses a file, `\()`
+/// alone no longer does, a comment may open an operand, and continued lines
+/// are joined. Releases before it key on the bare hash.
+const CC_ASM_SCAN_KEY: &str = "asm2:";
+
 /// What an input row's `proof` holds for `stamp` under [`CC_MEMO_RULE`].
 ///
 /// An older release records the same bytes under the same name by
@@ -65,6 +80,9 @@ fn stamp_proof(stamp: &FileFingerprint) -> i64 {
     for value in [stamp.size, stamp.mtime_ns, stamp.ctime_ns, stamp.inode] {
         hasher.update(&value.to_le_bytes());
     }
+    if let Some(id) = stamp.refs_id {
+        hasher.update(&id);
+    }
     let mut proof = [0; 8];
     proof.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
     i64::from_le_bytes(proof)
@@ -79,6 +97,7 @@ fn unproven(path: String) -> FileFingerprint {
         mtime_ns: 0,
         ctime_ns: 0,
         inode: 0,
+        refs_id: None,
     }
 }
 
@@ -89,6 +108,9 @@ pub struct CcPreprocessMemo {
     /// What the compiler derived from the inputs' header scans, opaque here.
     /// The value carries its own proof of which inputs it describes.
     pub shadowing: Option<String>,
+    /// The compiler's proof of what the inputs' includes find, opaque here.
+    /// The value names the row it was made for.
+    pub lookups: Option<Vec<u8>>,
     pub needs_touch: bool,
 }
 
@@ -101,7 +123,7 @@ fn has_current_schema(db: &Connection) -> rusqlite::Result<bool> {
 
 pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
     if has_current_schema(db)? {
-        return ensure_shadowing_column(db);
+        return ensure_derived_columns(db);
     }
     // Recheck after acquiring the writer lock: concurrent wrappers may have
     // observed the legacy table before the first migration committed.
@@ -115,7 +137,8 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
                 preprocessed_hash TEXT NOT NULL,
                 input_count INTEGER NOT NULL,
                 last_used INTEGER NOT NULL DEFAULT (unixepoch()),
-                shadowing TEXT
+                shadowing TEXT,
+                lookups BLOB
              );
              CREATE INDEX cc_preprocess_memos_last_used ON cc_preprocess_memos(last_used);
              CREATE TABLE cc_memo_inputs (
@@ -140,21 +163,29 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     tx.commit()?;
-    ensure_shadowing_column(db)
+    ensure_derived_columns(db)
 }
 
-/// Whether memo rows can carry the include-shadowing derivation.
-pub(crate) fn has_shadowing_column(db: &Connection) -> rusqlite::Result<bool> {
-    has_column(db, "cc_preprocess_memos", "shadowing")
+/// What the compiler keeps on a memo row beside its inputs, as `ALTER TABLE`
+/// adds it to a table from before it. Rows keep no value, and the next build
+/// that uses one computes it.
+const DERIVED_COLUMNS: [(&str, &str); 2] = [("shadowing", "TEXT"), ("lookups", "BLOB")];
+
+/// Whether memo rows can carry every one of [`DERIVED_COLUMNS`].
+pub(crate) fn has_derived_columns(db: &Connection) -> rusqlite::Result<bool> {
+    for (column, _) in DERIVED_COLUMNS {
+        if !has_column(db, "cc_preprocess_memos", column)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-/// Add `cc_preprocess_memos.shadowing` to a table from before it. Rows keep
-/// no value, and the first hit on each computes one.
-fn ensure_shadowing_column(db: &Connection) -> rusqlite::Result<()> {
-    if has_shadowing_column(db)? {
+fn ensure_derived_columns(db: &Connection) -> rusqlite::Result<()> {
+    if has_derived_columns(db)? {
         return Ok(());
     }
-    add_shadowing_column(db)
+    add_derived_columns(db)
 }
 
 /// Whether header scans can keep their macro definitions apart.
@@ -166,12 +197,19 @@ pub(crate) fn has_header_macros_table(db: &Connection) -> rusqlite::Result<bool>
     )
 }
 
-/// Another process may add the column between the look and the `ALTER`.
-fn add_shadowing_column(db: &Connection) -> rusqlite::Result<()> {
-    match db.execute_batch("ALTER TABLE cc_preprocess_memos ADD COLUMN shadowing TEXT") {
-        Err(error) if !error.to_string().contains("duplicate column name") => Err(error),
-        _ => Ok(()),
+/// Another process may add a column between the look and the `ALTER`.
+fn add_derived_columns(db: &Connection) -> rusqlite::Result<()> {
+    for (column, kind) in DERIVED_COLUMNS {
+        match db.execute_batch(&format!(
+            "ALTER TABLE cc_preprocess_memos ADD COLUMN {column} {kind}"
+        )) {
+            Err(error) if !error.to_string().contains("duplicate column name") => {
+                return Err(error);
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// The mapped-content memo: what a file's bytes hash to once the prefix maps
@@ -220,7 +258,7 @@ const RULE_COLUMNS: [(&str, &str, &str); 3] = [
     ("cc_asm_scans", "rule", "rule INTEGER NOT NULL DEFAULT 0"),
 ];
 
-fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
         params![table, column],
@@ -456,13 +494,17 @@ impl FileHashCache<'_> {
                 "SELECT content, construct FROM cc_asm_scans
                  WHERE content IN ({placeholders}) AND rule >= {CC_MEMO_RULE}"
             ))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?;
+            let keys = chunk
+                .iter()
+                .map(|content| format!("{CC_ASM_SCAN_KEY}{content}"));
+            let rows = stmt.query_map(rusqlite::params_from_iter(keys), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
             for row in rows {
-                let (content, construct) = row?;
-                found.insert(content, construct);
+                let (key, construct) = row?;
+                if let Some(content) = key.strip_prefix(CC_ASM_SCAN_KEY) {
+                    found.insert(content.to_string(), construct);
+                }
             }
         }
         Ok(found)
@@ -483,7 +525,7 @@ impl FileHashCache<'_> {
                  WHERE cc_asm_scans.rule < excluded.rule"
             ))?;
             for (content, construct) in pairs {
-                put.execute(params![content, construct])?;
+                put.execute(params![format!("{CC_ASM_SCAN_KEY}{content}"), construct])?;
             }
         }
         tx.commit()
@@ -526,7 +568,7 @@ impl FileHashCache<'_> {
         let mut stmt = self.db().prepare_cached(
             "SELECT m.preprocessed_hash, m.input_count, m.last_used <= unixepoch() - 86400,
                     i.id, i.name, i.content, i.mapped, i.local_path,
-                    i.size, i.mtime_ns, i.ctime_ns, i.inode, i.proof
+                    i.size, i.mtime_ns, i.ctime_ns, i.inode, i.proof, i.refs_id
              FROM cc_preprocess_memos m
              LEFT JOIN cc_memo_input_refs r ON r.memo_id = m.id
              LEFT JOIN cc_memo_inputs i ON i.id = r.input_id
@@ -545,6 +587,7 @@ impl FileHashCache<'_> {
                     preprocessed_hash: row.get(0)?,
                     inputs: Vec::new(),
                     shadowing: None,
+                    lookups: None,
                     needs_touch: row.get(2)?,
                 });
             }
@@ -554,6 +597,7 @@ impl FileHashCache<'_> {
                 mtime_ns: row.get(9)?,
                 ctime_ns: row.get(10)?,
                 inode: row.get(11)?,
+                refs_id: row.get(13)?,
             };
             let proven = row.get::<_, Option<i64>>(12)? == Some(stamp_proof(&stamp));
             result.as_mut().unwrap().inputs.push(CcPreprocessMemoInput {
@@ -572,12 +616,14 @@ impl FileHashCache<'_> {
         };
         // Apart from the rows above: the sort would copy it into every one.
         // A value from a newer row is harmless, since it names its inputs.
-        memo.shadowing = self
+        (memo.shadowing, memo.lookups) = self
             .db()
-            .prepare_cached("SELECT shadowing FROM cc_preprocess_memos WHERE memo_key = ?1")?
-            .query_row([memo_key], |row| row.get(0))
+            .prepare_cached(
+                "SELECT shadowing, lookups FROM cc_preprocess_memos WHERE memo_key = ?1",
+            )?
+            .query_row([memo_key], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
-            .flatten();
+            .unwrap_or_default();
         Ok(Some(memo))
     }
 
@@ -600,7 +646,7 @@ impl FileHashCache<'_> {
             "INSERT INTO cc_preprocess_memos(memo_key, preprocessed_hash, input_count)
              VALUES (?1, ?2, 0) ON CONFLICT(memo_key) DO UPDATE SET
              preprocessed_hash = excluded.preprocessed_hash, last_used = unixepoch(),
-             shadowing = NULL
+             shadowing = NULL, lookups = NULL
              RETURNING id",
             params![memo_key, preprocessed_hash],
             |row| row.get(0),
@@ -608,12 +654,12 @@ impl FileHashCache<'_> {
         tx.execute("DELETE FROM cc_memo_input_refs WHERE memo_id = ?1", [id])?;
         {
             let mut put = tx.prepare_cached(
-                "INSERT INTO cc_memo_inputs(name, content, mapped, local_path, size, mtime_ns, ctime_ns, inode, proof)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO cc_memo_inputs(name, content, mapped, local_path, size, mtime_ns, ctime_ns, inode, proof, refs_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(name, content, mapped) DO UPDATE SET
                  local_path = excluded.local_path, size = excluded.size,
                  mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns, inode = excluded.inode,
-                 proof = excluded.proof
+                 proof = excluded.proof, refs_id = excluded.refs_id
                  RETURNING id",
             )?;
             let mut put_unproven = tx.prepare_cached(
@@ -638,7 +684,8 @@ impl FileHashCache<'_> {
                             stamp.mtime_ns,
                             stamp.ctime_ns,
                             stamp.inode,
-                            stamp_proof(stamp)
+                            stamp_proof(stamp),
+                            stamp.refs_id.as_ref().map(|id| id.as_slice())
                         ],
                         |row| row.get(0),
                     )?
@@ -695,6 +742,21 @@ impl FileHashCache<'_> {
         )
     }
 
+    /// Attach the compiler's include proof to the memo row that still records
+    /// `preprocessed_hash`.
+    pub fn set_cc_preprocess_memo_lookups(
+        &self,
+        memo_key: &str,
+        preprocessed_hash: &str,
+        lookups: &[u8],
+    ) -> rusqlite::Result<usize> {
+        self.db().execute(
+            "UPDATE cc_preprocess_memos SET lookups = ?3
+             WHERE memo_key = ?1 AND preprocessed_hash = ?2",
+            params![memo_key, preprocessed_hash, lookups],
+        )
+    }
+
     /// Called after a successful validation and only when the read marked it
     /// due. The SQL guard also bounds updates by competing processes.
     pub fn touch_cc_preprocess_memo(&self, memo_key: &str) -> rusqlite::Result<usize> {
@@ -745,6 +807,22 @@ mod tests {
     /// settled.
     const SETTLED: i64 = 10 * HASH_SETTLE_NS;
 
+    #[test]
+    fn refs_stamp_proof_covers_volume_and_file_id() {
+        let mut stamp = input("source", "hash").fingerprint;
+        let legacy_proof = stamp_proof(&stamp);
+        let id = [1; 24];
+        stamp.refs_id = Some(id);
+        let proof = stamp_proof(&stamp);
+        assert_ne!(proof, legacy_proof);
+        for index in [0, 8, 23] {
+            let mut changed = id;
+            changed[index] += 1;
+            stamp.refs_id = Some(changed);
+            assert_ne!(stamp_proof(&stamp), proof);
+        }
+    }
+
     fn input(name: &str, content: &str) -> CcPreprocessMemoInput {
         CcPreprocessMemoInput {
             name: name.into(),
@@ -756,6 +834,7 @@ mod tests {
                 mtime_ns: 20,
                 ctime_ns: 30,
                 inode: 40,
+                refs_id: None,
             },
             observed_ns: SETTLED,
         }
@@ -804,22 +883,26 @@ mod tests {
     }
 
     #[test]
-    fn an_index_from_before_the_shadowing_column_gains_it() {
+    fn an_index_from_before_a_derived_column_gains_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         let cache = FileHashCache::open(&path).unwrap();
-        cache
-            .db()
-            .execute_batch("ALTER TABLE cc_preprocess_memos DROP COLUMN shadowing")
-            .unwrap();
-        assert!(!has_shadowing_column(cache.db()).unwrap());
-        ensure_schema(cache.db()).unwrap();
-        assert!(has_shadowing_column(cache.db()).unwrap());
+        for column in ["shadowing", "lookups"] {
+            cache
+                .db()
+                .execute_batch(&format!(
+                    "ALTER TABLE cc_preprocess_memos DROP COLUMN {column}"
+                ))
+                .unwrap();
+            assert!(!has_derived_columns(cache.db()).unwrap(), "{column}");
+            ensure_schema(cache.db()).unwrap();
+            assert!(has_derived_columns(cache.db()).unwrap(), "{column}");
+        }
         // A racing process that added it first is not an error; anything
         // else is.
-        add_shadowing_column(cache.db()).unwrap();
+        add_derived_columns(cache.db()).unwrap();
         let bare = Connection::open_in_memory().unwrap();
-        assert!(add_shadowing_column(&bare).is_err());
+        assert!(add_derived_columns(&bare).is_err());
     }
 
     #[test]
@@ -851,6 +934,32 @@ mod tests {
             .put_cc_preprocess_memo_inputs("unit", "second", &[input("b.h", "b")])
             .unwrap();
         assert_eq!(shadowing(&cache), None, "a replaced row drops it");
+    }
+
+    #[test]
+    fn an_include_proof_stays_with_the_row_it_was_made_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileHashCache::open(&dir.path().join("index.db")).unwrap();
+        let lookups = || {
+            cache
+                .get_cc_preprocess_memo("unit")
+                .unwrap()
+                .unwrap()
+                .lookups
+        };
+        cache
+            .put_cc_preprocess_memo_inputs("unit", "first", &[input("a.h", "a")])
+            .unwrap();
+        assert_eq!(lookups(), None);
+        for (row, updated) in [("other", 0), ("first", 1)] {
+            let set = cache.set_cc_preprocess_memo_lookups("unit", row, row.as_bytes());
+            assert_eq!(set.unwrap(), updated);
+        }
+        assert_eq!(lookups().as_deref(), Some(&b"first"[..]));
+        cache
+            .put_cc_preprocess_memo_inputs("unit", "first", &[input("b.h", "b")])
+            .unwrap();
+        assert_eq!(lookups(), None, "a replaced row drops it");
     }
 
     #[test]
@@ -1062,6 +1171,7 @@ mod tests {
             mtime_ns: 21,
             ctime_ns: 31,
             inode: 41,
+            refs_id: None,
         };
         cache
             .put_cc_preprocess_memo_inputs("b", "hash-b", std::slice::from_ref(&moved))
@@ -1126,6 +1236,7 @@ mod tests {
             mtime_ns: 50,
             ctime_ns: 60,
             inode: 41,
+            refs_id: None,
         };
         elsewhere.observed_ns = just_before_settling(&elsewhere);
         cache
@@ -1178,6 +1289,7 @@ mod tests {
                         mtime_ns: row.get(2)?,
                         ctime_ns: row.get(3)?,
                         inode: row.get(4)?,
+                        refs_id: None,
                     })
                 },
             )
@@ -1358,6 +1470,40 @@ mod tests {
         assert_eq!(mapped.get("c").map(String::as_str), Some("current"));
         let verdicts = cache.get_cc_asm_scans(&["c"]).unwrap();
         assert_eq!(verdicts.get("c").map(String::as_str), Some(""));
+    }
+
+    /// Verdicts under other scan rules are kept apart in both directions: an
+    /// older release's `\()` refusal is scanned again, and it never reads a
+    /// verdict this release records.
+    #[test]
+    fn assembler_verdicts_from_other_scan_rules_are_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileHashCache::open(&dir.path().join("index.db")).unwrap();
+        let older = |cache: &FileHashCache<'_>| -> Option<String> {
+            cache
+                .db()
+                .query_row(
+                    "SELECT construct FROM cc_asm_scans WHERE content = 'c' AND rule >= 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok()
+        };
+        cache
+            .db()
+            .execute(
+                "INSERT INTO cc_asm_scans(content, construct, rule) VALUES ('c', ?1, 1)",
+                [r"\()"],
+            )
+            .unwrap();
+        assert!(cache.get_cc_asm_scans(&["c"]).unwrap().is_empty());
+
+        cache
+            .put_cc_asm_scans(&[("c".into(), String::new())])
+            .unwrap();
+        let verdicts = cache.get_cc_asm_scans(&["c"]).unwrap();
+        assert_eq!(verdicts.get("c").map(String::as_str), Some(""));
+        assert_eq!(older(&cache).as_deref(), Some(r"\()"));
     }
 
     #[test]

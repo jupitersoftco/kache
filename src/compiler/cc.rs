@@ -72,7 +72,12 @@ pub enum ToolFamily {
     Clang,
     /// clang in MSVC driver mode (`clang-cl` or `--driver-mode=cl`).
     ClangCl,
+    /// Microsoft's native compiler.
+    Msvc,
 }
+
+mod lookups;
+mod msvc;
 
 /// Store name for a `-E` expansion that went to stdout (no `-o`).
 pub(crate) const CC_STDOUT_STORE_NAME: &str = "stdout.i";
@@ -98,7 +103,7 @@ impl ToolFamily {
     pub fn dialect(self) -> Dialect {
         match self {
             ToolFamily::Gnu | ToolFamily::Clang => Dialect::Gnu,
-            ToolFamily::ClangCl => Dialect::Cl,
+            ToolFamily::ClangCl | ToolFamily::Msvc => Dialect::Cl,
         }
     }
 
@@ -109,9 +114,12 @@ impl ToolFamily {
     /// `clang`/`clang++`/`clang-<n>` basename is `Clang`.
     /// `zigcc` wrappers (cargo-zigbuild) are also `Clang` — zig's cc is
     /// clang-based.
-    /// Everything else (gcc, cc, g++, c++) is `Gnu`. Bare `cl` is NOT
-    /// special-cased — real MSVC `cl.exe` stays out of scope.
+    /// Microsoft's `cl.exe` has its own family. Everything else (gcc, cc,
+    /// g++, c++) is `Gnu`.
     pub fn detect(program: &str, rest: &[String]) -> ToolFamily {
+        if msvc::is_driver(program) {
+            return ToolFamily::Msvc;
+        }
         let name = super::command_basename(program)
             .map(super::strip_windows_exe_suffix)
             .unwrap_or(program)
@@ -238,8 +246,11 @@ pub struct CcArgs {
     /// Language standard from `-std=c11` / `-std=c++17` etc.
     /// Stored without the `-std=` prefix.
     pub std: Option<String>,
-    /// Position-independent code (`-fPIC` / `-fpic`).
-    pub pic: bool,
+    /// Position-independent code: the last of `-fPIC` / `-fpic` / `-fPIE` /
+    /// `-fpie`, as spelled. Each emits different code (`-fpic` uses a small
+    /// GOT on aarch64, ppc and sparc; PIE assumes the main executable), so
+    /// the spelling is keyed, not a yes/no.
+    pub pic: Option<&'static str>,
     /// Dependency-info generation flags. `None` = no dep-info.
     pub depinfo: Option<DepInfoSpec>,
     /// Language override from `-x c` / `-x c++` / `-x objective-c`.
@@ -290,7 +301,7 @@ enum CcArgValueForm {
 enum CcArgAction {
     SetMode(CompileMode),
     SetOutput,
-    SetPic,
+    SetPic(&'static str),
     SetDebugLevel(u8),
     SetOptimization(OptLevel),
     SetStd,
@@ -305,6 +316,10 @@ enum CcArgAction {
     /// key through the preprocessor expansion like `-isystem`'s; the
     /// parser only has to consume the value.
     SystemInclude,
+    /// clang-cl `/winsysroot`: the root of a packaged Visual C++ toolchain
+    /// and Windows SDK (see [`cc_names_toolchain_root`]). The parser only
+    /// has to consume the value.
+    ToolchainRoot,
     Define,
 }
 
@@ -395,7 +410,7 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
     CcArgSpec {
         matcher: Matcher::Exact("-fPIC"),
         value_form: CcArgValueForm::Flag,
-        action: CcArgAction::SetPic,
+        action: CcArgAction::SetPic("-fPIC"),
         bucket: CcArgBucket::ModeledInKey,
         source: "position-independent code",
         dialect: None,
@@ -403,9 +418,25 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
     CcArgSpec {
         matcher: Matcher::Exact("-fpic"),
         value_form: CcArgValueForm::Flag,
-        action: CcArgAction::SetPic,
+        action: CcArgAction::SetPic("-fpic"),
         bucket: CcArgBucket::ModeledInKey,
         source: "position-independent code",
+        dialect: None,
+    },
+    CcArgSpec {
+        matcher: Matcher::Exact("-fPIE"),
+        value_form: CcArgValueForm::Flag,
+        action: CcArgAction::SetPic("-fPIE"),
+        bucket: CcArgBucket::ModeledInKey,
+        source: "position-independent executable",
+        dialect: None,
+    },
+    CcArgSpec {
+        matcher: Matcher::Exact("-fpie"),
+        value_form: CcArgValueForm::Flag,
+        action: CcArgAction::SetPic("-fpie"),
+        bucket: CcArgBucket::ModeledInKey,
+        source: "position-independent executable",
         dialect: None,
     },
     CcArgSpec {
@@ -608,6 +639,28 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
         source: "system include search path",
         dialect: Some(Dialect::Cl),
     },
+    // clang-cl's packaged toolchain root, separate or joined. Firefox passes
+    // the Visual Studio toolchain that `mach bootstrap` downloads this way.
+    CcArgSpec {
+        matcher: Matcher::Prefix("/winsysroot"),
+        value_form: CcArgValueForm::CanBeSeparated {
+            prefix: "/winsysroot",
+        },
+        action: CcArgAction::ToolchainRoot,
+        bucket: CcArgBucket::ProbeKeyed,
+        source: "Visual C++ toolchain and Windows SDK root",
+        dialect: Some(Dialect::Cl),
+    },
+    CcArgSpec {
+        matcher: Matcher::Prefix("-winsysroot"),
+        value_form: CcArgValueForm::CanBeSeparated {
+            prefix: "-winsysroot",
+        },
+        action: CcArgAction::ToolchainRoot,
+        bucket: CcArgBucket::ProbeKeyed,
+        source: "Visual C++ toolchain and Windows SDK root",
+        dialect: Some(Dialect::Cl),
+    },
     CcArgSpec {
         matcher: Matcher::Prefix("-D"),
         value_form: CcArgValueForm::CanBeSeparated { prefix: "-D" },
@@ -688,7 +741,7 @@ impl CcArgs {
             optimization: None,
             debug_level: None,
             std: None,
-            pic: false,
+            pic: None,
             depinfo: None,
             language_override: None,
             family,
@@ -713,6 +766,15 @@ impl CcArgs {
             idx += 1;
         }
         parsed.depinfo = depinfo;
+        // `refuse_reasons` reports a request this cannot read.
+        if let Ok(Some(mut forwarded)) = forwarded_depinfo(rest, family.dialect()) {
+            // The driver names the object as it was given.
+            forwarded.target = forwarded.target.or_else(|| {
+                let object = parsed.object_output_path()?;
+                Some(object.to_string_lossy().into_owned())
+            });
+            parsed.depinfo = Some(forwarded);
+        }
 
         Ok(parsed)
     }
@@ -756,6 +818,15 @@ impl CcArgs {
     /// - **Assemble mode**: `-S` is still refused. `-E` to a named file
     ///   or to stdout is cached.
     pub fn refuse_reasons(&self, extra_allowlist_flags: &[String]) -> Vec<RefuseReason> {
+        if self.family == ToolFamily::Msvc {
+            return if msvc::admits(self) && !self.requires_compiler_output_semantics() {
+                Vec::new()
+            } else {
+                vec![RefuseReason::Unsupported(
+                    "unsupported native MSVC compile shape",
+                )]
+            };
+        }
         let mut reasons = Vec::new();
 
         // ── Non-`-c` mode refusals (short-circuit) ──
@@ -865,6 +936,10 @@ impl CcArgs {
             ));
         }
 
+        if let Err(reason) = forwarded_depinfo(&self.rest, self.family.dialect()) {
+            reasons.push(RefuseReason::Unsupported(reason));
+        }
+
         // Coverage instrumentation.
         for flag in &["--coverage", "-fprofile-arcs", "-ftest-coverage"] {
             if self.rest.iter().any(|a| a == flag) {
@@ -873,6 +948,30 @@ impl CcArgs {
                 ));
                 break;
             }
+        }
+
+        // The same past clang-cl. Coverage mapping also puts the working
+        // directory in an object without debug info, where the key has no
+        // directory. The separate spelling of the debug directory is not read.
+        if self.family.dialect() == Dialect::Cl
+            && self
+                .rest
+                .iter()
+                .filter_map(|arg| cl_forwarded_driver_flag(arg))
+                .any(|flag| {
+                    flag.starts_with("-fcoverage-")
+                        || matches!(
+                            flag,
+                            "--coverage"
+                                | "-fprofile-arcs"
+                                | "-ftest-coverage"
+                                | "-fdebug-compilation-dir"
+                        )
+                })
+        {
+            reasons.push(RefuseReason::Unsupported(
+                "cc forwarded coverage or directory flag — not yet",
+            ));
         }
 
         // Split DWARF (separate .dwo file alongside .o).
@@ -1099,16 +1198,22 @@ impl CcArgs {
     }
 
     /// The subset of `rest` that identifies the *compile configuration*
-    /// — per-translation-unit noise removed: source files, the `-o`
+    /// — per-translation-unit noise removed: source paths, the `-o`
     /// output path, and (under the Gnu dialect only) dependency-file
     /// flags (`-MF`/`-MT`/`-MQ`) with their values. Under the Cl dialect
     /// those `-M*` spellings are CRT selection (codegen), so they are
-    /// kept. The resolved-invocation probe (`cc -###`) is memoized on
-    /// this, so every TU of a build that shares a flag set reuses one
-    /// probe record instead of re-resolving per file.
+    /// kept. Each source is reduced to its suffix, in place
+    /// (`source_suffix_marker`), since the suffix picks the language the
+    /// driver compiles. The resolved-invocation probe (`cc -###`) is
+    /// memoized on this, so every TU of a build that shares a flag set
+    /// and a source suffix reuses one probe record instead of
+    /// re-resolving per file.
     pub fn config_args(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let probe_args = self.probe_args();
+        self.config_args_from_probe(&self.probe_args())
+    }
+
+    fn config_args_from_probe(&self, probe_args: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(probe_args.len());
         let mut iter = probe_args.iter();
         // Per-TU noise to drop from the probe-memo key. GnuDialect drops
         // the dep-target flags (`-MT`/`-MF`/`-MQ`) and their values; the
@@ -1135,7 +1240,8 @@ impl CcArgs {
                 .iter()
                 .any(|s| s.to_str() == Some(arg.as_str()))
             {
-                // source file — per-TU
+                // source file: the path is per-TU, the suffix is not (#1981)
+                out.push(source_suffix_marker(arg));
             } else {
                 out.push(arg.clone());
             }
@@ -1170,11 +1276,152 @@ impl CcArgs {
     }
 }
 
+const FORWARDED_DEPINFO_UNSUPPORTED: &str = "cc forwarded dependency output — not yet";
+
+/// The dependency file asked for past the driver's own command line: as
+/// clang-cl `/clang:-MD /clang:-MF<file>`, or as `-Xclang -dependency-file`.
+///
+/// `None` when there is no such file. An error means the compile may write one
+/// this cannot place, so a cache hit would lose it.
+fn forwarded_depinfo(
+    rest: &[String],
+    dialect: Dialect,
+) -> std::result::Result<Option<DepInfoSpec>, &'static str> {
+    let mut driver = Vec::new();
+    let mut cc1 = Vec::new();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        } else if arg == "-Xclang" {
+            cc1.extend(args.next().map(String::as_str));
+        } else if dialect == Dialect::Cl {
+            driver.extend(cl_forwarded_driver_flag(arg));
+        }
+    }
+    let by_driver = depinfo_of_forwarded_driver_flags(&driver)?;
+    let by_cc1 = depinfo_of_cc1_flags(&cc1)?;
+    let driver_emits =
+        dialect == Dialect::Gnu && rest.iter().any(|arg| arg == "-MD" || arg == "-MMD");
+    if by_cc1.is_some() && (by_driver.is_some() || driver_emits) {
+        return Err(FORWARDED_DEPINFO_UNSUPPORTED);
+    }
+    Ok(by_driver.or(by_cc1))
+}
+
+/// Several targets end up on one rule, and `-MQ` escapes what `-MT` does not.
+fn add_depinfo_target(depinfo: &mut DepInfoSpec, flag: &str, target: &str) {
+    let all = depinfo.target.get_or_insert_default();
+    if !all.is_empty() {
+        all.push('\n');
+    }
+    if flag == "-MQ" {
+        all.push_str("-MQ ");
+    }
+    all.push_str(target);
+}
+
+fn depinfo_of_forwarded_driver_flags(
+    flags: &[&str],
+) -> std::result::Result<Option<DepInfoSpec>, &'static str> {
+    let mut depinfo = DepInfoSpec {
+        include_system: true,
+        ..DepInfoSpec::default()
+    };
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match *flag {
+            "-MD" => depinfo.emit = true,
+            // Wins over `-MD` in either order.
+            "-MMD" => {
+                depinfo.emit = true;
+                depinfo.include_system = false;
+            }
+            "-MP" => depinfo.phony_targets = true,
+            // Reaches the key through the resolved tokens.
+            "-MV" => {}
+            flag if ["-MF", "-MT", "-MQ"]
+                .iter()
+                .any(|name| flag.starts_with(name)) =>
+            {
+                let (name, joined) = flag.split_at(3);
+                let value = if joined.is_empty() {
+                    flags.next().ok_or(FORWARDED_DEPINFO_UNSUPPORTED)?
+                } else {
+                    joined
+                };
+                if name == "-MF" {
+                    depinfo.output = Some(PathBuf::from(value));
+                } else {
+                    add_depinfo_target(&mut depinfo, name, value);
+                }
+            }
+            flag if flag.starts_with("-M")
+                || flag.starts_with("-Wp,")
+                || flag.starts_with("-dependency-") =>
+            {
+                return Err(FORWARDED_DEPINFO_UNSUPPORTED);
+            }
+            _ => {}
+        }
+    }
+    if !depinfo.emit {
+        return Ok(None);
+    }
+    // Without `-MF` the name depends on the driver version.
+    if depinfo.output.is_none() {
+        return Err(FORWARDED_DEPINFO_UNSUPPORTED);
+    }
+    Ok(Some(depinfo))
+}
+
+fn depinfo_of_cc1_flags(flags: &[&str]) -> std::result::Result<Option<DepInfoSpec>, &'static str> {
+    let mut depinfo = DepInfoSpec::default();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match *flag {
+            "-dependency-file" => {
+                let path = flags.next().ok_or(FORWARDED_DEPINFO_UNSUPPORTED)?;
+                depinfo.emit = true;
+                depinfo.output = Some(PathBuf::from(path));
+            }
+            "-MT" | "-MQ" => {
+                let target = flags.next().ok_or(FORWARDED_DEPINFO_UNSUPPORTED)?;
+                add_depinfo_target(&mut depinfo, flag, target);
+            }
+            "-sys-header-deps" => depinfo.include_system = true,
+            "-MP" => depinfo.phony_targets = true,
+            "-MG" => depinfo.missing_generated = true,
+            // Writes a second file.
+            "-dependency-dot" => return Err(FORWARDED_DEPINFO_UNSUPPORTED),
+            _ => {}
+        }
+    }
+    Ok(depinfo.emit.then_some(depinfo))
+}
+
 fn cc_terminal_diagnostic_flag(arg: &str) -> bool {
     matches!(
         arg,
         "-fcolor-diagnostics" | "-fno-color-diagnostics" | "-fansi-escape-codes"
     ) || arg.starts_with("-fdiagnostics-")
+}
+
+/// What [`CcArgs::config_args`] keeps of a source file: its suffix.
+///
+/// Without `-x`, the driver picks the input language from the suffix, so
+/// `cc -### -c t.S` and `cc -### -c t.c` resolve different `cc1` lines.
+/// Keying the probe record on the suffix gives each language its own
+/// record, and every TU of one language still shares one (#1981). The case
+/// is kept: `S` and `s` are different languages, and so are `C` and `c`.
+/// The NUL byte keeps the marker apart from every real argument, since argv
+/// cannot carry one.
+fn source_suffix_marker(source: &str) -> String {
+    let suffix = Path::new(source)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    format!("\0source-suffix={suffix}")
 }
 
 pub(crate) fn output_path_requires_compiler_semantics(path: &Path) -> bool {
@@ -1316,7 +1563,7 @@ fn apply_cc_arg(parsed: &mut CcArgs, depinfo: &mut Option<DepInfoSpec>, arg: &Pa
                 parsed.output = Some(PathBuf::from(value));
             }
         }
-        CcArgAction::SetPic => parsed.pic = true,
+        CcArgAction::SetPic(flag) => parsed.pic = Some(flag),
         CcArgAction::SetDebugLevel(level) => parsed.debug_level = Some(level),
         CcArgAction::SetOptimization(level) => parsed.optimization = Some(level),
         CcArgAction::SetStd => {
@@ -1364,7 +1611,7 @@ fn apply_cc_arg(parsed: &mut CcArgs, depinfo: &mut Option<DepInfoSpec>, arg: &Pa
                 parsed.defines.push(parse_define(value));
             }
         }
-        CcArgAction::SystemInclude => {}
+        CcArgAction::SystemInclude | CcArgAction::ToolchainRoot => {}
     }
 }
 
@@ -1433,6 +1680,12 @@ const CC_BASE_SENTINEL: &str = "/kache/base-dir";
 /// merges keys that would otherwise miss, never miscaches. A distinct
 /// sentinel so the SDK can't collide with a project root.
 const CC_SDKROOT_SENTINEL: &str = "/kache/sdkroot";
+/// Sentinel for Apple clang's `-resource-dir` (builtin headers like
+/// `<stddef.h>` and `<ptrcheck.h>`). Command Line Tools and Xcode place it at
+/// different machine-local paths; mapping it to a distinct sentinel keeps
+/// cache keys, direct-mode memos, and `-ffile-prefix-map` objects portable.
+/// See [`CcProbedPaths::from_probe`] for why other clangs keep the raw path.
+const CC_RESOURCE_DIR_SENTINEL: &str = "/kache/resource-dir";
 /// A build script's `OUT_DIR` and the Cargo target directory above it. Every
 /// build directory spells these differently, and a `cc`-crate compile names
 /// them in `-I` for generated headers, so without the map the read-set memo
@@ -1491,10 +1744,14 @@ fn cc_target_arch(parsed: &CcArgs) -> String {
 /// stripped; the `-M*` spellings are CRT-selection codegen in this dialect
 /// (they affect `_MT`/`_DLL` defines), so they are KEPT in the expansion.
 fn build_preprocess_args(parsed: &CcArgs) -> Vec<String> {
-    match parsed.family.dialect() {
+    preprocess_args_for(parsed.family.dialect(), &parsed.rest)
+}
+
+fn preprocess_args_for(dialect: Dialect, args: &[String]) -> Vec<String> {
+    match dialect {
         Dialect::Gnu => {
             let mut out = vec!["-E".to_string(), "-P".to_string()];
-            let mut iter = parsed.rest.iter();
+            let mut iter = args.iter();
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-c" | "-S" => {}
@@ -1516,7 +1773,7 @@ fn build_preprocess_args(parsed: &CcArgs) -> Vec<String> {
             // flags; keep preprocessor-affecting flags so the hash
             // reflects them.
             let mut out = vec!["/EP".to_string()];
-            let mut iter = parsed.rest.iter();
+            let mut iter = args.iter();
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-c" | "-S" => {}
@@ -1545,8 +1802,8 @@ fn build_preprocess_args(parsed: &CcArgs) -> Vec<String> {
 /// this the hash would change every second → ~0% hit rate; gcc, clang,
 /// and clang-cl all honor it). The expansion includes every `#include`d
 /// header transitively, so any header change invalidates the key
-/// automatically — no separate dependency tracking needed. Bails (→
-/// passthrough) if the preprocessor yields empty stdout.
+/// automatically. Empty GNU output requires a confirmed empty output file
+/// and a captured read set before it can be used for a key.
 const CC_PREPROCESS_MEMO_TARGET: &str = "__kache_preprocess_memo";
 
 fn add_preprocess_dep_capture(
@@ -1711,10 +1968,13 @@ struct CcExpansionHash {
 /// reaches the object some other way must still separate two checkouts even
 /// when the expansion only names a root they share, such as a base dir.
 fn hash_cc_expansion(raw: Vec<u8>, prefix_maps: &[CcPrefixMap]) -> CcExpansionHash {
-    let mapped = apply_cc_prefix_maps_to_bytes(raw.clone(), prefix_maps);
-    if mapped == raw {
+    // A root must occur literally before any map can change the expansion.
+    // Keep the full token and precedence checks for possible matches.
+    if !bytes_embed_mapped_root(&raw, prefix_maps)
+        || apply_cc_prefix_maps_to_bytes(raw.clone(), prefix_maps) == raw
+    {
         return CcExpansionHash {
-            hash: blake3::hash(&mapped).to_hex().to_string(),
+            hash: blake3::hash(&raw).to_hex().to_string(),
             path_bound: false,
         };
     }
@@ -1747,6 +2007,12 @@ const CC_ASSEMBLER_FILE_DIRECTIVES: [&str; 2] = [".incbin", ".include"];
 /// invoked as `emit incbin, payload.bin`, or `.inc\()bin` inside `.rept`).
 const CC_ASSEMBLER_MACRO_DIRECTIVES: [&str; 4] = [".macro", ".irp", ".irpc", ".rept"];
 
+/// The directives that close those bodies. Openers have more spellings than
+/// the list above: `.rep`, GNU's `.irep` and `.irepc`, and counts with no
+/// blank, as in `.rept(1)`. Neither clang nor GNU as assembles a body
+/// without its closing directive, and that has one spelling per kind.
+const CC_ASSEMBLER_BODY_ENDS: [&str; 3] = [".endr", ".endm", ".endmacro"];
+
 /// Why the assembler may read a file the key cannot see, if it may.
 ///
 /// `.incbin` and assembler `.include` run after preprocessing, so no depfile
@@ -1759,6 +2025,12 @@ const CC_ASSEMBLER_MACRO_DIRECTIVES: [&str; 4] = [".macro", ".irp", ".irpc", ".r
 fn cc_assembler_hidden_input(expansion: &[u8]) -> Option<&'static str> {
     if let Some(found) = cc_assembler_text_hidden_input(expansion) {
         return Some(found);
+    }
+    // A computed asm operand can hide an input even without quotes.
+    if memchr::memchr(b'"', expansion).is_none()
+        && memchr::memmem::find(expansion, b"asm").is_none()
+    {
+        return None;
     }
     let literals = cc_string_literals(expansion);
     if literals.computed_asm {
@@ -1774,16 +2046,23 @@ fn cc_assembler_hidden_input(expansion: &[u8]) -> Option<&'static str> {
 ///
 /// Directives are matched ignoring case, as the assembler does, and must end
 /// at a word boundary. A file directive counts when the next non-blank byte
-/// opens its operand: a quote, or a backslash for an escaped quote in a C
-/// string or a macro argument. That keeps C++ member access such as
+/// opens its operand: a quote, a backslash for an escaped quote in a C
+/// string or a macro argument, or a slash for a comment the assembler skips
+/// (`.incbin/**/"f"`). That keeps C++ member access such as
 /// `opts.include(` out. A macro facility counts when a blank follows it;
-/// `.altmacro` and the `\()` separator count anywhere.
+/// `.altmacro` and the directives that close a body count anywhere.
+///
+/// `\()` joins pieces of a name only inside a body, so it does not count on
+/// its own, and libstdc++'s regex string `".[\\()*+?"` stays cacheable. A
+/// body's pieces may sit in different files, which the compile-first path
+/// scans one at a time, but its closing directive is spelled in one of them.
 fn cc_assembler_text_hidden_input(text: &[u8]) -> Option<&'static str> {
+    memchr::memchr(b'.', text)?;
     let file = CC_ASSEMBLER_FILE_DIRECTIVES.into_iter().find(|directive| {
         cc_directive_operands(text, directive.as_bytes()).any(|rest| {
             rest.iter()
                 .find(|byte| !matches!(byte, b' ' | b'\t'))
-                .is_some_and(|byte| matches!(byte, b'"' | b'\\'))
+                .is_some_and(|byte| matches!(byte, b'"' | b'\\' | b'/'))
         })
     });
     file.or_else(|| {
@@ -1795,14 +2074,14 @@ fn cc_assembler_text_hidden_input(text: &[u8]) -> Option<&'static str> {
         })
     })
     .or_else(|| {
-        cc_directive_operands(text, b".altmacro")
-            .next()
-            .map(|_| ".altmacro")
-    })
-    .or_else(|| {
-        text.windows(3)
-            .any(|window| window == br"\()")
-            .then_some(r"\()")
+        [".altmacro"]
+            .into_iter()
+            .chain(CC_ASSEMBLER_BODY_ENDS)
+            .find(|directive| {
+                cc_directive_operands(text, directive.as_bytes())
+                    .next()
+                    .is_some()
+            })
     })
 }
 
@@ -1861,11 +2140,11 @@ fn cc_read_token(
     let word_end = cc_word_end(src, i);
     let word = &src[i..word_end];
     let quote = src.get(word_end).copied();
-    let plain = word.is_empty() || CC_LITERAL_PREFIXES.contains(&word);
+    let plain = || word.is_empty() || CC_LITERAL_PREFIXES.contains(&word);
     let raw_paren = (quote == Some(b'"') && CC_RAW_STRING_PREFIXES.contains(&word))
         .then(|| cc_raw_delimiter(src, word_end))
         .flatten();
-    if raw_paren.is_some() || (quote == Some(b'"') && plain) {
+    if raw_paren.is_some() || (quote == Some(b'"') && plain()) {
         if !*joining {
             literals.text.push(b'\n');
         }
@@ -1876,7 +2155,7 @@ fn cc_read_token(
         };
     }
     *joining = false;
-    if quote == Some(b'\'') && plain {
+    if quote == Some(b'\'') && plain() {
         return cc_skip_char_literal(src, word_end);
     }
     if word.is_empty() {
@@ -2112,21 +2391,17 @@ fn cc_directive_operands<'a>(
     expansion: &'a [u8],
     name: &'a [u8],
 ) -> impl Iterator<Item = &'a [u8]> + 'a {
-    expansion
-        .iter()
-        .enumerate()
-        .filter(|(_, byte)| **byte == b'.')
-        .filter_map(move |(start, _)| {
-            let candidate = expansion.get(start..start + name.len())?;
-            if !candidate.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let rest = &expansion[start + name.len()..];
-            let continues_word = rest
-                .first()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
-            (!continues_word).then_some(rest)
-        })
+    memchr::memchr_iter(b'.', expansion).filter_map(move |start| {
+        let candidate = expansion.get(start..start + name.len())?;
+        if !candidate.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let rest = &expansion[start + name.len()..];
+        let continues_word = rest
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        (!continues_word).then_some(rest)
+    })
 }
 
 /// Whether `bytes` contain the raw spelling of any mapped root.
@@ -2139,13 +2414,7 @@ fn bytes_embed_mapped_root(bytes: &[u8], prefix_maps: &[CcPrefixMap]) -> bool {
         .iter()
         .map(|map| map.from.as_bytes())
         .filter(|from| !from.is_empty())
-        .any(|from| {
-            bytes
-                .iter()
-                .enumerate()
-                .filter(|(_, byte)| **byte == from[0])
-                .any(|(start, _)| bytes[start..].starts_with(from))
-        })
+        .any(|from| memchr::memmem::find(bytes, from).is_some())
 }
 
 /// Whether the object at `path` embeds a raw mapped root.
@@ -2179,29 +2448,48 @@ fn cc_unsafe_to_store(
     }
 }
 
-/// The key cannot see a file the assembler would read (kunobi-ninja/kache#1015).
-///
-/// Its own type so the wrapper can tell it from other key failures: this TU
-/// is unsafe for any cache keyed on the preprocessor output, so it must run
-/// the compiler directly rather than through a configured fallback wrapper.
+/// An input that neither Kache nor a fallback keyed on preprocessor output
+/// can track. The wrapper sends this compile directly to the compiler.
 #[derive(Debug)]
-pub(crate) struct CcHiddenInput {
-    pub(crate) construct: &'static str,
+pub(crate) enum CcHiddenInput {
+    AssemblerFile(&'static str),
+    WallClock,
 }
 
 impl std::fmt::Display for CcHiddenInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The fixed text leads so one `known_passthrough` prefix in the bench
-        // scenarios covers every construct.
-        write!(
-            f,
-            "cc: the assembler may read a file the cache key cannot see (`{}`)",
-            self.construct
-        )
+        match self {
+            Self::AssemblerFile(construct) => write!(
+                f,
+                "cc: the assembler may read a file the cache key cannot see (`{construct}`)"
+            ),
+            Self::WallClock => f.write_str(
+                "cc: wall-clock compilation requested without an exported SOURCE_DATE_EPOCH",
+            ),
+        }
     }
 }
 
 impl std::error::Error for CcHiddenInput {}
+
+/// Run the compiler as the preprocessor the key asks.
+fn run_key_preprocessor(parsed: &CcArgs, args: &[String]) -> Result<std::process::Output> {
+    crate::opcounts::record_preprocessor_run();
+    let mut command = parsed.invocation_env.command(&parsed.program)?;
+    command.args(args);
+    // If `program` is a kache shim, this probe must not re-enter the
+    // cache (it would try to key another -E to stdout). The wrapper
+    // passthroughs when this is set.
+    command.env("KACHE_CC_KEY_PROBE", "1");
+    // Pin the build timestamp so `__DATE__` / `__TIME__` expand
+    // deterministically. The real compile uses the same value.
+    if let Some(epoch) = effective_source_date_epoch_for(&parsed.invocation_env) {
+        command.env("SOURCE_DATE_EPOCH", epoch);
+    }
+    command
+        .invocation_output()
+        .with_context(|| format!("running preprocessor `{}`", parsed.program))
+}
 
 fn preprocess_hash(
     parsed: &CcArgs,
@@ -2231,23 +2519,7 @@ fn preprocess_hash(
     let pp_args = dep_path.as_deref().map_or(pp_args.clone(), |path| {
         add_preprocess_dep_capture(parsed, pp_args.clone(), path)
     });
-    let run = |args: &[String]| {
-        crate::opcounts::record_preprocessor_run();
-        let mut command = parsed.invocation_env.command(&parsed.program)?;
-        command.args(args);
-        // If `program` is a kache shim, this probe must not re-enter the
-        // cache (it would try to key another -E to stdout). The wrapper
-        // passthroughs when this is set.
-        command.env("KACHE_CC_KEY_PROBE", "1");
-        // Pin the build timestamp so `__DATE__` / `__TIME__` expand
-        // deterministically. The real compile uses the same value.
-        if let Some(epoch) = effective_source_date_epoch_for(&parsed.invocation_env) {
-            command.env("SOURCE_DATE_EPOCH", epoch);
-        }
-        command
-            .invocation_output()
-            .with_context(|| format!("running preprocessor `{}`", parsed.program))
-    };
+    let run = |args: &[String]| run_key_preprocessor(parsed, args);
     let mut output = run(&pp_args)?;
     if !output.status.success() && dep_path.is_some() {
         // An otherwise supported compiler may not implement the private
@@ -2270,19 +2542,18 @@ fn preprocess_hash(
                 .map_or_else(|| "by signal".to_string(), |c| c.to_string())
         );
     }
-    if output.stdout.is_empty() {
-        // Zero preprocessor output: a mis-detected family ran the wrong
-        // preprocess flags (gnu `-E -P` under clang-cl writes to a file),
-        // or a degenerate empty TU. Either way refuse rather than hash
-        // nothing → passthrough.
-        anyhow::bail!("cc -E key probe produced no output");
-    }
+    let empty_expansion = output.stdout.is_empty();
     if let Some(construct) = cc_assembler_hidden_input(&output.stdout) {
         // Refuse before the memo can record this TU: a memo hit skips the
         // probe, and the file the assembler reads is in no fingerprint.
-        return Err(CcHiddenInput { construct }.into());
+        return Err(CcHiddenInput::AssemblerFile(construct).into());
     }
     let CcExpansionHash { hash, path_bound } = hash_cc_expansion(output.stdout, prefix_maps);
+    let path_bound = path_bound
+        || (cc_unquoted_root_defines(parsed, prefix_maps)
+            .next()
+            .is_some()
+            && cc_root_value_is_used(parsed, prefix_maps));
     // A path-bound expansion is never memoized. The memo is read from other
     // checkouts through mapped names, and a hit skips the probe that would
     // have noticed the root.
@@ -2320,11 +2591,56 @@ fn preprocess_hash(
             }
         }
     });
+    // Wrong driver flags can yield successful, empty stdout while writing
+    // a nonempty expansion elsewhere. Confirm GNU output in a file we own.
+    // Keep the read set so source and header changes still affect the key.
+    if empty_expansion
+        && (fingerprints.is_none()
+            || parsed.family.dialect() != Dialect::Gnu
+            || !confirms_empty_gnu_expansion(parsed, prefix_maps, run)?)
+    {
+        anyhow::bail!("cc -E key probe produced no output");
+    }
     Ok(PreprocessHash {
         hash,
         fingerprints,
         path_bound,
     })
+}
+
+fn confirms_empty_gnu_expansion(
+    parsed: &CcArgs,
+    prefix_maps: &[CcPrefixMap],
+    run: impl FnOnce(&[String]) -> Result<std::process::Output>,
+) -> Result<bool> {
+    let temp = tempfile::Builder::new()
+        .prefix("kache-cc-empty-")
+        .tempdir_in(parsed.invocation_env.temp_dir())
+        .context("staging an empty cc preprocessor output")?;
+    let path = temp.path().join("expansion.i");
+    let output_path = path
+        .to_str()
+        .context("cc preprocessor output path is not UTF-8")?;
+    let args = compose_cc_args(
+        &key_preprocess_args(parsed, prefix_maps),
+        vec!["-o".to_string(), output_path.to_string()],
+    );
+    let output = run(&args)?;
+    Ok(output.status.success()
+        && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0))
+}
+
+/// Whether the preprocessor, run again, reads the set `digest` names.
+fn cc_reads_again(
+    parsed: &CcArgs,
+    prefix_maps: &[CcPrefixMap],
+    file_hasher: &crate::cache_key::FileHasher<'_>,
+    digest: &str,
+) -> bool {
+    preprocess_hash(parsed, prefix_maps, file_hasher, true)
+        .ok()
+        .and_then(|preprocessed| preprocessed.fingerprints)
+        .is_some_and(|inputs| cc_direct_inputs_digest(&inputs) == digest)
 }
 
 /// Whether a positional argument looks like a C-family source file
@@ -2405,6 +2721,18 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         matcher: Matcher::Exact("-fpic"),
         class: FlagClass::ModeledInKey,
         source: "PR #94",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-fPIE"),
+        class: FlagClass::ModeledInKey,
+        source: "position-independent executable",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-fpie"),
+        class: FlagClass::ModeledInKey,
+        source: "position-independent executable",
         dialect: None,
     },
     FlagSpec {
@@ -2726,6 +3054,12 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         matcher: Matcher::Exact("-mllvm=-dwarf-linkage-names=Abstract"),
         class: FlagClass::CapturedByProbe,
         source: "Issue #117 — LLVM debug-info abstraction (Firefox baseline). Listed by exact value rather than `-mllvm=*` wildcard so unmodeled LLVM flags still refuse.",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-mllvm=-slp-copyable-elements=false"),
+        class: FlagClass::CapturedByProbe,
+        source: "Issue #2375 — Firefox passes it to clang and clang-cl from 23.1. `-###` resolves it to `-mllvm -slp-copyable-elements=false` in both.",
         dialect: None,
     },
     // Compiler path-remapping flags: `-ffile-prefix-map` (= `-fdebug-prefix-map`
@@ -3072,9 +3406,11 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         // the specific Firefox value (per #115's evidence) so a wildcard
         // `Prefix("-Wa,")` doesn't silently accept unmodeled assembler
         // flags. `--noexecstack` sets a section flag on the object.
+        // Raw-keyed: gcc's `-###` puts it only on the separate `as` line, so
+        // the hashed `cc1` line of a `.S` compile is the same without it.
         matcher: Matcher::Exact("-Wa,--noexecstack"),
-        class: FlagClass::CapturedByProbe,
-        source: "Issue #115 — assembler: non-executable stack section flag. Listed by exact value rather than `-Wa,*` wildcard so unmodeled assembler flags still refuse.",
+        class: FlagClass::RawKeyed,
+        source: "Issue #115 — assembler: non-executable stack section flag. Listed by exact value rather than `-Wa,*` wildcard so unmodeled assembler flags still refuse. Raw-keyed because gcc's cc1 probe line omits it.",
         dialect: None,
     },
     FlagSpec {
@@ -3197,6 +3533,21 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         dialect: Some(Dialect::Cl),
     },
     FlagSpec {
+        // `/winsysroot <dir>` or joined. The driver hands cc1 the include
+        // directories of the tools and SDK it selects under the root, which
+        // `-###` shows; see `cc_names_toolchain_root` for when it is asked.
+        matcher: Matcher::Prefix("/winsysroot"),
+        class: FlagClass::CapturedByProbe,
+        source: "Issue #1825 — clang-cl toolchain root (Firefox's bootstrapped Visual Studio). -### resolves the include directories it selects.",
+        dialect: Some(Dialect::Cl),
+    },
+    FlagSpec {
+        matcher: Matcher::Prefix("-winsysroot"),
+        class: FlagClass::CapturedByProbe,
+        source: "Issue #1825 — clang-cl toolchain root, dash spelling.",
+        dialect: Some(Dialect::Cl),
+    },
+    FlagSpec {
         // No linker runs for `-c` or `-E`, but an unused-argument warning
         // can fail under `-Werror`. Key the spelling so a successful entry
         // without it cannot hide that failure. cargo-xwin puts
@@ -3204,6 +3555,17 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         matcher: Matcher::Prefix("-fuse-ld="),
         class: FlagClass::RawKeyed,
         source: "linker selection; unused-argument diagnostics can change compile success.",
+        dialect: None,
+    },
+    FlagSpec {
+        // clang's driver consumes it, so it never reaches `cc1`, but it turns
+        // off the unused-argument warning that `-Werror` makes fatal. Keyed
+        // like `-fuse-ld=` so an entry stored with it cannot answer a build
+        // that would fail without it. gcc rejects the flag, so no gcc entry
+        // is ever stored.
+        matcher: Matcher::Exact("-Qunused-arguments"),
+        class: FlagClass::RawKeyed,
+        source: "clang unused-argument warning switch; changes compile success under -Werror, never object bytes.",
         dialect: None,
     },
     FlagSpec {
@@ -4289,7 +4651,6 @@ const XCLANG_INERT_CC1_FLAGS: &[&str] = &[
     "-MV",              // NMake/Visual Studio style dependency output
     "-sys-header-deps", // include system headers in the dep output
     "-module-file-deps", // include module files in the dep output
-    "-dependency-dot",  // write DOT-format header deps (path is a separate value)
     // ── terminal diagnostics ─────────────────────────────────────────
     "-fansi-escape-codes", // emit ANSI color escapes regardless of TTY detection
 ];
@@ -4329,6 +4690,53 @@ fn classify_xclang_forwarded(inner: &str, dialect: Dialect) -> Option<FlagClass>
         return Some(FlagClass::CapturedByProbe);
     }
     None
+}
+
+/// True when a clang-cl command line names a `/winsysroot`, or forwards one
+/// of the clang driver's own flags for the same directories, or `CL` or
+/// `_CL_` does either.
+///
+/// The driver then chooses the Visual C++ tools and the Windows SDK from what
+/// is installed under the root, and which headers it finds there decides the
+/// rest. Its answer can change while the command line, the compiler and every
+/// file an earlier compile read stay the same, so the key asks the driver for
+/// every such compile ([`crate::probe::driver_answer_for`]) and nothing kept
+/// from an earlier answer is used unless the driver repeats it.
+fn cc_names_toolchain_root(parsed: &CcArgs) -> bool {
+    let dialect = parsed.family.dialect();
+    // clang-cl reads more arguments from these two. Any mention will do.
+    if dialect == Dialect::Cl
+        && ["CL", "_CL_"].iter().any(|name| {
+            parsed
+                .invocation_env
+                .var(name)
+                .is_ok_and(|value| value.contains("winsysroot") || value.contains("-Xmicrosoft-"))
+        })
+    {
+        return true;
+    }
+    let mut rest = parsed.rest.as_slice();
+    while let Some(first) = rest.first() {
+        if dialect == Dialect::Cl && cc_forwards_toolchain_root(first) {
+            return true;
+        }
+        let Some(arg) = parse_cc_arg_at(rest, 0, dialect) else {
+            rest = &rest[1..];
+            continue;
+        };
+        if matches!(arg.spec.action, CcArgAction::ToolchainRoot) {
+            return true;
+        }
+        rest = &rest[arg.consumed..];
+    }
+    false
+}
+
+/// `/clang:-Xmicrosoft-windows-sys-root` and its siblings: the clang driver's
+/// own spellings of the root and of the tools and SDK directories and
+/// versions under one, forwarded past clang-cl.
+fn cc_forwards_toolchain_root(arg: &str) -> bool {
+    cl_forwarded_driver_flag(arg).is_some_and(|flag| flag.starts_with("-Xmicrosoft-"))
 }
 
 fn cc_flags_need_resolved_invocation(parsed: &CcArgs) -> bool {
@@ -4373,10 +4781,17 @@ const CL_DEBUG_FLAGS: &[&str] = &["/Z7", "/Zi", "/ZI", "/Zd", "-Z7", "-Zi", "-ZI
 fn cl_debug_present(parsed: &CcArgs) -> bool {
     parsed.family.dialect() == Dialect::Cl
         && (parsed.debug_level.is_some_and(|d| d > 0)
-            || parsed
-                .rest
-                .iter()
-                .any(|a| CL_DEBUG_FLAGS.contains(&a.as_str())))
+            || parsed.rest.iter().any(|a| {
+                CL_DEBUG_FLAGS.contains(&a.as_str())
+                    || cl_forwarded_driver_flag(a)
+                        .is_some_and(|flag| flag.starts_with("-g") && flag != "-g0")
+            }))
+}
+
+/// The clang driver flag in a clang-cl `/clang:<flag>` or `-clang:<flag>`.
+fn cl_forwarded_driver_flag(arg: &str) -> Option<&str> {
+    arg.strip_prefix("/clang:")
+        .or_else(|| arg.strip_prefix("-clang:"))
 }
 
 /// The per-TU path inputs a clang-cl debug object embeds in CodeView that
@@ -4394,8 +4809,9 @@ fn cl_debug_present(parsed: &CcArgs) -> bool {
 /// token stream and MUST be kept out of the cache key.
 ///
 /// The resolved-invocation probe is memoized per *flag set* — `config_args`
-/// strips the source, `-o`/`-Fo` output, and dep-file values so ONE probe
-/// record serves every TU of a build. Absolute paths in the resolved tokens
+/// strips the source path (keeping only its suffix), `-o`/`-Fo` output, and
+/// dep-file values so ONE probe record serves every TU of a build that
+/// shares a source suffix. Absolute paths in the resolved tokens
 /// are already blanked to a sentinel ([`crate::probe`]), and the trailing
 /// source input token too — but a RELATIVE per-TU path that appears as a
 /// flag *value* (`-main-file-name u00.c`, `-o build/u00.o`) survives,
@@ -4460,14 +4876,17 @@ fn cl_debug_path_inputs(parsed: &CcArgs) -> Option<Vec<String>> {
     // NOTE (#312 follow-up): the compilation-dir spellings below are
     // NOT yet modeled in CC_FLAGS, so a clang-cl debug compile that
     // passes one EXPLICITLY currently hits the unmodeled-flag refusal
-    // (passthrough — safe, not a miscache) before reaching this fold.
+    // (passthrough — safe, not a miscache) before reaching this fold,
+    // unless it is forwarded with `/clang:`.
     // The common case (clang auto-injects -fdebug-compilation-dir at
     // -cc1, not on the driver line) is unaffected. Modeling these flags
     // to also cache the explicit-dir case is a deferred follow-up.
     let dir = parsed
         .rest
         .iter()
+        .rev()
         .find_map(|a| {
+            let a = cl_forwarded_driver_flag(a).unwrap_or(a);
             [
                 "-fdebug-compilation-dir=",
                 "-ffile-compilation-dir=",
@@ -4504,6 +4923,40 @@ struct PrefixMapsMemo {
     identity: Vec<String>,
     base_dirs: Vec<String>,
     maps: Vec<CcPrefixMap>,
+}
+
+/// Host-local SDK and toolchain paths discovered from the cached `cc -###`
+/// probe, threaded into prefix-map computation without extra subprocesses.
+/// Empty for every compiler but Apple clang.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CcProbedPaths {
+    isysroot: Option<PathBuf>,
+    resource_dir: Option<PathBuf>,
+}
+
+impl CcProbedPaths {
+    /// Apple clang's version line names its build (`clang-1700.0.13.5`), so
+    /// one line means one toolchain wherever it is installed. Other clangs
+    /// can print the same line for different builds, and the raw path of a
+    /// builtin header may be all that tells their keys apart.
+    fn from_probe(probe: &crate::probe::ResolvedConfig) -> Self {
+        if !probe.version_line.starts_with("Apple clang") {
+            return Self::default();
+        }
+        Self {
+            isysroot: probe.resolved_isysroot.as_deref().map(PathBuf::from),
+            resource_dir: probe.resolved_resource_dir.as_deref().map(PathBuf::from),
+        }
+    }
+
+    /// Where the SDK can answer a header probe, as for an SDK named by
+    /// `-isysroot` or `SDKROOT` (see [`cc_system_include_dirs`]).
+    fn sdk_include_dirs(&self) -> Vec<PathBuf> {
+        self.isysroot
+            .iter()
+            .flat_map(|sdk| [sdk.clone(), sdk.join("usr/include")])
+            .collect()
+    }
 }
 
 /// Prefix maps that make C/C++ objects path-stable across worktrees.
@@ -4569,6 +5022,22 @@ fn cc_prefix_maps(parsed: &CcArgs, configured_base_dirs: &[String]) -> Vec<CcPre
             maps: maps.clone(),
         });
     });
+    maps
+}
+
+/// [`cc_prefix_maps`] plus the paths only the probe knows. They are added to
+/// the remembered maps, so knowing them does not compute the rest again.
+fn cc_prefix_maps_with_probed(
+    parsed: &CcArgs,
+    configured_base_dirs: &[String],
+    probed: &CcProbedPaths,
+) -> Vec<CcPrefixMap> {
+    let mut maps = cc_prefix_maps(parsed, configured_base_dirs);
+    if cc_path_normalize_enabled_for(&parsed.invocation_env)
+        && let Some(cwd) = parsed.invocation_env.cwd()
+    {
+        push_probed_path_maps(&mut maps, parsed, cwd, probed);
+    }
     maps
 }
 
@@ -4696,10 +5165,8 @@ fn push_cargo_out_dir_maps(maps: &mut Vec<CcPrefixMap>, cwd: &Path, out_dir: &Pa
 ///
 /// Prefers an explicit `-isysroot <path>` (cargo's `cc` crate passes it on
 /// Apple targets via `apple_sdk_root()`; mozbuild and CMake toolchains do
-/// too), falling back to the `SDKROOT` env value the env-reading wrapper
-/// threads in. Returns `None` when neither is present — a bare `cc -c`
-/// that lets clang resolve the SDK via `xcrun` internally is not
-/// normalized yet (issue #78).
+/// too), falling back to the `SDKROOT` env value. When neither names one,
+/// [`push_probed_path_maps`] takes the SDK the driver picked (issue #78).
 fn cc_sdk_root(parsed: &CcArgs, sdkroot_env: Option<&Path>) -> Option<PathBuf> {
     let mut iter = parsed.rest.iter();
     while let Some(arg) = iter.next() {
@@ -4710,7 +5177,9 @@ fn cc_sdk_root(parsed: &CcArgs, sdkroot_env: Option<&Path>) -> Option<PathBuf> {
             return Some(PathBuf::from(path));
         }
     }
-    sdkroot_env.map(Path::to_path_buf)
+    sdkroot_env
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
 }
 
 /// Deterministic core of [`cc_prefix_maps`] (reads no env) — the derived
@@ -4795,6 +5264,49 @@ fn cc_prefix_maps_cfg(
     maps
 }
 
+/// Add the maps for `probed`, keeping the longest `from` first.
+///
+/// An SDK the invocation names (`-isysroot`, then `SDKROOT`) already has its
+/// map and wins over the probed one. Command Line Tools and Xcode place
+/// clang's builtin headers (`<stddef.h>`) at different machine-local paths, so
+/// the resource directory gets a sentinel of its own. Both are mapped in
+/// lexical and canonical spelling. No clang-cl path is mapped, see
+/// [`cc_prefix_maps_cfg`].
+fn push_probed_path_maps(
+    maps: &mut Vec<CcPrefixMap>,
+    parsed: &CcArgs,
+    cwd: &Path,
+    probed: &CcProbedPaths,
+) {
+    if parsed.family.dialect() == Dialect::Cl {
+        return;
+    }
+    let sdk = probed
+        .isysroot
+        .as_deref()
+        .filter(|_| !maps.iter().any(|map| map.to == CC_SDKROOT_SENTINEL));
+    let resource_dir = probed.resource_dir.as_deref();
+    for (path, to) in [
+        (sdk, CC_SDKROOT_SENTINEL),
+        (resource_dir, CC_RESOURCE_DIR_SENTINEL),
+    ] {
+        let Some(path) = path.filter(|path| !path.as_os_str().is_empty()) else {
+            continue;
+        };
+        let absolute = absolutize_path(cwd, path);
+        for root in [absolute.clone(), canonicalize_or_self(&absolute)] {
+            let from = root.to_string_lossy().to_string();
+            if !maps.iter().any(|map| map.from == from) {
+                maps.push(CcPrefixMap {
+                    from,
+                    to: to.to_string(),
+                });
+            }
+        }
+    }
+    maps.sort_by_key(|map| std::cmp::Reverse(map.from.len()));
+}
+
 /// Whether cc path normalization is active. `KACHE_CC_PATH_NORMALIZE` set
 /// to `0` / `false` / `off` / `no` disables it; default on.
 fn cc_path_normalize_enabled_for(env: &InvocationEnv) -> bool {
@@ -4823,15 +5335,23 @@ fn parse_cc_normalize_toggle(value: Option<&str>) -> bool {
 ///   so warm rebuilds hit;
 /// - `None` only when the build set nothing *and* the user opted out via
 ///   `KACHE_CC_SOURCE_DATE_EPOCH=passthrough` — then kache pins nothing and the
-///   object bakes wall-clock. The unpinned `-E` probe then produces a
-///   time-dependent key, so a stale wall-clock object is very unlikely to be
-///   reused (best-effort, not a guarantee: two probes landing in the same
-///   second expand identically, so a cross-second cold store can still be hit).
+///   compiler sees the wall clock. These compiles bypass the cache.
 fn effective_source_date_epoch_for(env: &InvocationEnv) -> Option<std::ffi::OsString> {
     resolve_source_date_epoch(
         env.var_os("SOURCE_DATE_EPOCH"),
         source_date_epoch_passthrough_for(env),
     )
+}
+
+/// Native MSVC's admitted /Brepro mode fixes time macros independently of
+/// SOURCE_DATE_EPOCH. Other compilers need a fixed epoch to cache an object.
+fn cc_key_epoch(parsed: &CcArgs) -> std::result::Result<Option<std::ffi::OsString>, CcHiddenInput> {
+    if parsed.family == ToolFamily::Msvc {
+        return Ok(None);
+    }
+    effective_source_date_epoch_for(&parsed.invocation_env)
+        .map(Some)
+        .ok_or(CcHiddenInput::WallClock)
 }
 
 /// Pure resolution of the effective `SOURCE_DATE_EPOCH` (env read separately so
@@ -5018,18 +5538,24 @@ const CC_ARTIFACT_SCHEMA: &[u8] = b"cc_artifact_schema:5\n";
 /// header availability probes; older read sets have no such proof.
 const CC_PREPROCESS_MEMO_SCHEMA: &[u8] = b"cc-preprocess-memo-v8";
 
-/// Local identity for a preprocessor invocation. The environment is included
-/// as selected by [`cc_memo_env_is_keyed`].
+/// Identity for a preprocessor invocation. The environment is included as
+/// selected by [`cc_memo_env_is_keyed`].
 fn cc_preprocess_memo_key(
     parsed: &CcArgs,
+    probe_args: &[String],
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
+    driver: Option<&crate::probe::DriverAnswer>,
+    file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Option<String> {
     cc_preprocess_memo_key_as(
         CC_PREPROCESS_MEMO_SCHEMA,
         parsed,
+        probe_args,
         prefix_maps,
         compiler_version,
+        driver,
+        file_hasher,
     )
 }
 
@@ -5037,15 +5563,24 @@ fn cc_preprocess_memo_key(
 fn cc_preprocess_memo_key_as(
     schema: &[u8],
     parsed: &CcArgs,
+    probe_args: &[String],
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
+    driver: Option<&crate::probe::DriverAnswer>,
+    file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Option<String> {
-    let epoch = effective_source_date_epoch_for(&parsed.invocation_env)?;
+    let epoch = cc_key_epoch(parsed).ok()?;
     let cwd = parsed.invocation_env.cwd()?;
     let compiler_path = parsed
         .invocation_env
         .resolve_program(Path::new(&parsed.program))?;
-    let compiler_metadata = std::fs::metadata(&compiler_path).ok()?;
+    // The compiler's bytes, not its inode and timestamps. A restored store
+    // carries these memos to other machines, where the same package installs
+    // the same bytes under another inode and change time. Without a memo the
+    // compile runs before its key is known, so a stamp here made every C
+    // compile on such a machine a miss. The hash memo makes this one read per
+    // stamp.
+    let compiler_content = file_hasher.hash_unkeyed(&compiler_path).ok()?;
     let mut hasher = blake3::Hasher::new();
     fold_cc_memo_field(&mut hasher, b"schema", schema);
     fold_cc_memo_field(
@@ -5060,23 +5595,8 @@ fn cc_preprocess_memo_key_as(
     );
     fold_cc_memo_field(
         &mut hasher,
-        b"compiler-size",
-        &compiler_metadata.len().to_le_bytes(),
-    );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"compiler-mtime",
-        &crate::cache_key::metadata_mtime_ns(&compiler_metadata).to_le_bytes(),
-    );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"compiler-ctime",
-        &crate::cache_key::metadata_ctime_ns(&compiler_metadata).to_le_bytes(),
-    );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"compiler-inode",
-        &crate::cache_key::metadata_inode(&compiler_metadata).to_le_bytes(),
+        b"compiler-content",
+        compiler_content.as_bytes(),
     );
     fold_cc_memo_field(
         &mut hasher,
@@ -5091,21 +5611,38 @@ fn cc_preprocess_memo_key_as(
         b"cwd",
         cc_mapped_path(cwd, prefix_maps).as_bytes(),
     );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"source-date-epoch",
-        crate::cache_key::env_os_key_bytes(&epoch).as_slice(),
-    );
+    if let Some(epoch) = &epoch {
+        fold_cc_memo_field(
+            &mut hasher,
+            b"source-date-epoch",
+            &crate::cache_key::env_os_key_bytes(epoch),
+        );
+    }
     // Likewise the argv: `-I` and the source path carry the checkout root.
     // The maps are folded below, so two trees agree here only when they agree
     // about what the mapping means.
     // Compile-first lookup also needs the same read-set memo when only
     // terminal formatting changes; otherwise it compiles before finding a hit.
-    let mut memo_parsed = parsed.clone();
-    memo_parsed.rest = parsed.probe_args();
-    for arg in build_preprocess_args(&memo_parsed) {
+    for arg in preprocess_args_for(parsed.family.dialect(), probe_args) {
         let mapped = apply_cc_prefix_maps_to_bytes(arg.into_bytes(), prefix_maps);
         fold_cc_memo_field(&mut hasher, b"arg", &mapped);
+    }
+    // `path_bound` in a memo from before these were folded may be wrong.
+    for value in cc_root_values(parsed, prefix_maps) {
+        fold_cc_memo_field(&mut hasher, b"root-value", &value);
+    }
+    // A driver asked for this compile alone. The read set stands only while
+    // the driver repeats the answer it was recorded under: the directories it
+    // chose and every other token it resolved.
+    if let Some(answer) = driver {
+        for token in &answer.tokens {
+            let mapped = apply_cc_prefix_maps_to_bytes(token.clone().into_bytes(), prefix_maps);
+            fold_cc_memo_field(&mut hasher, b"driver-token", &mapped);
+        }
+        for dir in &answer.include_dirs {
+            let mapped = cc_mapped_path(&absolutize_path(cwd, Path::new(dir)), prefix_maps);
+            fold_cc_memo_field(&mut hasher, b"driver-include", mapped.as_bytes());
+        }
     }
     // The source's own bytes, so two units that spell their source the same
     // way share nothing. Every tree-sitter grammar compiles `src/parser.c`
@@ -5138,7 +5675,8 @@ fn cc_preprocess_memo_key_as(
     let mut environment: Vec<(Vec<u8>, Vec<u8>)> = parsed
         .invocation_env
         .vars_os()
-        .filter(|(name, _)| cc_memo_env_is_keyed(name))
+        // The effective epoch, when the compiler uses one, is already keyed above.
+        .filter(|(name, _)| name != "SOURCE_DATE_EPOCH" && cc_memo_env_is_keyed(name))
         .map(|(name, value)| {
             // Mapped as text, then encoded like every other memo field: on
             // Windows the field encoding is UTF-16 and the maps are UTF-8.
@@ -5475,13 +6013,54 @@ fn cc_mapped_content_hash(
     path: &Path,
     prefix_maps: &[CcPrefixMap],
 ) -> Option<crate::cache_key::CcContentHashes> {
-    let bytes = std::fs::read(path).ok()?;
+    Some(cc_hash_content(std::fs::read(path).ok()?, prefix_maps))
+}
+
+fn cc_hash_content(
+    bytes: Vec<u8>,
+    prefix_maps: &[CcPrefixMap],
+) -> crate::cache_key::CcContentHashes {
     let raw = blake3::hash(&bytes).to_hex().to_string();
-    let mapped = apply_cc_prefix_maps_to_bytes(bytes, prefix_maps);
-    Some(crate::cache_key::CcContentHashes {
-        raw,
-        mapped: blake3::hash(&mapped).to_hex().to_string(),
-    })
+    let mapped = if bytes_embed_mapped_root(&bytes, prefix_maps) {
+        let mapped = apply_cc_prefix_maps_to_bytes(bytes, prefix_maps);
+        blake3::hash(&mapped).to_hex().to_string()
+    } else {
+        raw.clone()
+    };
+    crate::cache_key::CcContentHashes { raw, mapped }
+}
+
+/// Retain the verdict, never the header bytes. The fingerprint pass checks
+/// the raw hash and the assembler pass checks it again before recording.
+#[derive(Default)]
+struct CcCaptureScans {
+    scans: HashMap<PathBuf, (String, Option<&'static str>)>,
+}
+
+impl CcCaptureScans {
+    fn mapped(
+        &mut self,
+        path: &Path,
+        maps: &[CcPrefixMap],
+    ) -> Option<crate::cache_key::CcContentHashes> {
+        let bytes = fs::read(path).ok()?;
+        let verdict = cc_raw_assembler_hidden_input(&bytes);
+        let hashes = cc_hash_content(bytes, maps);
+        self.scans
+            .insert(path.to_path_buf(), (hashes.raw.clone(), verdict));
+        Some(hashes)
+    }
+
+    fn scan(&self, path: &Path) -> Option<(String, Option<&'static str>)> {
+        // A mapped hash from the store did not need a file read.
+        self.scans.get(path).cloned().or_else(|| {
+            let bytes = fs::read(path).ok()?;
+            Some((
+                blake3::hash(&bytes).to_hex().to_string(),
+                cc_raw_assembler_hidden_input(&bytes),
+            ))
+        })
+    }
 }
 
 /// Candidate real paths a mapped spelling could name in this invocation.
@@ -5497,7 +6076,11 @@ fn cc_unmapped_path_candidates(mapped: &str, prefix_maps: &[CcPrefixMap]) -> Vec
         .iter()
         .filter(|map| !map.from.is_empty() && !map.to.is_empty())
         .collect();
-    maps.sort_by_key(|map| std::cmp::Reverse(map.to.len()));
+    // A Windows root is mapped under its real path too, whose `\\?\` form no
+    // compiler, source or search directory spells. The checks that compare a
+    // read with those need their spelling, so try the real path last.
+    let verbatim = |map: &CcPrefixMap| map.from.starts_with(r"\\?\");
+    maps.sort_by_key(|map| (std::cmp::Reverse(map.to.len()), verbatim(map)));
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     for map in maps {
@@ -5563,9 +6146,163 @@ fn apply_cc_prefix_maps_to_bytes(bytes: Vec<u8>, prefix_maps: &[CcPrefixMap]) ->
     out
 }
 
+/// Fold the resolved `cc -###` tokens, in order, under the prefix maps.
+fn cc_fold_resolved_tokens(
+    hasher: &mut blake3::Hasher,
+    tokens: &[String],
+    prefix_maps: &[CcPrefixMap],
+    trace_name: &str,
+) {
+    let value_maps = cc_value_maps(prefix_maps);
+    let mut names_root = false;
+    hasher.update(b"resolved:");
+    for tok in tokens {
+        // Resolved `cc -###` tokens carry absolute build paths —
+        // `-I` dirs, `-D NAME="/abs/.../foo.ico"` defines, input /
+        // `-o` paths — that embed the build directory. Hashing them
+        // raw makes the key path-dependent, so two builds of the
+        // same TU at different paths (a teammate's checkout, a CI
+        // runner, the bench's cross-clone warm phase) miss. Run them
+        // through the SAME prefix maps as the preprocessor stdout so
+        // the build root collapses to `<CC_ROOT>`/`<CC_BUILD>` and
+        // the key is path-portable. Mapping only ever merges keys
+        // that differ solely in build path (same object, remapped at
+        // compile time via `-ffile-prefix-map`) — never a miscache.
+        // A `-D` value is not remapped: see `cc_root_values`.
+        let mapped = apply_cc_prefix_maps_to_bytes(tok.clone().into_bytes(), &value_maps);
+        names_root |= mapped != tok.as_bytes();
+        hasher.update(&mapped);
+        hasher.update(b"\x1f");
+        tracing::trace!(
+            target: "kache::cache_key",
+            "[key:{}] resolved_token={}",
+            trace_name,
+            String::from_utf8_lossy(&mapped)
+        );
+    }
+    hasher.update(b"\n");
+    // Kache 2.6.0 mapped every root of a target alike and stored one object
+    // for several values. The outermost root is still spelled that way, so
+    // without this its key would find such an entry.
+    if names_root {
+        hasher.update(b"root_spelling:v2\n");
+    }
+}
+
+/// The prefix maps for a value the compiler does not rewrite, such as a `-D`.
+///
+/// Several roots can share one target (a source directory and the checkout
+/// around it), and a mapped `-D` must still say which one it named. A root
+/// inside another of the same target keeps its path below it. One that is
+/// spelled another way, such as through a symlink, gets a number.
+fn cc_value_maps(prefix_maps: &[CcPrefixMap]) -> Vec<CcPrefixMap> {
+    let mut maps = prefix_maps.to_vec();
+    maps.sort_by(|a, b| (a.from.len(), &a.from).cmp(&(b.from.len(), &b.from)));
+    let mut outer: Vec<CcPrefixMap> = Vec::new();
+    for map in &mut maps {
+        let same_target = || outer.iter().filter(|root| root.to == map.to);
+        let nested = same_target().enumerate().find_map(|(index, root)| {
+            let below = map.from.strip_prefix(root.from.as_str())?;
+            below.starts_with(['/', '\\']).then_some((index, below))
+        });
+        let (index, below) = nested.unwrap_or((same_target().count(), ""));
+        if nested.is_none() {
+            outer.push(map.clone());
+        }
+        let spelling = match index {
+            0 => String::new(),
+            index => format!("{CC_ROOT_SPELLING_MARK}{index}"),
+        };
+        map.to = format!("{}{spelling}{below}", map.to);
+    }
+    maps
+}
+
+/// Separates a prefix-map target from the number of the root's spelling.
+const CC_ROOT_SPELLING_MARK: char = '\u{1e}';
+
+/// The values on the command line that name a mapped root and reach the
+/// preprocessor as written: `-D` values and the targets of the caller's own
+/// prefix maps.
+///
+/// `-ffile-prefix-map` does not rewrite them, so whether the object depends on
+/// the checkout is only known from the expansion. The object alone cannot
+/// tell: `sizeof` of such a string leaves its length and not the path.
+fn cc_root_values(parsed: &CcArgs, prefix_maps: &[CcPrefixMap]) -> Vec<Vec<u8>> {
+    let value_maps = cc_value_maps(prefix_maps);
+    let map = |text: &str| apply_cc_prefix_maps_to_bytes(text.as_bytes().to_vec(), &value_maps);
+    let defines = parsed
+        .defines
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_deref()?)));
+    let targets = parsed.rest.iter().filter_map(|arg| {
+        ["-ffile-prefix-map=", "-fmacro-prefix-map="]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))?
+            .split_once('=')
+    });
+    defines
+        .chain(targets)
+        .filter_map(|(name, value)| {
+            let mapped = map(value);
+            (mapped != value.as_bytes()).then(|| [&map(name), b"=".as_slice(), &mapped].concat())
+        })
+        .collect()
+}
+
+/// The `-D` names whose value names a mapped root outside a string literal.
+///
+/// Such a value goes through macro expansion: with a macro `foo`, a use of
+/// `-DP=/work/foo/data` leaves no root in the expansion to look for.
+fn cc_unquoted_root_defines<'a>(
+    parsed: &'a CcArgs,
+    prefix_maps: &'a [CcPrefixMap],
+) -> impl Iterator<Item = &'a str> {
+    parsed.defines.iter().filter_map(|(name, value)| {
+        let value = value.as_deref()?;
+        let literal = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|text| !text.contains(['"', '\\']));
+        (!literal && bytes_embed_mapped_root(value.as_bytes(), prefix_maps))
+            .then_some(name.as_str())
+    })
+}
+
+/// Stands in for an unquoted root value to see whether the unit uses it.
+const CC_ROOT_VALUE_MARK: &str = "kache_root_value_in_use";
+
+/// Whether the unit uses one of [`cc_root_values`]. Runs the preprocessor with
+/// each unquoted one replaced by a mark and looks for the mark or a root. A
+/// failed run or an empty expansion proves nothing and counts as a use.
+fn cc_root_value_is_used(parsed: &CcArgs, prefix_maps: &[CcPrefixMap]) -> bool {
+    let marks = cc_unquoted_root_defines(parsed, prefix_maps)
+        .flat_map(|name| {
+            let bare = name.split('(').next().unwrap_or(name);
+            [
+                format!("-U{bare}"),
+                format!("-D{name}={CC_ROOT_VALUE_MARK}"),
+            ]
+        })
+        .collect();
+    let args = compose_cc_args(&key_preprocess_args(parsed, prefix_maps), marks);
+    match run_key_preprocessor(parsed, &args) {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            memchr::memmem::find(&output.stdout, CC_ROOT_VALUE_MARK.as_bytes()).is_some()
+                || hash_cc_expansion(output.stdout, prefix_maps).path_bound
+        }
+        _ => true,
+    }
+}
+
 fn is_configured_cc_prefix_map(map: &CcPrefixMap) -> bool {
+    // `cc_value_maps` may have added a path or a spelling number.
     map.to
+        .split(CC_ROOT_SPELLING_MARK)
+        .next()
+        .unwrap_or_default()
         .strip_prefix("/kache/base-dir-")
+        .map(|index| index.split(['/', '\\']).next().unwrap_or_default())
         .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
@@ -5701,8 +6438,10 @@ struct CcShadowingNames {
     /// A command-line definition names `__has_include_next`, for a use no
     /// scan places.
     definitions_search_next: bool,
-    /// The read inputs, absolute, for the slower operand check.
+    /// The read inputs, absolute, for the checks that go by operand.
     read_inputs: Vec<PathBuf>,
+    /// Their content hashes.
+    contents: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -5718,7 +6457,7 @@ fn cc_shadowing_names(
     read_inputs: &[PathBuf],
     file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Result<CcShadowingNames> {
-    cc_shadowing_names_reusing(parsed, read_inputs, file_hasher, None).map(|(names, _)| names)
+    cc_shadowing_names_reusing(parsed, &[], read_inputs, file_hasher, None).map(|(names, _)| names)
 }
 
 /// What [`CcShadowingNames`] takes from the read headers' scans and the
@@ -5766,10 +6505,29 @@ fn cc_shadowing_derivation_digest(contents: &[String], definitions: &str) -> Str
     hasher.finalize().to_hex().to_string()
 }
 
+impl CcShadowingNames {
+    /// The include operands of the read inputs.
+    fn include_operands(
+        &self,
+        sources: &[PathBuf],
+        file_hasher: &crate::cache_key::FileHasher<'_>,
+    ) -> Result<lookups::IncludeOperands> {
+        let scans = cc_parsed_header_scans(&self.read_inputs, sources, file_hasher)?;
+        anyhow::ensure!(
+            scans.iter().map(|(content, _)| content).eq(&self.contents),
+            "cc: a header changed while its includes were looked up"
+        );
+        lookups::IncludeOperands::collect(&scans)
+    }
+}
+
 /// [`cc_shadowing_names`], reusing `stored` when it was derived from exactly
 /// these inputs. Returns a new derivation to store when it computed one.
+/// `driver_dirs` are include directories only the driver names; a header
+/// probe can be answered from them too.
 fn cc_shadowing_names_reusing(
     parsed: &CcArgs,
+    driver_dirs: &[PathBuf],
     read_inputs: &[PathBuf],
     file_hasher: &crate::cache_key::FileHasher<'_>,
     stored: Option<&str>,
@@ -5788,6 +6546,7 @@ fn cc_shadowing_names_reusing(
                 .map(|value| absolutize_path(cwd, Path::new(value))),
         );
     }
+    probe_dirs.extend(driver_dirs.iter().map(|dir| absolutize_path(cwd, dir)));
     for variable in [
         "CPATH",
         "C_INCLUDE_PATH",
@@ -5834,12 +6593,30 @@ fn cc_shadowing_names_reusing(
         definitions_search_next: derivation.arguments_search_next,
         ..CcShadowingNames::default()
     };
+    // Headers in the same directory have the same enclosing include roots.
+    // Walk that directory's ancestors once, nearest first, instead of
+    // stripping every -I prefix from every header.
+    let roots: foldhash::HashSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    let mut enclosing = foldhash::HashMap::default();
     for (absolute, content) in read_inputs.iter().zip(&contents) {
-        for dir in &dirs {
-            if let Ok(relative) = absolute.strip_prefix(dir) {
-                result.reached_as.insert(relative.to_path_buf());
-            }
-        }
+        let parent = absolute.parent();
+        let ancestors = enclosing.entry(parent).or_insert_with(|| {
+            parent
+                .into_iter()
+                .flat_map(Path::ancestors)
+                .filter(|ancestor| roots.contains(ancestor))
+                .collect::<Vec<_>>()
+        });
+        // An include operand may itself be a file (for example a header map).
+        let mut spellings = roots
+            .get(absolute.as_path())
+            .into_iter()
+            .chain(ancestors.iter())
+            .filter_map(|dir| absolute.strip_prefix(dir).ok());
+        let shortest = spellings.next();
+        result
+            .reached_as
+            .extend(shortest.into_iter().chain(spellings).map(Path::to_path_buf));
         if derivation.unplaced.contains(content) {
             result.unplaced = true;
         }
@@ -5848,14 +6625,12 @@ fn cc_shadowing_names_reusing(
         }
         // Keep the ordinary shadowing names as before: the most specific
         // relative path and the basename can both be used by an include.
-        if let Some(relative) = dirs
-            .iter()
-            .filter_map(|dir| absolute.strip_prefix(dir).ok())
-            .min_by_key(|relative| relative.components().count())
-        {
+        if let Some(relative) = shortest {
             result.names.insert(relative.to_path_buf());
         }
-        if let Some(file_name) = absolute.file_name() {
+        if let Some(file_name) = absolute.file_name()
+            && shortest != Some(Path::new(file_name))
+        {
             result.names.insert(PathBuf::from(file_name));
         }
         let probes = derivation
@@ -5877,6 +6652,7 @@ fn cc_shadowing_names_reusing(
         }
     }
     result.read_inputs = read_inputs;
+    result.contents = contents;
     let fresh = fresh
         .then(|| serde_json::to_string(&derivation))
         .transpose()?;
@@ -6117,21 +6893,34 @@ fn cc_macro_uses_in_order<'a>(
 /// One header's probe scan, or `None` for text the scanner cannot resolve.
 type CcParsedScan = std::sync::Arc<Option<CcHeaderProbeScan>>;
 
-/// Parsed scans by content hash, shared by every unit this process keys. A
-/// scan depends only on the bytes, so an entry never goes stale. Headers
-/// recur across a build's units, and loading and parsing their scans again
-/// for each unit was a large part of a warm C++ hit.
-#[derive(Default)]
-struct CcParsedScans {
-    scans: foldhash::HashMap<String, CcParsedScan>,
-    /// Estimated memory of the held scans, from their serialized size.
+/// Values shared by every unit this process keys, within a memory limit. A key
+/// says everything its value depends on, so an entry never goes stale.
+struct CcShared<K, V> {
+    held: foldhash::HashMap<K, V>,
+    /// Estimated memory of the held entries.
     weight: usize,
 }
+
+impl<K, V> Default for CcShared<K, V> {
+    fn default() -> Self {
+        Self {
+            held: foldhash::HashMap::default(),
+            weight: 0,
+        }
+    }
+}
+
+/// Parsed scans by content hash. Headers recur across a build's units, and
+/// loading and parsing their scans again for each unit was a large part of a
+/// warm C++ hit. Weighed by their serialized size.
+type CcParsedScans = CcShared<String, CcParsedScan>;
 
 /// 7: repeated uses without a probe, and repeated conditionals, are kept once.
 /// 8: macro definitions are stored apart, by name.
 /// 9: include operands and the includes the search order can redirect.
-const CC_HEADER_SCAN_VERSION: i64 = 9;
+/// 10: `#include_next` operands are kept apart from `__has_include_next`.
+/// 11: operands with a `..` component, and whether an operand is computed.
+const CC_HEADER_SCAN_VERSION: i64 = 11;
 const CC_PARSED_SCANS_WEIGHT: usize = 64 << 20;
 static CC_PARSED_SCANS: std::sync::LazyLock<std::sync::Mutex<CcParsedScans>> =
     std::sync::LazyLock::new(Default::default);
@@ -6171,7 +6960,7 @@ fn cc_parsed_header_scans(
             if held.contains_key(content) {
                 return true;
             }
-            let Some(scan) = cc_parsed_scans().scans.get(content).cloned() else {
+            let Some(scan) = cc_parsed_scans().held.get(content).cloned() else {
                 return false;
             };
             held.insert(content.to_owned(), scan);
@@ -6256,6 +7045,11 @@ fn cc_stored_header_scan(
         paste_forwarders: &scan.paste_forwarders,
         includes: &scan.includes,
         searches_next: scan.searches_next,
+        next_includes: &scan.next_includes,
+        climbing_includes: &scan.climbing_includes,
+        climbing_next: &scan.climbing_next,
+        computed_include: scan.computed_include,
+        probes_next: scan.probes_next,
         unplaced_include: scan.unplaced_include,
     };
     Ok((serde_json::to_string(&Some(core))?, macros))
@@ -6293,6 +7087,11 @@ struct CcHeaderProbeScanCore<'a> {
     paste_forwarders: &'a [CcHeaderPasteForwarder],
     includes: &'a [(String, bool)],
     searches_next: bool,
+    next_includes: &'a [String],
+    climbing_includes: &'a [(String, bool)],
+    climbing_next: &'a [String],
+    computed_include: bool,
+    probes_next: bool,
     unplaced_include: bool,
 }
 
@@ -6311,21 +7110,15 @@ fn cc_stored_macros_len(macros: &[(String, String)]) -> usize {
         .sum()
 }
 
-impl CcParsedScans {
-    /// Hold `scan` within `limit`, starting over when it would not fit.
+impl<K: Eq + std::hash::Hash, V> CcShared<K, V> {
+    /// Hold `value` within `limit`, starting over when it would not fit.
     /// Returns the map that made room, for the caller to drop.
-    fn admit(
-        &mut self,
-        content: String,
-        scan: CcParsedScan,
-        weight: usize,
-        limit: usize,
-    ) -> Option<Self> {
-        if weight > limit || self.scans.contains_key(&content) {
+    fn admit(&mut self, key: K, value: V, weight: usize, limit: usize) -> Option<Self> {
+        if weight > limit || self.held.contains_key(&key) {
             return None;
         }
         let evicted = (self.weight + weight > limit).then(|| std::mem::take(self));
-        self.scans.insert(content, scan);
+        self.held.insert(key, value);
         self.weight += weight;
         evicted
     }
@@ -6365,6 +7158,21 @@ struct CcHeaderProbeScan {
     /// the directory the header was found in.
     #[serde(default)]
     searches_next: bool,
+    /// Literal `#include_next`/`#import_next` operands.
+    #[serde(default)]
+    next_includes: Vec<String>,
+    /// As `includes`, for operands with a `..` component.
+    #[serde(default)]
+    climbing_includes: Vec<(String, bool)>,
+    /// As `next_includes`, for operands with a `..` component.
+    #[serde(default)]
+    climbing_next: Vec<String>,
+    /// An include whose operand is not a literal name.
+    #[serde(default)]
+    computed_include: bool,
+    /// `__has_include_next`, whose uses the operands above do not cover.
+    #[serde(default)]
+    probes_next: bool,
     /// An include whose name the scan cannot place: a computed operand, or
     /// one with a `..` component.
     #[serde(default)]
@@ -6455,6 +7263,7 @@ fn cc_header_probe_pastes_are_resolved<'a>(
         macros: &macro_bodies,
         pastes: &paste_patterns,
         verdicts: Default::default(),
+        bare_verdicts: Default::default(),
     };
     // Only a macro a conditional can reach through bodies can carry a
     // constructor to it. A header that defines thousands of macros nothing
@@ -6478,12 +7287,30 @@ fn cc_header_probe_pastes_are_resolved<'a>(
         }
     }
     let mut visiting = HashSet::new();
-    let mut edges = std::collections::HashMap::<&str, Vec<&str>>::new();
+    let mut users = std::collections::HashMap::<&str, Vec<_>>::new();
     for &(name, parameters, uses) in macro_uses {
         if !reachable.contains(name) {
             continue;
         }
         for used in uses {
+            users
+                .entry(used.name.as_str())
+                .or_default()
+                .push((name, parameters, used));
+        }
+    }
+    let mut pending = Vec::new();
+    for (name, pattern) in scans.iter().flat_map(|scan| &scan.pastes) {
+        if reachable.contains(name.as_str()) && forwarding.spells_probe(pattern, aliases)? {
+            pending.push(name.as_str());
+        }
+    }
+    let mut constructors = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !constructors.insert(name) {
+            continue;
+        }
+        for &(user, parameters, used) in users.get(name).into_iter().flatten() {
             if cc_paste_use_can_name_probe(
                 used,
                 parameters,
@@ -6493,22 +7320,8 @@ fn cc_header_probe_pastes_are_resolved<'a>(
                 &forwarding,
                 &mut visiting,
             )? {
-                edges.entry(&used.name).or_default().push(name);
+                pending.push(user);
             }
-        }
-    }
-    let mut pending = Vec::new();
-    for (name, pattern) in scans.iter().flat_map(|scan| &scan.pastes) {
-        if reachable.contains(name.as_str()) && forwarding.spells_alias(pattern, aliases)? {
-            pending.push(name.as_str());
-        }
-    }
-    let mut constructors = HashSet::new();
-    while let Some(name) = pending.pop() {
-        if constructors.insert(name)
-            && let Some(users) = edges.get(name)
-        {
-            pending.extend(users);
         }
     }
     for used in scans.iter().flat_map(|scan| &scan.conditionals) {
@@ -6552,6 +7365,9 @@ struct CcPasteForwarding<'a> {
     /// Whether each paste pattern can spell an alias. The same patterns are
     /// reached from many uses, and compiling them again dominated a C++ hit.
     verdicts: std::cell::RefCell<foldhash::HashMap<String, bool>>,
+    /// Whether each macro used without arguments can name a probe. Macros
+    /// that share helpers would otherwise follow them again on every path.
+    bare_verdicts: std::cell::RefCell<foldhash::HashMap<String, bool>>,
 }
 
 impl CcPasteForwarding<'_> {
@@ -6575,6 +7391,28 @@ impl CcPasteForwarding<'_> {
             .borrow_mut()
             .insert(pattern.to_owned(), verdict);
         Ok(verdict)
+    }
+
+    /// Whether a paste in any definition of `name` can spell an alias.
+    fn pastes_alias(&self, name: &str, aliases: &HashSet<String>) -> Result<bool> {
+        for pattern in self.pastes.get(name).into_iter().flatten() {
+            if self.spells_alias(pattern, aliases)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a paste can spell an alias, or the name of a macro that
+    /// pastes one: `CAT(FO, O)` is a probe when `FOO` is `__has_##include`.
+    fn spells_probe(&self, pattern: &str, aliases: &HashSet<String>) -> Result<bool> {
+        if self.spells_alias(pattern, aliases)? {
+            return Ok(true);
+        }
+        match cc_paste_wildcards(pattern).as_deref() {
+            Some([name]) => self.pastes_alias(name, aliases),
+            _ => Ok(false),
+        }
     }
 }
 
@@ -6637,7 +7475,12 @@ fn cc_paste_use_can_name_probe(
     forwarding: &CcPasteForwarding<'_>,
     visiting: &mut HashSet<String>,
 ) -> Result<bool> {
-    let Some(candidates) = forwarders.get(used.name.as_str()) else {
+    // Binding arguments proves something only when every definition is such
+    // a helper. Otherwise check each definition by what its body can paste.
+    let candidates = forwarders
+        .get(used.name.as_str())
+        .filter(|candidates| definitions.get(used.name.as_str()) == Some(&candidates.len()));
+    let Some(candidates) = candidates else {
         return cc_indirect_paste_can_name_probe(
             used,
             parameters,
@@ -6648,10 +7491,6 @@ fn cc_paste_use_can_name_probe(
             visiting,
         );
     };
-    // An alternative definition may construct a name by another route.
-    if definitions.get(used.name.as_str()) != Some(&candidates.len()) {
-        return Ok(true);
-    }
     for forwarder in candidates {
         let arguments = match &forwarder.parameters {
             Some(formals) => match &used.arguments {
@@ -6680,16 +7519,19 @@ fn cc_paste_use_can_name_probe(
             }
         }
         pattern.push('$');
-        if forwarding.spells_alias(&pattern, aliases)? {
+        if forwarding.spells_probe(&pattern, aliases)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// A use that is not itself `##`. Follow macros that pass their arguments
-/// on, and refuse when a reachable paste can spell a probe alias or its
-/// operands are not single literals visible here.
+/// How many macros deep the paste proof follows a use.
+const CC_PASTE_FOLLOW_DEPTH: usize = 256;
+
+/// A use that is not itself `##`. Follow its definitions into the macros
+/// they use, and refuse when a reachable paste can spell a probe alias or
+/// its operands are not single literals visible here.
 fn cc_indirect_paste_can_name_probe(
     used: &CcHeaderMacroUse,
     parameters: &[String],
@@ -6701,18 +7543,30 @@ fn cc_indirect_paste_can_name_probe(
 ) -> Result<bool> {
     if let Some(patterns) = forwarding.pastes.get(used.name.as_str()) {
         for pattern in patterns {
-            if forwarding.spells_alias(pattern, aliases)? {
+            if forwarding.spells_probe(pattern, aliases)? {
                 return Ok(true);
             }
         }
     }
     let Some(bodies) = forwarding.macros.get(used.name.as_str()) else {
-        return Ok(true);
+        // Every definition the proof can meet is at hand, so this is no
+        // macro, or one the compiler provides: a plain value unless called.
+        return Ok(used.arguments.is_some());
     };
-    let Some(actuals) = &used.arguments else {
-        return Ok(true);
+    let (actuals, parameters) = match &used.arguments {
+        Some(actuals) => (actuals.as_slice(), parameters),
+        // The body takes nothing from the caller. A definition that wants
+        // arguments gets them from text not seen here, and is refused below.
+        None => (&[][..], &[][..]),
     };
-    if !visiting.insert(used.name.clone()) {
+    if used.arguments.is_none()
+        && let Some(verdict) = forwarding.bare_verdicts.borrow().get(&used.name)
+    {
+        return Ok(*verdict);
+    }
+    // Real headers nest a few dozen macros; a chain that goes on is refused
+    // before it can exhaust the stack.
+    if visiting.len() == CC_PASTE_FOLLOW_DEPTH || !visiting.insert(used.name.clone()) {
         return Ok(true);
     }
     let mut names_probe = false;
@@ -6722,7 +7576,9 @@ fn cc_indirect_paste_can_name_probe(
             break;
         }
         for body_use in uses {
-            let bound = cc_bind_paste_arguments(body_use, formals, actuals);
+            let bound = cc_bind_paste_arguments(body_use, formals, actuals, |token| {
+                !definitions.contains_key(token) && !parameters.iter().any(|name| name == token)
+            });
             if cc_paste_use_can_name_probe(
                 &bound,
                 parameters,
@@ -6741,29 +7597,42 @@ fn cc_indirect_paste_can_name_probe(
         }
     }
     visiting.remove(used.name.as_str());
+    if used.arguments.is_none() {
+        forwarding
+            .bare_verdicts
+            .borrow_mut()
+            .insert(used.name.clone(), names_probe);
+    }
     Ok(names_probe)
 }
 
 /// Replace each argument that is one formal with the actual tokens from
-/// this invocation. Anything else stays as written, so the paste proof
-/// still treats it as unknown.
+/// this invocation, and one that pastes a number with that number. Anything
+/// else stays as written, so the paste proof still treats it as unknown.
 fn cc_bind_paste_arguments(
     used: &CcHeaderMacroUse,
     formals: &[String],
     actuals: &[Vec<String>],
+    is_literal: impl Fn(&str) -> bool,
 ) -> CcHeaderMacroUse {
+    let actual = |token: &String| {
+        let index = formals.iter().position(|formal| formal == token)?;
+        Some(&actuals[index])
+    };
     let arguments = used.arguments.as_ref().map(|arguments| {
         arguments
             .iter()
             .map(|argument| match argument.as_slice() {
-                [token] => {
-                    if let Some(index) = formals.iter().position(|formal| formal == token) {
-                        actuals[index].clone()
-                    } else {
-                        argument.clone()
-                    }
-                }
-                _ => argument.clone(),
+                [token] => actual(token).unwrap_or(argument).clone(),
+                _ => cc_pasted_number(argument, |token| {
+                    let token = match actual(token).map(Vec::as_slice) {
+                        None => token,
+                        Some([token]) => token,
+                        Some(_) => return None,
+                    };
+                    is_literal(token).then_some(token)
+                })
+                .map_or_else(|| argument.clone(), |number| vec![number]),
             })
             .collect()
     });
@@ -6771,6 +7640,26 @@ fn cc_bind_paste_arguments(
         name: used.name.clone(),
         arguments,
     }
+}
+
+/// The number an argument such as `v##U` pastes, once `operand` has resolved
+/// its parts. Only a number is certain to stay as pasted: any other token
+/// may name a macro whose definition nothing asked for.
+fn cc_pasted_number<'a>(
+    argument: &'a [String],
+    operand: impl Fn(&'a String) -> Option<&'a String>,
+) -> Option<String> {
+    let mut number = String::new();
+    for (index, token) in argument.iter().enumerate() {
+        if index % 3 == 0 {
+            number.push_str(operand(token)?);
+        } else if token != "#" {
+            return None;
+        }
+    }
+    number
+        .starts_with(|first: char| first.is_ascii_digit())
+        .then_some(number)
 }
 
 /// `bytes` with every backslash-newline removed, the line splice the
@@ -6864,6 +7753,12 @@ fn cc_header_probe_scan(text: &[u8]) -> Option<CcHeaderProbeScan> {
     scan.conditionals.dedup();
     scan.includes.sort();
     scan.includes.dedup();
+    scan.next_includes.sort();
+    scan.next_includes.dedup();
+    scan.climbing_includes.sort();
+    scan.climbing_includes.dedup();
+    scan.climbing_next.sort();
+    scan.climbing_next.dedup();
     Some(scan)
 }
 
@@ -6902,7 +7797,9 @@ fn cc_scan_header_probe_line(
     };
     let directive = &tokens[offset..];
     // Wherever it appears, an alias or a probe may use it.
-    scan.searches_next |= tokens.contains(&b"__has_include_next".as_slice());
+    let probes_next = tokens.contains(&b"__has_include_next".as_slice());
+    scan.probes_next |= probes_next;
+    scan.searches_next |= probes_next;
     if offset != 0
         && let Some(kind) = directive.first()
         && matches!(
@@ -6916,12 +7813,25 @@ fn cc_scan_header_probe_line(
             .get(offset + 1)
             .and_then(|first| cc_include_operand(&text[first.start..spans[spans.len() - 1].end]))
         {
-            // `#include_next "x.h"` continues the search path; it never
-            // looks beside its includer first.
-            Some((name, quoted)) if !cc_path_has_parent_component(&name) => {
-                scan.includes.push((name, quoted && !next))
+            Some((name, quoted)) => {
+                let climbs = cc_path_has_parent_component(&name);
+                scan.unplaced_include |= climbs;
+                let (includes, next_includes) = if climbs {
+                    (&mut scan.climbing_includes, &mut scan.climbing_next)
+                } else {
+                    (&mut scan.includes, &mut scan.next_includes)
+                };
+                if next {
+                    next_includes.push(name.clone());
+                }
+                // `#include_next "x.h"` continues the search path; it never
+                // looks beside its includer first.
+                includes.push((name, quoted && !next));
             }
-            _ => scan.unplaced_include = true,
+            None => {
+                scan.computed_include = true;
+                scan.unplaced_include = true;
+            }
         }
     }
     let definition = offset != 0 && directive.first() == Some(&b"define".as_slice());
@@ -7240,16 +8150,18 @@ fn digest_cc_shadowing_names_listing(
         }
         hasher.update(b"\n");
     }
-    Ok((
-        hasher.finalize().to_hex().to_string(),
-        // A directory stamp cannot prove that an existing symlink still
-        // resolves. Probe candidates are stat'ed again at publication.
-        if names.probes.is_empty() {
-            listings.stamps(&dirs)
-        } else {
-            None
-        },
-    ))
+    // A directory stamp cannot prove that an existing symlink still
+    // resolves, so each probe candidate is stamped with what it answered and
+    // stat'ed again by the check, as a fresh digest would.
+    let stamps = listings.stamps(&dirs).map(|mut stamps| {
+        stamps.extend(
+            availability
+                .into_iter()
+                .map(|(candidate, present)| (candidate, CcListingStamp::Available(present))),
+        );
+        stamps
+    });
+    Ok((hasher.finalize().to_hex().to_string(), stamps))
 }
 
 /// A probe follows symlinks, but a newly created link can make an old
@@ -7306,9 +8218,12 @@ fn cc_header_probe_available(
 enum CcListingStamp {
     Absent,
     Present(crate::cache_key::FileFingerprint),
+    /// A `__has_include` candidate, and whether it was available. Checked
+    /// the way the digest read it, so a symlink that stops resolving shows.
+    Available(bool),
 }
 
-/// Each listed directory with its stamp.
+/// Each listed directory, or probe candidate, with its stamp.
 type CcListingStamps = Vec<(PathBuf, CcListingStamp)>;
 
 /// Two seconds covers the coarsest directory timestamps in use (FAT's).
@@ -7323,34 +8238,75 @@ fn cc_listing_settled(mtime_ns: i64, read_at: i64) -> bool {
 impl CcListingStamp {
     /// The stamp of `directory` now, or `None` when it cannot vouch for a
     /// listing read right after it.
+    #[cfg(all(test, unix))]
     fn take(directory: &Path) -> Option<Self> {
+        Self::take_on_device(directory).map(|(stamp, _)| stamp)
+    }
+
+    /// The stamp, and the device the directory is on.
+    fn take_on_device(directory: &Path) -> Option<(Self, u64)> {
         let read_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_nanos();
         let read_at = i64::try_from(read_at).ok()?;
-        match crate::cache_key::FileFingerprint::from_path(directory) {
-            Ok(fingerprint) if cc_listing_settled(fingerprint.mtime_ns, read_at) => {
-                Some(Self::Present(fingerprint))
+        match cc_fingerprint_on_device(directory) {
+            Ok((fingerprint, device)) if cc_listing_settled(fingerprint.mtime_ns, read_at) => {
+                Some((Self::Present(fingerprint), device))
             }
             Ok(_) => None,
-            Err(_) => match std::fs::metadata(directory) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Some(Self::Absent),
+            // Not even a dangling symlink: the include-order check reads the
+            // path without following it, so a link appearing must break this.
+            Err(_) => match std::fs::symlink_metadata(directory) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Some((Self::Absent, 0)),
                 _ => None,
             },
         }
     }
 
-    /// Whether `directory` still looks exactly as stamped.
-    fn holds(&self, directory: &Path) -> bool {
+    /// The fingerprint that vouches for a listing read now for as long as the
+    /// directory keeps it, and not only until this unit is stored. The ctime
+    /// must have settled too, so no second change can hide behind a reset
+    /// mtime. Never on Windows, where FAT leaves a directory's times alone
+    /// when its entries change.
+    fn lasting(&self, now_ns: i64) -> Option<&crate::cache_key::FileFingerprint> {
+        if cfg!(windows) {
+            return None;
+        }
+        let Self::Present(fingerprint) = self else {
+            return None;
+        };
+        crate::cache_key::stamp_is_settled(fingerprint, now_ns).then_some(fingerprint)
+    }
+
+    /// Whether `path` still looks exactly as stamped.
+    fn holds(&self, path: &Path) -> bool {
         match self {
-            Self::Absent => {
-                std::fs::metadata(directory).is_err_and(|error| error.kind() == ErrorKind::NotFound)
-            }
-            Self::Present(fingerprint) => crate::cache_key::FileFingerprint::from_path(directory)
+            Self::Absent => std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound),
+            Self::Present(fingerprint) => crate::cache_key::FileFingerprint::from_path(path)
                 .is_ok_and(|now| now == *fingerprint),
+            Self::Available(was) => {
+                cc_header_probe_available(path, None).is_ok_and(|now| now == *was)
+            }
         }
     }
+}
+
+/// The fingerprint of `directory` and the device it is on, from one `stat` on
+/// Unix. Elsewhere the device is unknown, and no listing is shared
+/// ([`CcListingStamp::lasting`]).
+fn cc_fingerprint_on_device(directory: &Path) -> Result<(crate::cache_key::FileFingerprint, u64)> {
+    #[cfg(unix)]
+    let on_device = {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = fs::metadata(directory)?;
+        let fingerprint = crate::cache_key::FileFingerprint::from_metadata(directory, &metadata);
+        (fingerprint, metadata.dev())
+    };
+    #[cfg(not(unix))]
+    let on_device = (crate::cache_key::FileFingerprint::from_path(directory)?, 0);
+    Ok(on_device)
 }
 
 /// Index of the first user include directory that provides `name`, stopping
@@ -7361,7 +8317,7 @@ fn cc_first_include_dir_providing(dirs: &[PathBuf], name: &Path) -> Result<Optio
     cc_first_include_dir_providing_cached(dirs, name, &mut CcDirectoryListings::default())
 }
 
-/// Directory listings read once per invocation. Resolving a few hundred
+/// Directory listings looked up once per invocation. Resolving a few hundred
 /// header names against a dozen include directories one `stat` at a time was
 /// the largest cost of a warm C hit; listing each directory once answers the
 /// same question from memory.
@@ -7374,6 +8330,10 @@ fn cc_first_include_dir_providing(dirs: &[PathBuf], name: &Path) -> Result<Optio
 struct CcDirectoryListings {
     listings: foldhash::HashMap<PathBuf, CcStampedListing>,
     by_position: Vec<Option<CcStampedListing>>,
+    // Sorted names tend to share a parent. Retain one search path, bounded
+    // by the number of include directories, for each search order.
+    nested_parent: PathBuf,
+    nested: Vec<Option<(PathBuf, CcHeldListing)>>,
 }
 
 struct CcDirectoryListing {
@@ -7387,21 +8347,102 @@ struct CcDirectoryListing {
 
 /// A listing, or its absence, with the stamp taken just before it was read.
 struct CcStampedListing {
-    listing: Option<CcDirectoryListing>,
+    listing: Option<CcHeldListing>,
     stamp: Option<CcListingStamp>,
 }
 
 impl CcStampedListing {
     fn read(directory: &Path) -> Result<Self> {
-        let stamp = CcListingStamp::take(directory);
-        Ok(Self {
-            listing: CcDirectoryListing::read(directory)?,
-            stamp,
-        })
+        Self::read_through(
+            directory,
+            crate::cache_key::wall_clock_ns(),
+            &CC_SHARED_LISTINGS,
+            CcDirectoryListing::read,
+        )
+    }
+
+    /// [`Self::read`] at `now_ns`, calling `list` only when `shared` holds no
+    /// listing for the directory as it is now.
+    fn read_through(
+        directory: &Path,
+        now_ns: i64,
+        shared: &std::sync::Mutex<CcSharedListings>,
+        list: impl FnOnce(&Path) -> Result<Option<CcDirectoryListing>>,
+    ) -> Result<Self> {
+        let shared = || {
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let (stamp, device) = CcListingStamp::take_on_device(directory).unzip();
+        let lasting = stamp
+            .as_ref()
+            .and_then(|stamp| stamp.lasting(now_ns))
+            .zip(device)
+            .map(|(fingerprint, device)| CcListedDirectory::new(fingerprint, device));
+        if let Some(listed) = &lasting
+            && let Some(listing) = shared().held.get(listed).cloned()
+        {
+            return Ok(Self {
+                listing: Some(listing),
+                stamp,
+            });
+        }
+        let listing = list(directory)?.map(CcHeldListing::new);
+        // A symlink can lead elsewhere by the time it is listed.
+        let lasting =
+            lasting.filter(|_| stamp.as_ref().is_some_and(|stamp| stamp.holds(directory)));
+        if let (Some(listed), Some(listing)) = (lasting, &listing) {
+            let weight = listing.weight();
+            // A full map is dropped after the lock is released.
+            let evicted =
+                shared().admit(listed, listing.clone(), weight, CC_SHARED_LISTINGS_WEIGHT);
+            drop(evicted);
+        }
+        Ok(Self { listing, stamp })
     }
 }
 
+type CcHeldListing = std::sync::Arc<CcDirectoryListing>;
+
+/// Directory listings by the state they were read in. Units of a build search
+/// the same directories, and one unit reaches the same directory under many
+/// `../` spellings; listing it again for each was a large part of a warm C
+/// hit. An unchanged directory now costs a `stat`.
+type CcSharedListings = CcShared<CcListedDirectory, CcHeldListing>;
+
+/// A directory as a settled stamp saw it, whatever path led there.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CcListedDirectory {
+    device: u64,
+    inode: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+impl CcListedDirectory {
+    fn new(fingerprint: &crate::cache_key::FileFingerprint, device: u64) -> Self {
+        Self {
+            device,
+            inode: fingerprint.inode,
+            mtime_ns: fingerprint.mtime_ns,
+            ctime_ns: fingerprint.ctime_ns,
+        }
+    }
+}
+
+const CC_SHARED_LISTINGS_WEIGHT: usize = 64 << 20;
+static CC_SHARED_LISTINGS: std::sync::LazyLock<std::sync::Mutex<CcSharedListings>> =
+    std::sync::LazyLock::new(Default::default);
+
 impl CcDirectoryListing {
+    /// Roughly the memory this takes: the text of each name, what a set spends
+    /// on an entry besides it, and the fixed parts of the listing and its key.
+    fn weight(&self) -> usize {
+        let names: usize = self.names.iter().map(|name| name.len() + 48).sum();
+        256 + names * (1 + usize::from(self.folded.is_some()))
+    }
+
     /// `None` when the directory cannot be listed as a directory: absent, or
     /// an intermediate component is a file, which the compiler skips too.
     fn read(directory: &Path) -> Result<Option<Self>> {
@@ -7458,8 +8499,14 @@ impl CcDirectoryListing {
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
     }
 
-    /// Whether `directory`, which this lists, has an entry named `file_name`.
+    #[cfg(test)]
     fn provides(&self, directory: &Path, file_name: &OsStr) -> Result<bool> {
+        self.provides_name(directory, &CcLookupName::new(file_name))
+    }
+
+    /// Whether `directory`, which this lists, has an entry named `file_name`.
+    fn provides_name(&self, directory: &Path, name: &CcLookupName<'_>) -> Result<bool> {
+        let file_name = name.raw;
         if self.names.contains(file_name) {
             return Ok(true);
         }
@@ -7470,7 +8517,10 @@ impl CcDirectoryListing {
         // ext4 or a mounted share on Linux) resolves `foo.h` to `Foo.h`; the
         // listing does not. When only the case differs, ask the filesystem,
         // which is what the compiler does.
-        if folded.contains(&file_name.to_string_lossy().to_lowercase()) {
+        if folded.contains(
+            name.folded
+                .get_or_init(|| file_name.to_string_lossy().to_lowercase()),
+        ) {
             return match std::fs::symlink_metadata(directory.join(file_name)) {
                 Ok(_) => Ok(true),
                 Err(error)
@@ -7489,28 +8539,87 @@ impl CcDirectoryListing {
     }
 }
 
+/// Fold a spelling at most once while searching the include path. On
+/// case-sensitive volumes the search never needs the folded spelling.
+struct CcLookupName<'a> {
+    raw: &'a OsStr,
+    folded: std::cell::OnceCell<String>,
+}
+
+impl<'a> CcLookupName<'a> {
+    fn new(raw: &'a OsStr) -> Self {
+        Self {
+            raw,
+            folded: Default::default(),
+        }
+    }
+}
+
 impl CcDirectoryListings {
     /// Whether `directory` contains an entry named `file_name`, of any kind.
+    #[cfg(test)]
     fn contains(&mut self, directory: &Path, file_name: &OsStr) -> Result<bool> {
-        let listing = match self.listings.entry(directory.to_path_buf()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(CcStampedListing::read(directory)?)
-            }
-        };
-        match &listing.listing {
+        match self.listing(directory)? {
             Some(listing) => listing.provides(directory, file_name),
             None => Ok(false),
         }
     }
 
-    /// [`Self::contains`] for the include directory at `position` in the
+    fn listing(&mut self, directory: &Path) -> Result<Option<&CcHeldListing>> {
+        let stamped = match self.listings.entry(directory.to_path_buf()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(CcStampedListing::read(directory)?)
+            }
+        };
+        Ok(stamped.listing.as_ref())
+    }
+
+    fn select_parent(&mut self, parent: &Path) {
+        if self.nested_parent != parent {
+            self.nested.clear();
+            self.nested_parent = parent.to_path_buf();
+        }
+    }
+
+    /// Search in order, extending only as far as the caller needs. A later
+    /// directory may be unreadable and must not affect an earlier hit.
+    /// The path map retains all stamps, including absent directories.
+    fn nested_at(
+        &mut self,
+        position: usize,
+        dir: &Path,
+        first: Option<&CcLookupName<'_>>,
+        name: &CcLookupName<'_>,
+    ) -> Result<bool> {
+        if self.nested.get(position).is_none() {
+            // The order proof already lists the top level and can rule out
+            // a whole subtree. The digest checks the actual directory.
+            let absent = match first {
+                Some(first) => !self.contains_at(position, dir, first)?,
+                None => false,
+            };
+            let slot = if absent {
+                None
+            } else {
+                let path = dir.join(&self.nested_parent);
+                self.listing(&path)?.cloned().map(|listing| (path, listing))
+            };
+            self.nested.push(slot);
+        }
+        match &self.nested[position] {
+            Some((path, listing)) => listing.provides_name(path, name),
+            None => Ok(false),
+        }
+    }
+
+    /// Check the include directory at `position` in the
     /// search order, found without hashing its path.
     fn contains_at(
         &mut self,
         position: usize,
         directory: &Path,
-        file_name: &OsStr,
+        file_name: &CcLookupName<'_>,
     ) -> Result<bool> {
         if self.by_position.len() <= position {
             self.by_position.resize_with(position + 1, || None);
@@ -7525,13 +8634,14 @@ impl CcDirectoryListings {
             });
         }
         match slot.as_ref().and_then(|stamped| stamped.listing.as_ref()) {
-            Some(listing) => listing.provides(directory, file_name),
+            Some(listing) => listing.provides_name(directory, file_name),
             None => Ok(false),
         }
     }
 
     /// These listings keyed by path, `dirs` being what `by_position` indexes.
     fn by_path(mut self, dirs: &[PathBuf]) -> Self {
+        self.nested.clear();
         for (slot, dir) in std::mem::take(&mut self.by_position).into_iter().zip(dirs) {
             if let Some(listing) = slot {
                 self.listings.insert(dir.clone(), listing);
@@ -7566,10 +8676,14 @@ fn cc_first_include_dir_providing_cached(
     let parent = name
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
+    let lookup = CcLookupName::new(file_name);
+    if let Some(parent) = parent {
+        listings.select_parent(parent);
+    }
     for (index, dir) in dirs.iter().enumerate() {
         let provided = match parent {
-            Some(parent) => listings.contains(&dir.join(parent), file_name)?,
-            None => listings.contains_at(index, dir, file_name)?,
+            Some(_) => listings.nested_at(index, dir, None, &lookup)?,
+            None => listings.contains_at(index, dir, &lookup)?,
         };
         if provided {
             return Ok(Some(index));
@@ -7740,10 +8854,11 @@ fn cc_include_order(parsed: &CcArgs, prefix_maps: &[CcPrefixMap]) -> Option<CcIn
     })
 }
 
-/// How many run directories provide `name`. `listings` positions are the
-/// run directories' own.
+/// How many run directories other than the one at `except` provide `name`.
+/// `listings` positions are the run directories' own.
 fn cc_run_providers(
     run_dirs: &[PathBuf],
+    except: Option<usize>,
     name: &Path,
     listings: &mut CcDirectoryListings,
 ) -> Result<usize> {
@@ -7755,19 +8870,22 @@ fn cc_run_providers(
     let parent = name
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
-    let first = name.components().next().map(|first| first.as_os_str());
+    let first = parent.and_then(|parent| {
+        listings.select_parent(parent);
+        parent
+            .components()
+            .next()
+            .map(|first| CcLookupName::new(first.as_os_str()))
+    });
+    let lookup = CcLookupName::new(file_name);
     let mut providers = 0;
     for (position, dir) in run_dirs.iter().enumerate() {
-        let provided = match (parent, first) {
-            // Most nested names do not start at a run directory's top level;
-            // its listing answers that without joining a path.
-            (Some(parent), Some(first)) => {
-                listings.contains_at(position, dir, first)?
-                    && listings.contains(&dir.join(parent), file_name)?
-            }
-            _ => listings.contains_at(position, dir, file_name)?,
+        // Look up every position: the listings are indexed by it.
+        let provided = match &first {
+            Some(first) => listings.nested_at(position, dir, Some(first), &lookup)?,
+            None => listings.contains_at(position, dir, &lookup)?,
         };
-        providers += usize::from(provided);
+        providers += usize::from(provided && except != Some(position));
     }
     Ok(providers)
 }
@@ -7795,21 +8913,15 @@ fn cc_include_order_free(
             _ => return Ok(false),
         }
     }
-    // `#include_next` continues after the directory its header was found
-    // in, which the order moves when that directory is in a run. From
-    // anywhere else it is an ordinary lookup of a read file.
     if names.definitions_search_next
-        || names
-            .searches_next
-            .iter()
-            .any(|input| order.run_dirs.iter().any(|dir| input.starts_with(dir)))
+        || !cc_include_next_free(parsed, order, names, listings, file_hasher)?
     {
         return Ok(false);
     }
     if !names.unplaced {
         let mut unique = true;
-        for name in names.names.iter().chain(&names.reached_as) {
-            if cc_run_providers(&order.run_dirs, name, listings)? > 1 {
+        for name in names.names.union(&names.reached_as) {
+            if cc_run_providers(&order.run_dirs, None, name, listings)? > 1 {
                 unique = false;
                 break;
             }
@@ -7821,16 +8933,62 @@ fn cc_include_order_free(
     cc_include_operands_free(parsed, order, names, listings, file_hasher)
 }
 
-/// The operand check: every include a read header makes through the search
-/// path names something at most one run directory provides. A quoted include
-/// whose file beside the includer was read never reached the search path.
-fn cc_include_operands_free(
+/// Whether the order leaves every `#include_next` of a run directory's header
+/// alone. The search continues after the directory the header was found in,
+/// so the order decides which other run directories are still ahead. That
+/// cannot matter when none of them provides the name. A header outside every
+/// run directory makes an ordinary lookup of a read file.
+fn cc_include_next_free(
     parsed: &CcArgs,
     order: &CcIncludeOrder,
     names: &CcShadowingNames,
     listings: &mut CcDirectoryListings,
     file_hasher: Option<&crate::cache_key::FileHasher<'_>>,
 ) -> Result<bool> {
+    let mut inside = Vec::new();
+    let mut homes = Vec::new();
+    for input in &names.searches_next {
+        let mut dirs = order
+            .run_dirs
+            .iter()
+            .enumerate()
+            .filter(|(_, dir)| input.starts_with(dir));
+        let Some((home, _)) = dirs.next() else {
+            continue;
+        };
+        // Below two run directories, either may be the one it was found in.
+        if dirs.next().is_some() {
+            return Ok(false);
+        }
+        inside.push(input.clone());
+        homes.push(home);
+    }
+    if inside.is_empty() {
+        return Ok(true);
+    }
+    let scans = cc_order_header_scans(parsed, &inside, file_hasher)?;
+    for (home, (_, scan)) in homes.into_iter().zip(&scans) {
+        let Some(scan) = scan.as_ref().as_ref() else {
+            return Ok(false);
+        };
+        if scan.probes_next || scan.unplaced_include {
+            return Ok(false);
+        }
+        for operand in &scan.next_includes {
+            if cc_run_providers(&order.run_dirs, Some(home), Path::new(operand), listings)? > 0 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The scans of `inputs`, for the `-I` order checks.
+fn cc_order_header_scans(
+    parsed: &CcArgs,
+    inputs: &[PathBuf],
+    file_hasher: Option<&crate::cache_key::FileHasher<'_>>,
+) -> Result<Vec<(String, CcParsedScan)>> {
     let cwd = parsed
         .invocation_env
         .cwd()
@@ -7844,7 +9002,20 @@ fn cc_include_operands_free(
             &fallback
         }
     };
-    let scans = cc_parsed_header_scans(&names.read_inputs, &sources, file_hasher)?;
+    cc_parsed_header_scans(inputs, &sources, file_hasher)
+}
+
+/// The operand check: every include a read header makes through the search
+/// path names something at most one run directory provides. A quoted include
+/// whose file beside the includer was read never reached the search path.
+fn cc_include_operands_free(
+    parsed: &CcArgs,
+    order: &CcIncludeOrder,
+    names: &CcShadowingNames,
+    listings: &mut CcDirectoryListings,
+    file_hasher: Option<&crate::cache_key::FileHasher<'_>>,
+) -> Result<bool> {
+    let scans = cc_order_header_scans(parsed, &names.read_inputs, file_hasher)?;
     let read = names
         .read_inputs
         .iter()
@@ -7869,7 +9040,7 @@ fn cc_include_operands_free(
             {
                 continue;
             }
-            if cc_run_providers(&order.run_dirs, operand, listings)? > 1 {
+            if cc_run_providers(&order.run_dirs, None, operand, listings)? > 1 {
                 return Ok(false);
             }
         }
@@ -7949,6 +9120,13 @@ fn cc_user_include_dirs(parsed: &CcArgs, cwd: &Path) -> Vec<PathBuf> {
     }
     for include in &parsed.includes {
         push(include.clone());
+    }
+    if parsed.family == ToolFamily::Msvc
+        && let Some(includes) = parsed.invocation_env.var_os("INCLUDE")
+    {
+        for include in std::env::split_paths(&includes) {
+            push(include);
+        }
     }
     dirs
 }
@@ -8089,6 +9267,8 @@ struct PendingCcPreprocessMemo {
     captured: bool,
     /// The include-shadowing derivation to store with the memo.
     shadowing: Option<String>,
+    /// The include proof to store with the memo.
+    lookups: Option<Vec<u8>>,
 }
 
 /// How the key learns what the translation unit reads.
@@ -8144,21 +9324,45 @@ const CC_MEMO_PATH_BOUND_PREFIX: &str = "pb:";
 /// record for the same unit may exist under another checkout's spelling, and
 /// the miss is not certain enough to compile first.
 fn cc_memo_identity_portable(parsed: &CcArgs, cwd: &Path, prefix_maps: &[CcPrefixMap]) -> bool {
+    // The build and source sentinels stand for "wherever this invocation
+    // runs", so a path only they cover is this checkout's own. A build
+    // directory inside the tree takes the build sentinel and sits under the
+    // root map too, which checkouts laid out the same way share.
+    let rooted: Vec<CcPrefixMap> = prefix_maps
+        .iter()
+        .filter(|map| {
+            !map.to.starts_with(CC_BUILD_SENTINEL) && !map.to.starts_with(CC_SOURCE_SENTINEL)
+        })
+        .cloned()
+        .collect();
     let portable = |path: &Path| {
         let absolute = absolutize_path(cwd, path);
         let raw = absolute.to_string_lossy().into_owned();
-        let mapped = cc_mapped_path(&absolute, prefix_maps);
-        // The build and source sentinels stand for "wherever this invocation
-        // runs": which one a path lands under depends on the checkout's
-        // layout, so a spelling under them is not one other checkouts share.
-        (mapped != raw
-            && !mapped.starts_with(CC_BUILD_SENTINEL)
-            && !mapped.starts_with(CC_SOURCE_SENTINEL))
-            || cc_system_path(&raw)
+        cc_mapped_path(&absolute, &rooted) != raw || cc_system_path(&raw)
+    };
+    // An `-I` directory under the sysroot the invocation names is the
+    // toolchain's, like one under `/usr`: pkg-config flags point there. The
+    // last flag of a kind is the one in effect. `/` as the sysroot says
+    // nothing about a path, and a `..` may climb back out of one.
+    let sysroots: Vec<PathBuf> = ["--sysroot", "-isysroot"]
+        .into_iter()
+        .filter_map(|flag| cc_flag_dir_values(&parsed.rest, flag).pop())
+        .map(|root| absolutize_path(cwd, Path::new(root)))
+        .filter(|root| root.parent().is_some())
+        .collect();
+    let in_sysroot = |path: &Path| {
+        let absolute = absolutize_path(cwd, path);
+        !absolute
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            && sysroots.iter().any(|root| absolute.starts_with(root))
     };
     portable(cwd)
         && parsed.sources.iter().all(|source| portable(source))
-        && parsed.includes.iter().all(|include| portable(include))
+        && parsed
+            .includes
+            .iter()
+            .all(|include| portable(include) || in_sysroot(include))
 }
 
 /// A path the toolchain owns, the same on every checkout of one machine.
@@ -8232,6 +9436,11 @@ const CC_DIRECT_CAPTURE_TARGET: &str = "__kache_direct_capture";
 /// expansion: the invocation has the right shape and the driver is known
 /// to accept the flags the capture adds.
 pub(crate) fn cc_direct_key_eligible(parsed: &CcArgs) -> bool {
+    if parsed.family == ToolFamily::Msvc {
+        // The native key path verifies the toolset once before injecting
+        // /sourceDependencies. The wrapper has already admitted the shape.
+        return true;
+    }
     cc_direct_key_shape_ok(parsed)
         && crate::config::probe_memo_dir_for(&parsed.invocation_env).is_ok_and(|memo| {
             cc_driver_captures_dependencies_for(&parsed.program, &memo, &parsed.invocation_env)
@@ -8389,14 +9598,51 @@ fn cc_inputs_hide_assembler_input(paths: &[PathBuf]) -> Option<&'static str> {
 /// definition, as in every libc's symbol-aliasing headers, not a hidden
 /// string.
 fn cc_raw_assembler_hidden_input(text: &[u8]) -> Option<&'static str> {
-    if let Some(found) = cc_assembler_text_hidden_input(text) {
-        return Some(found);
+    // The preprocessor joins a line ending in a backslash to the next one
+    // before anything else, so `.inc\` and `bin` on two lines are `.incbin`.
+    // A plain `.s` file is not preprocessed, so both readings are checked.
+    // Splicing can join a directive or literal, but cannot introduce
+    // its leading dot or opening quote. Raw inputs ignore computed asm.
+    memchr::memchr2(b'.', b'"', text)?;
+    let joined = cc_join_continued_lines(text);
+    std::iter::once(text)
+        .chain(joined.as_deref())
+        .find_map(|text| {
+            cc_assembler_text_hidden_input(text).or_else(|| {
+                let literals = cc_string_literals(text);
+                if literals.named_escape {
+                    return Some(r"\N{...}");
+                }
+                cc_assembler_text_hidden_input(&literals.text)
+            })
+        })
+}
+
+/// `text` with each backslash-newline removed, or `None` when it has none.
+/// GCC and clang also join when blanks sit between the two.
+fn cc_join_continued_lines(text: &[u8]) -> Option<Vec<u8>> {
+    let mut joined = Vec::new();
+    let mut rest = text;
+    while let Some(at) = memchr::memchr(b'\\', rest) {
+        let (before, from) = rest.split_at(at);
+        joined.extend_from_slice(before);
+        let Some((_, after)) = from.split_first() else {
+            break;
+        };
+        let blanks = after
+            .iter()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        rest = match &after[blanks..] {
+            [b'\n', next @ ..] | [b'\r', b'\n', next @ ..] => next,
+            _ => {
+                joined.push(b'\\');
+                after
+            }
+        };
     }
-    let literals = cc_string_literals(text);
-    if literals.named_escape {
-        return Some(r"\N{...}");
-    }
-    cc_assembler_text_hidden_input(&literals.text)
+    joined.extend_from_slice(rest);
+    (joined.len() != text.len()).then_some(joined)
 }
 
 pub struct CcCompiler {
@@ -8415,9 +9661,43 @@ pub struct CcCompiler {
     /// The include digest folded into the key, so the publish-time recheck
     /// can reproduce it exactly.
     pending_include_dir_digest: RefCell<Option<PendingIncludeDirDigest>>,
+    /// Where the search directories led before the run that finds the read
+    /// set.
+    destinations: RefCell<Option<lookups::Destinations>>,
     /// The last key bound itself to this checkout's roots. `execute` stores an
     /// object that embeds a raw root only under such a key.
     key_path_bound: Cell<bool>,
+    /// What the driver answered for a toolchain root, and the question.
+    keyed_toolchain: RefCell<Option<KeyedToolchain>>,
+    /// Apple SDK and resource-dir paths found by the cached `cc -###` probe
+    /// during key computation, reused by `execute` and `captured_inputs`.
+    probed_paths: RefCell<CcProbedPaths>,
+}
+
+/// See [`CcCompiler::toolchain_root_moved`].
+struct KeyedToolchain {
+    program: String,
+    env: InvocationEnv,
+    args: Vec<String>,
+    per_tu_paths: Vec<String>,
+    windows_aware: bool,
+    answer: crate::probe::DriverAnswer,
+    /// Whether the driver answered differently when asked again.
+    moved: Cell<Option<bool>>,
+}
+
+impl KeyedToolchain {
+    /// The driver's answer to the same question now.
+    fn asked_again(&self) -> Option<crate::probe::DriverAnswer> {
+        let request = crate::probe::ProbeRequest {
+            compiler: &self.program,
+            args: &self.args,
+            key_args: &[],
+            per_tu_paths: &self.per_tu_paths,
+            windows_aware: self.windows_aware,
+        };
+        crate::probe::driver_answer_for(&request, &self.env)
+    }
 }
 
 /// See [`CcCompiler::include_dir_names_still_match`].
@@ -8431,6 +9711,185 @@ struct PendingIncludeDirDigest {
     stamps: Option<CcListingStamps>,
     /// The `-I` order the digest decided on.
     order: Option<CcIncludeOrder>,
+    /// What the includes of the read set found; `None` without a read set.
+    lookups: Option<CcKeyedLookups>,
+}
+
+/// The includes behind a key, and what they found when it was computed.
+struct CcKeyedLookups {
+    lookups: lookups::IncludeLookups,
+    memo: String,
+    answers: String,
+}
+
+impl CcKeyedLookups {
+    fn hold(&self) -> bool {
+        self.lookups.answers(&self.memo).digest == self.answers
+    }
+}
+
+/// What came into the way of an include while the read set was being found.
+#[derive(Debug, PartialEq, Eq)]
+enum CcArrivals {
+    None,
+    /// A file that was not there, or not for all of the run.
+    Found,
+    /// Another directory is where the run found its files, so the files there
+    /// now may not be the ones it read.
+    Replaced,
+}
+
+/// Compare the search directories `before` the run with those `after`, and the
+/// files `found` beside the `reads` with `since`, when the run began.
+fn cc_arrivals(
+    before: Option<&lookups::Destinations>,
+    after: &lookups::Destinations,
+    reads: &[PathBuf],
+    found: &[(PathBuf, PathBuf)],
+    since: Option<i64>,
+) -> CcArrivals {
+    let new = match before {
+        Some(before) => match lookups::moved(before, after) {
+            Some(new) => new,
+            None => return CcArrivals::Replaced,
+        },
+        None => Vec::new(),
+    };
+    let Some(since) = since else {
+        return if found.iter().any(|(dir, _)| new.contains(&dir.as_path())) {
+            CcArrivals::Found
+        } else {
+            CcArrivals::None
+        };
+    };
+    // Nothing on the way to a directory that leads where it did was replaced.
+    let kept = before
+        .map(|before| lookups::kept(before, after))
+        .unwrap_or_default();
+    let mut ways = CcWays::new(since, kept);
+    if reads.iter().any(|read| ways.changed(read)) {
+        return CcArrivals::Replaced;
+    }
+    // A run can be asked again about these, so ask also when a directory may
+    // have been replaced and put back.
+    let mut ways = CcWays::new(since, HashSet::new());
+    let mut arrived = |(dir, name): &(PathBuf, PathBuf)| {
+        new.contains(&dir.as_path())
+            || ways.changed(&dir.join(name))
+            || cc_candidate_written_since(dir, name, since)
+    };
+    if found.iter().any(&mut arrived) {
+        return CcArrivals::Found;
+    }
+    CcArrivals::None
+}
+
+/// Whether `operand`, found from `dir`, may have appeared since `since_ns`: a
+/// write to the file, or to a directory or link on the operand's way to it.
+/// Not to one it leaves through `..`, which was there before what is in it; an
+/// object written to the top of a source tree would count for every `../`.
+fn cc_candidate_written_since(dir: &Path, operand: &Path, since_ns: i64) -> bool {
+    use crate::cache_key::{FileFingerprint, stamp_written_since};
+    let mut path = dir.to_path_buf();
+    operand.components().any(|part| {
+        path.push(part);
+        if part == std::path::Component::ParentDir {
+            return false;
+        }
+        let link = fs::symlink_metadata(&path).is_ok_and(|link| {
+            stamp_written_since(&FileFingerprint::from_metadata(&path, &link), since_ns)
+        });
+        link || FileFingerprint::from_path(&path)
+            .is_ok_and(|target| stamp_written_since(&target, since_ns))
+    })
+}
+
+/// Which paths may lead somewhere else than when a run began.
+struct CcWays<'a> {
+    since_ns: i64,
+    /// Directories that lead where they did then.
+    kept: HashSet<&'a Path>,
+    seen: foldhash::HashMap<PathBuf, bool>,
+}
+
+impl<'a> CcWays<'a> {
+    fn new(since_ns: i64, kept: HashSet<&'a Path>) -> Self {
+        Self {
+            since_ns,
+            kept,
+            seen: Default::default(),
+        }
+    }
+
+    /// Whether a link on the way to `path` was made since, or a directory
+    /// moved into place. Links are followed one by one.
+    fn changed(&mut self, path: &Path) -> bool {
+        let mut walked = Vec::new();
+        let mut changed = false;
+        for step in path.ancestors() {
+            if self.kept.contains(step) {
+                break;
+            }
+            if let Some(known) = self.seen.get(step) {
+                changed = *known;
+                break;
+            }
+            // Until it is known, which also ends a link that leads to itself.
+            self.seen.insert(step.to_path_buf(), false);
+            walked.push(step);
+            if self.step_changed(step) {
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            for step in walked {
+                self.seen.insert(step.to_path_buf(), true);
+            }
+        }
+        changed
+    }
+
+    fn step_changed(&mut self, step: &Path) -> bool {
+        use crate::cache_key::{FileFingerprint, stamp_written_since};
+        // `..` leads to a directory that is on the way already.
+        let (Some(parent), Some(_)) = (step.parent(), step.file_name()) else {
+            return false;
+        };
+        let Ok(metadata) = fs::symlink_metadata(step) else {
+            return false;
+        };
+        if metadata.is_symlink() {
+            let link = FileFingerprint::from_metadata(step, &metadata);
+            return stamp_written_since(&link, self.since_ns)
+                || fs::read_link(step).is_ok_and(|target| self.changed(&parent.join(target)));
+        }
+        metadata.is_dir()
+            && cc_directory_moved_since(step, parent, self.since_ns)
+            && !self.is_kept(step)
+    }
+
+    /// Whether `directory` is a kept one under another spelling. The way to it
+    /// is another too, and may still have changed.
+    fn is_kept(&self, directory: &Path) -> bool {
+        let identity = crate::machine::directory_identity(directory);
+        identity.is_some()
+            && self
+                .kept
+                .iter()
+                .any(|kept| crate::machine::directory_identity(kept) == identity)
+    }
+}
+
+/// Whether `directory` was moved into `parent` since `since_ns`. A rename
+/// changes the ctime of both and leaves the directory's mtime. An entry
+/// written to the directory changes that too and hides the rename.
+fn cc_directory_moved_since(directory: &Path, parent: &Path, since_ns: i64) -> bool {
+    use crate::cache_key::{FileFingerprint, stamp_window_ns};
+    let new = |stamp: i64| stamp >= since_ns.saturating_sub(stamp_window_ns(stamp));
+    let stamps = |path| FileFingerprint::from_path(path).ok();
+    stamps(directory).is_some_and(|now| new(now.ctime_ns) && !new(now.mtime_ns))
+        && stamps(parent).is_some_and(|now| new(now.ctime_ns))
 }
 
 fn named_tool_family(name: &str) -> Option<ToolFamily> {
@@ -8477,7 +9936,10 @@ impl CcCompiler {
             base_dirs: Vec::new(),
             pending_preprocess_memo: RefCell::new(None),
             pending_include_dir_digest: RefCell::new(None),
+            destinations: RefCell::new(None),
             key_path_bound: Cell::new(false),
+            keyed_toolchain: RefCell::new(None),
+            probed_paths: RefCell::new(CcProbedPaths::default()),
         }
     }
 
@@ -8578,12 +10040,22 @@ impl CcCompiler {
         self
     }
 
+    fn prefix_maps(&self, parsed: &CcArgs) -> Vec<CcPrefixMap> {
+        let probed = self.probed_paths.borrow();
+        cc_prefix_maps_with_probed(parsed, &self.base_dirs, &probed)
+    }
+
     /// Publish the dependency snapshot from a full preprocess only after a
     /// successful compile or cache restore revalidated every input.
     pub(crate) fn commit_preprocess_memo(&self, file_hasher: &crate::cache_key::FileHasher<'_>) {
         let Some(pending) = self.pending_preprocess_memo.borrow_mut().take() else {
             return;
         };
+        // The memo is found under the driver's answer, and the preprocessor
+        // ran after it was given. On a hit nothing else asks again.
+        if self.toolchain_root_moved() {
+            return;
+        }
         let _trace = crate::phase_trace::phase("memo_commit");
         file_hasher.cc_preprocess_memo_record_if_unchanged(
             &pending.memo_key,
@@ -8598,6 +10070,13 @@ impl CcCompiler {
                 &pending.memo_key,
                 &pending.preprocessed_hash,
                 shadowing,
+            );
+        }
+        if let Some(lookups) = &pending.lookups {
+            file_hasher.cc_preprocess_memo_set_lookups(
+                &pending.memo_key,
+                &pending.preprocessed_hash,
+                lookups,
             );
         }
     }
@@ -8632,6 +10111,7 @@ impl CcCompiler {
                 .iter()
                 .map(crate::daemon_publish::memo_input_for_wire)
                 .collect(),
+            lookups: pending.lookups.clone(),
         })
     }
 
@@ -8640,14 +10120,41 @@ impl CcCompiler {
         self.pending_preprocess_memo.borrow_mut().take();
     }
 
-    /// True when user include-dir names still match the digest folded into
-    /// the key. A new shadowing header during compile must not be published
-    /// under the old key.
-    pub(crate) fn include_dir_names_still_match(&self, parsed: &CcArgs) -> bool {
-        let pending = self.pending_include_dir_digest.borrow();
-        let Some(pending) = pending.as_ref() else {
+    /// True when the driver no longer resolves a toolchain root the way it
+    /// did for the key. The preprocessor and the compiler ran in between and
+    /// may have used either answer, so neither the object nor the read set
+    /// may be published under that key. The driver is asked once, the first
+    /// time this is called after a key. A root that changed and changed back
+    /// in the meantime goes unnoticed.
+    pub(crate) fn toolchain_root_moved(&self) -> bool {
+        let keyed = self.keyed_toolchain.borrow();
+        let Some(keyed) = keyed.as_ref() else {
             return false;
         };
+        if let Some(moved) = keyed.moved.get() {
+            return moved;
+        }
+        let moved = keyed.asked_again().as_ref() != Some(&keyed.answer);
+        if moved {
+            tracing::debug!("cc: the driver resolves the toolchain root differently since the key");
+        }
+        keyed.moved.set(Some(moved));
+        moved
+    }
+
+    /// True when user include-dir names still match the digest folded into
+    /// the key, and every include of the read set still finds what it did. A
+    /// new shadowing header during compile must not be published under the
+    /// old key.
+    pub(crate) fn include_dir_names_still_match(&self, parsed: &CcArgs) -> bool {
+        let pending = self.pending_include_dir_digest.borrow();
+        pending.as_ref().is_some_and(|pending| {
+            Self::include_dir_digest_holds(pending, parsed)
+                && pending.lookups.as_ref().is_none_or(CcKeyedLookups::hold)
+        })
+    }
+
+    fn include_dir_digest_holds(pending: &PendingIncludeDirDigest, parsed: &CcArgs) -> bool {
         // Directories whose stamps still hold list as they did for the key,
         // so the digest over them is unchanged.
         if let Some(stamps) = &pending.stamps
@@ -8683,7 +10190,7 @@ impl CcCompiler {
 
     /// Compiler names accepted without executing a family probe.
     pub(crate) fn recognizes_name(program: &str) -> bool {
-        kache_shims::is_cc_compiler_name(program)
+        (cfg!(windows) && msvc::is_driver(program)) || kache_shims::is_cc_compiler_name(program)
     }
 
     pub(crate) fn recognizes_for(args: &[String], env: &InvocationEnv) -> bool {
@@ -8922,6 +10429,11 @@ impl Compiler for CcCompiler {
                     "cc link mode without -o — not cacheable",
                 ));
             }
+            if cc_names_toolchain_root(parsed) {
+                reasons.push(RefuseReason::Unsupported(
+                    "cc link under a /winsysroot takes libraries the key does not track",
+                ));
+            }
             // The link key hashes explicit file inputs; named selections
             // depend on linker search state it cannot validate. Response
             // quoting also exceeds the key's whitespace-only parser.
@@ -8994,16 +10506,119 @@ impl CcCompiler {
         if parsed.mode == CompileMode::Link {
             return self.cache_key_for_link(parsed, ctx).map(CcKeyOutcome::Key);
         }
+        // Without a fixed date, lookup and execution can observe different
+        // times. Refuse before probing the compiler or reading a memo.
+        let epoch = cc_key_epoch(parsed)?;
         // Preconditions (guaranteed by the wrapper checking
         // refuse_reasons first): `-c` mode, exactly one source.
         self.pending_preprocess_memo.borrow_mut().take();
         self.key_path_bound.set(false);
+        self.keyed_toolchain.take();
+        self.probed_paths.take();
         let _trace = crate::phase_trace::phase("key");
         let mut hasher = blake3::Hasher::new();
         let trace_name = cc_trace_name(parsed);
-        let prefix_maps = {
+        // The probe names paths that need maps of their own, so its argv is
+        // put in order under the maps known before it.
+        let base_prefix_maps = {
             let _trace = crate::phase_trace::phase("cc_prefix_maps");
-            cc_prefix_maps(parsed, &self.base_dirs)
+            self.prefix_maps(parsed)
+        };
+        let initial_order = cc_include_order(parsed, &base_prefix_maps);
+        let probe_parsed = initial_order
+            .as_ref()
+            .map_or(parsed, |order| &order.canonical);
+
+        // Compiler probe, memoized: the version line (`cc --version`,
+        // compiler identity) and the resolved invocation (`cc -###`,
+        // the driver's fully-expanded `-cc1` line). One probe per build
+        // per flag set and source suffix. The rest of the build reads the
+        // record.
+        let probe_args = probe_parsed.probe_args();
+        let config_args = probe_parsed.config_args_from_probe(&probe_args);
+        // Per-TU paths to blank from the shared probe record's resolved
+        // tokens, so the record is invariant across the build's TUs and
+        // parallel builds don't race on whose paths it holds (#keyrace).
+        let per_tu_paths = cc_resolved_per_tu_paths(probe_parsed);
+        let trace_probe = crate::phase_trace::phase("cc_probe");
+        let native_msvc = parsed.family == ToolFamily::Msvc;
+        // Set for a compile that names a toolchain root.
+        let mut driver_answer = None;
+        let (version_line, resolved_tokens, probed_paths) = if native_msvc {
+            let identity = msvc::identity(parsed, ctx.file_hasher)?;
+            (identity, None, CcProbedPaths::default())
+        } else {
+            let request = crate::probe::ProbeRequest {
+                compiler: &parsed.program,
+                args: &probe_args,
+                key_args: &config_args,
+                per_tu_paths: &per_tu_paths,
+                // clang-cl keeps native paths (#299/#312).
+                windows_aware: parsed.family.dialect() != Dialect::Cl,
+            };
+            let resolved = crate::probe::probe_for(
+                ctx.cache_dir,
+                &crate::probe::CcProber,
+                &request,
+                &parsed.invocation_env,
+            )?;
+            let probed_paths = CcProbedPaths::from_probe(&resolved);
+            if cc_names_toolchain_root(parsed) {
+                // The record keeps the compiler's version. Its resolved
+                // invocation can predate what is installed under the root.
+                // A compile that ran before its key started under an answer
+                // nobody kept; `toolchain_root_moved` would have nothing to
+                // compare. No clang-cl compile is keyed that way.
+                if matches!(discovery, CcKeyDiscovery::Captured(_)) {
+                    anyhow::bail!("cc: a toolchain root cannot be keyed after its compile");
+                }
+                let Some(answer) =
+                    crate::probe::driver_answer_for(&request, &parsed.invocation_env)
+                else {
+                    anyhow::bail!("cc: the driver did not resolve the toolchain root");
+                };
+                self.keyed_toolchain.replace(Some(KeyedToolchain {
+                    program: parsed.program.clone(),
+                    env: parsed.invocation_env.clone(),
+                    args: probe_args.clone(),
+                    per_tu_paths: per_tu_paths.clone(),
+                    windows_aware: request.windows_aware,
+                    answer: answer.clone(),
+                    moved: Cell::new(None),
+                }));
+                let tokens = answer.tokens.clone();
+                driver_answer = Some(answer);
+                (resolved.version_line, Some(tokens), probed_paths)
+            } else {
+                (
+                    resolved.version_line,
+                    resolved.resolved_tokens,
+                    probed_paths,
+                )
+            }
+        };
+        drop(trace_probe);
+        // The SDK's path is not in the key, so a `__has_include` it answers
+        // has to be, even when nothing under it was read.
+        let driver_dirs: Vec<PathBuf> = driver_answer
+            .iter()
+            .flat_map(|answer| answer.include_dirs.iter().map(PathBuf::from))
+            .chain(probed_paths.sdk_include_dirs())
+            .collect();
+        if !native_msvc && resolved_tokens.is_none() && cc_flags_need_resolved_invocation(parsed) {
+            anyhow::bail!("cc: resolved invocation unavailable for probe-captured flags");
+        }
+
+        // Keyed in a canonical `-I` order; the resolution digest below folds
+        // the argv order back in whenever it can change what an include finds.
+        let (prefix_maps, order) = if probed_paths == CcProbedPaths::default() {
+            (base_prefix_maps, initial_order)
+        } else {
+            self.probed_paths.replace(probed_paths);
+            let _trace = crate::phase_trace::phase("cc_prefix_maps");
+            let prefix_maps = self.prefix_maps(parsed);
+            let order = cc_include_order(parsed, &prefix_maps);
+            (prefix_maps, order)
         };
         for map in &prefix_maps {
             tracing::trace!(
@@ -9015,10 +10630,13 @@ impl CcCompiler {
             );
         }
 
-        // Keyed in a canonical `-I` order; the resolution digest below folds
-        // the argv order back in whenever it can change what an include finds.
-        let order = cc_include_order(parsed, &prefix_maps);
         let key_parsed = order.as_ref().map_or(parsed, |order| &order.canonical);
+        let include_stack = lookups::searches_include_stack(parsed, resolved_tokens.as_deref());
+        let include_search = || {
+            lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack)
+                .map(|search| search.with_prefix_maps(&prefix_maps))
+                .map(|search| search.with_compiler(parsed, &version_line))
+        };
 
         hasher.update(b"cc_key_version:");
         hasher.update(crate::cache_key::CACHE_KEY_VERSION.to_string().as_bytes());
@@ -9085,44 +10703,14 @@ impl CcCompiler {
             trace_name,
             program_name
         );
-        // Compiler probe, memoized: the version line (`cc --version`,
-        // compiler identity) and the resolved invocation (`cc -###`,
-        // the driver's fully-expanded `-cc1` line). One probe per build
-        // per flag set; the rest of the build reads the record.
-        let config_args = key_parsed.config_args();
-        let probe_args = key_parsed.probe_args();
-        // Per-TU paths to blank from the shared probe record's resolved
-        // tokens, so the record is invariant across the build's TUs and
-        // parallel builds don't race on whose paths it holds (#keyrace).
-        let per_tu_paths = cc_resolved_per_tu_paths(key_parsed);
-        let trace_probe = crate::phase_trace::phase("cc_probe");
-        let resolved = crate::probe::probe_for(
-            ctx.cache_dir,
-            &crate::probe::CcProber,
-            &crate::probe::ProbeRequest {
-                compiler: &parsed.program,
-                args: &probe_args,
-                key_args: &config_args,
-                per_tu_paths: &per_tu_paths,
-                // Sentinel Windows paths only for gnu/clang (objects are
-                // remapped via -ffile-prefix-map). clang-cl keeps raw
-                // native paths → key stays path-literal (#299/#312).
-                windows_aware: parsed.family.dialect() != Dialect::Cl,
-            },
-            &parsed.invocation_env,
-        )?;
-        drop(trace_probe);
-        if resolved.resolved_tokens.is_none() && cc_flags_need_resolved_invocation(parsed) {
-            anyhow::bail!("cc: resolved invocation unavailable for probe-captured flags");
-        }
         hasher.update(b"compiler_version:");
-        hasher.update(resolved.version_line.as_bytes());
+        hasher.update(version_line.as_bytes());
         hasher.update(b"\n");
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] compiler_version={}",
             trace_name,
-            resolved.version_line
+            version_line
         );
 
         // Resolved compiler invocation: the `cc -###` `-cc1` line with
@@ -9143,32 +10731,55 @@ impl CcCompiler {
         // that happen to resolve to the same object (same tokens,
         // different order) get different keys — a cache miss, never a
         // miscache. That is the safe direction.
-        if let Some(tokens) = &resolved.resolved_tokens {
-            hasher.update(b"resolved:");
-            for tok in tokens {
-                // Resolved `cc -###` tokens carry absolute build paths —
-                // `-I` dirs, `-D NAME="/abs/.../foo.ico"` defines, input /
-                // `-o` paths — that embed the build directory. Hashing them
-                // raw makes the key path-dependent, so two builds of the
-                // same TU at different paths (a teammate's checkout, a CI
-                // runner, the bench's cross-clone warm phase) miss. Run them
-                // through the SAME prefix maps as the preprocessor stdout so
-                // the build root collapses to `<CC_ROOT>`/`<CC_BUILD>` and
-                // the key is path-portable. Mapping only ever merges keys
-                // that differ solely in build path (same object, remapped at
-                // compile time via `-ffile-prefix-map`) — never a miscache.
-                let mapped = apply_cc_prefix_maps_to_bytes(tok.clone().into_bytes(), &prefix_maps);
-                hasher.update(&mapped);
-                hasher.update(b"\x1f");
-                tracing::trace!(
-                    target: "kache::cache_key",
-                    "[key:{}] resolved_token={}",
-                    trace_name,
-                    String::from_utf8_lossy(&mapped)
-                );
+        if let Some(tokens) = &resolved_tokens {
+            cc_fold_resolved_tokens(&mut hasher, tokens, &prefix_maps, &trace_name);
+            // CodeView names the object. The probe record is shared by units
+            // that differ in it, so it comes from this command line.
+            if parsed.family.dialect() == Dialect::Gnu
+                && tokens
+                    .iter()
+                    .any(|token| token.starts_with("-object-file-name="))
+                && let Some(cwd) = parsed.invocation_env.cwd()
+                && let Some(object) = parsed.object_output_path()
+            {
+                let object = cc_mapped_path(&absolutize_path(cwd, &object), &prefix_maps);
+                fold_cc_memo_field(&mut hasher, b"object-file-name", object.as_bytes());
+            }
+        } else if !native_msvc {
+            // No `cc1` line to stand for the argv. The read-set digest below
+            // cannot see a `-D` value or any other argv-only input, so key the
+            // configuration arguments verbatim. A macro can bake an absolute
+            // path as an ordinary string unaffected by compiler prefix maps.
+            hasher.update(b"unresolved_args:");
+            for arg in &config_args {
+                fold_cc_memo_field(&mut hasher, b"arg", arg.as_bytes());
             }
             hasher.update(b"\n");
         }
+
+        // The read-set digest covers the source of date macros, while the
+        // effective epoch determines the value that reaches the object.
+        if let Some(epoch) = epoch {
+            fold_cc_memo_field(
+                &mut hasher,
+                b"source_date_epoch",
+                &crate::cache_key::env_os_key_bytes(&epoch),
+            );
+        }
+
+        // The mode decides what the entry holds (an object, or preprocessor
+        // output). The resolved tokens cannot tell them apart: gcc's first
+        // cc1 line for `-c t.S` is the same `-E -lang-asm` preprocess that
+        // `-E t.S` runs (#1946).
+        hasher.update(b"mode:");
+        hasher.update(format!("{:?}", parsed.mode).as_bytes());
+        hasher.update(b"\n");
+        tracing::trace!(
+            target: "kache::cache_key",
+            "[key:{}] mode={:?}",
+            trace_name,
+            parsed.mode
+        );
 
         // Target architecture.
         let arch = cc_target_arch(parsed);
@@ -9258,13 +10869,15 @@ impl CcCompiler {
             );
         }
         hasher.update(b"pic:");
-        hasher.update(&[parsed.pic as u8]);
+        // Preserve the existing key for commands without an explicit PIC/PIE
+        // flag. The old nonzero byte grouped -fPIC and -fpic together.
+        hasher.update(parsed.pic.map_or(b"\0".as_slice(), str::as_bytes));
         hasher.update(b"\n");
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] pic={}",
             trace_name,
-            parsed.pic
+            parsed.pic.unwrap_or("false")
         );
 
         // Built-in raw-keyed flags have object effects the resolved compiler
@@ -9376,20 +10989,32 @@ impl CcCompiler {
         let memo_key = ctx
             .file_hasher
             .supports_cc_preprocess_memo()
-            .then(|| cc_preprocess_memo_key(key_parsed, &prefix_maps, &resolved.version_line))
+            .then(|| {
+                cc_preprocess_memo_key(
+                    key_parsed,
+                    &probe_args,
+                    &prefix_maps,
+                    &version_line,
+                    driver_answer.as_ref(),
+                    ctx.file_hasher,
+                )
+            })
             .flatten();
         drop(trace_memo_key);
         // A content-matching read set is not enough: a formerly absent
         // header, or a new shadowing header, changes what preprocessing reads.
         // Validate resolution before accepting the memo and reuse this work
-        // for the artifact key below.
+        // for the artifact key below. A memo from a release that kept no
+        // include proof may already name the wrong files.
         let mut memo_shadowing = None;
+        // What a rejected memo accepted, still true if it is recorded again.
+        let mut accepted = None;
         let memo_hit = if matches!(&discovery, CcKeyDiscovery::Captured(_)) {
             None
         } else {
             memo_key.as_ref().and_then(|key| {
                 let _trace = crate::phase_trace::phase("cc_memo_lookup");
-                ctx.file_hasher.cc_preprocess_memo_lookup_shadowing(
+                ctx.file_hasher.cc_preprocess_memo_lookup_derived(
                     key,
                     |name| cc_unmapped_path_candidates(name, &prefix_maps),
                     &|path| cc_mapped_content_hash(path, &prefix_maps),
@@ -9397,33 +11022,97 @@ impl CcCompiler {
             })
         };
         let memo_hit = memo_hit
-            .map(|(memo_hash, inputs, stored)| -> Result<_> {
-                let Some((hash, expected_resolution)) = memo_hash.split_once('@') else {
+            .map(|hit| -> Result<_> {
+                let (memo_hash, inputs) = (hit.preprocessed_hash, hit.inputs);
+                let refused = |why: &str| {
+                    tracing::debug!(
+                        memo = %memo_hash,
+                        "cc: not using the memo of {}: {why}",
+                        cc_trace_name(parsed)
+                    );
+                };
+                let proof = hit
+                    .lookups
+                    .and_then(|proof| lookups::Proof::decode(&proof).ok());
+                let (Some((hash, expected_resolution)), Some(proof)) =
+                    (memo_hash.split_once('@'), proof)
+                else {
+                    refused("it has no include proof");
                     return Ok(None);
                 };
+                if proof.answers.is_empty() {
+                    refused("a macro include may have followed an unnamed link");
+                    return Ok(None);
+                }
                 let trace_names = crate::phase_trace::phase("cc_shadow_names");
                 let (names, derived) = cc_shadowing_names_reusing(
                     key_parsed,
+                    &driver_dirs,
                     &inputs,
                     ctx.file_hasher,
-                    stored.as_deref(),
+                    hit.shadowing.as_deref(),
                 )?;
                 drop(trace_names);
-                let _trace_digest = crate::phase_trace::phase("cc_shadow_digest");
+                let trace_digest = crate::phase_trace::phase("cc_shadow_digest");
                 let (resolution, stamps) =
                     digest_cc_resolution(parsed, order.as_ref(), &names, Some(ctx.file_hasher))?;
                 if resolution != expected_resolution {
+                    refused("a header name now resolves to another directory");
+                    return Ok(None);
+                }
+                drop(trace_digest);
+                let _trace_lookups = crate::phase_trace::phase("cc_include_lookups");
+                let search = include_search()?;
+                let operands = if proof.contents == lookups::contents_digest(&names.contents) {
+                    proof.operands
+                } else {
+                    // Another checkout's headers, equal but for its path.
+                    let sources = cc_absolute_sources(parsed, search.cwd());
+                    names.include_operands(&sources, ctx.file_hasher)?
+                };
+                let Ok(lookups) = lookups::IncludeLookups::new(
+                    search,
+                    operands,
+                    names.read_inputs.clone(),
+                    &names.contents,
+                ) else {
+                    refused("its include operands describe other files");
+                    return Ok(None);
+                };
+                let hash = hash.to_string();
+                let found = lookups.answers(&memo_hash);
+                let stale = !proof.answers.contains(&found.digest);
+                if stale {
+                    refused("an include may now find another file");
+                }
+                let lookups = CcKeyedLookups {
+                    answers: found.digest,
+                    lookups,
+                    memo: memo_hash,
+                };
+                if stale {
+                    accepted = Some((lookups.memo, proof.answers));
                     return Ok(None);
                 }
                 if let (Some(derived), Some(key)) = (derived, memo_key.as_deref()) {
                     ctx.file_hasher
-                        .cc_preprocess_memo_set_shadowing(key, &memo_hash, &derived);
+                        .cc_preprocess_memo_set_shadowing(key, &lookups.memo, &derived);
                 }
-                memo_shadowing = Some((names, resolution, stamps));
-                Ok(Some((hash.to_string(), inputs)))
+                memo_shadowing = Some((names, resolution, stamps, lookups));
+                Ok(Some((hash, inputs)))
             })
             .transpose()?
             .flatten();
+        let destinations = || -> Result<_> {
+            let search = include_search()?;
+            Ok(search.destinations(&cc_absolute_sources(parsed, search.cwd())))
+        };
+        // From when a file the includes find now may have come too late for
+        // the read set.
+        let read_since = match &discovery {
+            CcKeyDiscovery::Captured(_) => ctx.file_hasher.invocation_start_ns(),
+            _ => Some(crate::cache_key::stamp_clock_ns()),
+        };
         // The read set comes back with the expansion, from the memo when it
         // answers and from the dependency capture otherwise. It is what makes
         // the shadowing resolution below possible.
@@ -9449,6 +11138,7 @@ impl CcCompiler {
                         prefix_maps: prefix_maps.clone(),
                         captured: true,
                         shadowing: None,
+                        lookups: None,
                     });
             }
             tracing::trace!(
@@ -9466,6 +11156,12 @@ impl CcCompiler {
                 trace_name
             );
             (memo_hash.to_string(), Some(satisfied))
+        } else if native_msvc {
+            let (CcKeyDiscovery::Deferrable, Some(memo_key)) = (discovery, memo_key) else {
+                anyhow::bail!("native MSVC requires compile-first dependency capture");
+            };
+            self.destinations.replace(Some(destinations()?));
+            return Ok(CcKeyOutcome::Deferred(CcDeferredKey { memo_key }));
         } else if let (CcKeyDiscovery::Deferrable, Some(memo_key)) = (&discovery, &memo_key)
             && cc_direct_key_eligible(parsed)
             && parsed
@@ -9483,11 +11179,13 @@ impl CcCompiler {
                 "[key:{}] preprocessed_memo=none deferred",
                 trace_name
             );
+            self.destinations.replace(Some(destinations()?));
             return Ok(CcKeyOutcome::Deferred(CcDeferredKey {
                 memo_key: memo_key.clone(),
             }));
         } else {
             let _trace = crate::phase_trace::phase("cc_preprocess");
+            self.destinations.replace(Some(destinations()?));
             let preprocessed =
                 preprocess_hash(parsed, &prefix_maps, ctx.file_hasher, memo_key.is_some())?;
             self.key_path_bound.set(preprocessed.path_bound);
@@ -9515,6 +11213,7 @@ impl CcCompiler {
                         prefix_maps: prefix_maps.clone(),
                         captured: false,
                         shadowing: None,
+                        lookups: None,
                     });
             }
             tracing::trace!(
@@ -9567,45 +11266,89 @@ impl CcCompiler {
         // fall back to enumerating the directories, which is what the capped
         // walk has always done.
         let trace_shadowing = crate::phase_trace::phase("cc_shadowing");
-        let (names, include_dir_digest, stamps, include_dir_mode) = match memo_shadowing {
-            Some((names, digest, stamps)) => (Some(names), digest, stamps, "resolved"),
-            None => {
-                let derived = read_inputs
-                    .as_deref()
-                    .map(|inputs| {
-                        cc_shadowing_names_reusing(key_parsed, inputs, ctx.file_hasher, None)
-                    })
-                    .transpose()?;
-                let names = derived.map(|(names, derivation)| {
-                    if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
-                        pending.shadowing = derivation;
-                    }
-                    names
-                });
-                let (digest, stamps, mode) = match &names {
-                    Some(names) => {
-                        let (digest, stamps) = digest_cc_resolution(
-                            parsed,
-                            order.as_ref(),
-                            names,
-                            Some(ctx.file_hasher),
-                        )?;
-                        (digest, stamps, "resolved")
-                    }
-                    None => (
-                        digest_cc_walked_resolution(parsed, order.as_ref())?,
-                        None,
-                        "walked",
-                    ),
-                };
-                (names, digest, stamps, mode)
-            }
-        };
+        let (names, include_dir_digest, stamps, include_dir_mode, keyed_lookups) =
+            match memo_shadowing {
+                Some((names, digest, stamps, lookups)) => {
+                    (Some(names), digest, stamps, "resolved", Some(lookups))
+                }
+                None => {
+                    let derived = read_inputs
+                        .as_deref()
+                        .map(|inputs| {
+                            cc_shadowing_names_reusing(
+                                key_parsed,
+                                &driver_dirs,
+                                inputs,
+                                ctx.file_hasher,
+                                None,
+                            )
+                        })
+                        .transpose()?;
+                    let names = derived.map(|(names, derivation)| {
+                        if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
+                            pending.shadowing = derivation;
+                        }
+                        names
+                    });
+                    let (digest, stamps, mode) = match &names {
+                        Some(names) => {
+                            let (digest, stamps) = digest_cc_resolution(
+                                parsed,
+                                order.as_ref(),
+                                names,
+                                Some(ctx.file_hasher),
+                            )?;
+                            (digest, stamps, "resolved")
+                        }
+                        None => (
+                            digest_cc_walked_resolution(parsed, order.as_ref())?,
+                            None,
+                            "walked",
+                        ),
+                    };
+                    (names, digest, stamps, mode, None)
+                }
+            };
+        drop(trace_shadowing);
         if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
             pending.preprocessed_hash.push('@');
             pending.preprocessed_hash.push_str(&include_dir_digest);
         }
-        drop(trace_shadowing);
+        let lookups = match (keyed_lookups, &names) {
+            (None, Some(names)) => {
+                let _trace = crate::phase_trace::phase("cc_include_lookups");
+                let search = include_search()?;
+                let sources = cc_absolute_sources(parsed, search.cwd());
+                let before = self.destinations.take();
+                let after = search.clone();
+                let complete = |found: &[(PathBuf, PathBuf)]| {
+                    match cc_arrivals(
+                        before.as_ref(),
+                        &after.destinations(&sources),
+                        &names.read_inputs,
+                        found,
+                        read_since,
+                    ) {
+                        CcArrivals::None => true,
+                        // MSVC has no preprocessor run to ask.
+                        CcArrivals::Found => {
+                            !native_msvc
+                                && cc_reads_again(parsed, &prefix_maps, ctx.file_hasher, &pp_hash)
+                        }
+                        CcArrivals::Replaced => false,
+                    }
+                };
+                Some(self.look_up_includes(
+                    search,
+                    &sources,
+                    names,
+                    accepted,
+                    ctx.file_hasher,
+                    complete,
+                )?)
+            }
+            (lookups, _) => lookups,
+        };
         self.pending_include_dir_digest
             .borrow_mut()
             .replace(PendingIncludeDirDigest {
@@ -9613,6 +11356,7 @@ impl CcCompiler {
                 names,
                 stamps,
                 order,
+                lookups,
             });
         hasher.update(b"include_dir_names:");
         hasher.update(include_dir_digest.as_bytes());
@@ -9662,6 +11406,60 @@ impl CcCompiler {
         Ok(CcKeyOutcome::Key(key))
     }
 
+    /// What the includes of a fresh read set find now, kept as the proof of
+    /// the memo being recorded. `complete` gets the files they find that were
+    /// not read, and says whether a compile now would read the same set.
+    /// `accepted` is what a memo this one may replace accepted.
+    fn look_up_includes(
+        &self,
+        search: lookups::IncludeSearch,
+        sources: &[PathBuf],
+        names: &CcShadowingNames,
+        accepted: Option<(String, Vec<String>)>,
+        file_hasher: &crate::cache_key::FileHasher<'_>,
+        complete: impl FnOnce(&[(PathBuf, PathBuf)]) -> bool,
+    ) -> Result<CcKeyedLookups> {
+        let lookups = lookups::IncludeLookups::new(
+            search,
+            names.include_operands(sources, file_hasher)?,
+            names.read_inputs.clone(),
+            &names.contents,
+        )?;
+        let mut pending = self.pending_preprocess_memo.borrow_mut();
+        let memo = pending
+            .as_ref()
+            .map(|pending| pending.preprocessed_hash.clone())
+            .unwrap_or_default();
+        let found = lookups.recorded(&memo);
+        if !complete(&found.unread) {
+            pending.take();
+            anyhow::bail!("cc: a header created during the build changes what an include finds");
+        }
+        if let Some(pending) = pending.as_mut() {
+            let accepted = accepted
+                .filter(|(recorded, _)| *recorded == memo)
+                .map(|(_, answers)| answers)
+                .unwrap_or_default();
+            // The compiler's own names are only known now, so every later
+            // lookup of this read set is refused, whatever the tree becomes.
+            let answers = match found.unsettled {
+                true => Vec::new(),
+                false => lookups::accept(&found.digest, &accepted),
+            };
+            let proof = lookups::Proof {
+                operands: lookups.operands().clone(),
+                contents: lookups::contents_digest(&names.contents),
+                answers,
+            };
+            pending.lookups = Some(proof.encode()?);
+        }
+        Ok(CcKeyedLookups {
+            lookups,
+            memo,
+            answers: found.digest,
+        })
+    }
+
     /// Compile first, capturing what the compiler read, for a unit whose key
     /// was deferred. The read set comes from the caller's own `-MD` depfile
     /// when there is one, else from a private one the compile is asked to
@@ -9692,7 +11490,15 @@ impl CcCompiler {
             .as_ref()
             .map(|dir| dir.path().join("inputs.d"))
             .filter(|path| path.to_str().is_some());
+        let private_path = if parsed.family == ToolFamily::Msvc
+            && !msvc::supports_capture(parsed, file_hasher).unwrap_or(false)
+        {
+            None
+        } else {
+            private_path
+        };
         let extra = match &private_path {
+            Some(path) if parsed.family == ToolFamily::Msvc => msvc::capture_args(path),
             Some(path) => vec![
                 "-MD".to_string(),
                 "-MF".to_string(),
@@ -9704,8 +11510,19 @@ impl CcCompiler {
         };
         let (result, path_bound) = self.execute_with_extra_args(parsed, extra, true)?;
         if result.exit_code != 0 {
+            if parsed.family == ToolFamily::Msvc && private_path.is_some() {
+                // Older toolsets or unusual build settings can reject the
+                // injected switch. Only report the original command's result.
+                return Ok((self.execute(parsed)?, None));
+            }
             return Ok((result, None));
         }
+        // The object need not spell the value: `sizeof` leaves its length.
+        let path_bound = path_bound || {
+            let prefix_maps = self.prefix_maps(parsed);
+            !cc_root_values(parsed, &prefix_maps).is_empty()
+                && cc_root_value_is_used(parsed, &prefix_maps)
+        };
         let depfile = match (caller_depfile, private_path) {
             (Some(path), _) => path,
             (None, Some(path)) => path,
@@ -9741,7 +11558,12 @@ impl CcCompiler {
             }
         };
         let cwd = parsed.invocation_env.cwd()?;
-        let mut paths = match parse_preprocess_dependencies(&raw, cwd) {
+        let dependencies = if parsed.family == ToolFamily::Msvc {
+            msvc::read_dependencies(&raw, &absolutize_path(cwd, &parsed.sources[0]))
+        } else {
+            parse_preprocess_dependencies(&raw, cwd)
+        };
+        let mut paths = match dependencies {
             Ok(paths) => paths,
             Err(error) => {
                 tracing::debug!("cc capture depfile unusable: {error:#}");
@@ -9756,31 +11578,29 @@ impl CcCompiler {
             .map(|source| absolutize_path(cwd, source))
             .collect();
         paths.extend(sources.iter().cloned());
-        let prefix_maps = cc_prefix_maps(parsed, &self.base_dirs);
+        if parsed.family == ToolFamily::Msvc && msvc::has_external_dependencies(&paths) {
+            return None;
+        }
+        let prefix_maps = self.prefix_maps(parsed);
         let mapped: Vec<(String, PathBuf)> = paths
             .into_iter()
             .map(|path| (cc_mapped_path(&path, &prefix_maps), path))
             .collect();
+        let mut scans = CcCaptureScans::default();
         let inputs = file_hasher.cc_preprocess_fingerprints_recording(
             &mapped,
             &cc_prefix_maps_key(&prefix_maps),
-            &|path| cc_mapped_content_hash(path, &prefix_maps),
+            |path| scans.mapped(path, &prefix_maps),
             &|path| sources.iter().any(|source| source == path),
         )?;
         file_hasher.forget_pending_memo(&|path| sources.iter().any(|source| source == path));
         // After the fingerprints: the scan is memoised by the content hash
         // they carry, so a header shared by every unit is read once.
-        if let Some(found) = file_hasher.cc_inputs_hide_assembler_input(
-            &inputs,
-            &|path| {
-                let bytes = fs::read(path).ok()?;
-                Some((
-                    blake3::hash(&bytes).to_hex().to_string(),
-                    cc_raw_assembler_hidden_input(&bytes),
-                ))
-            },
-            &|path| sources.iter().any(|source| source == path),
-        ) {
+        if let Some(found) =
+            file_hasher.cc_inputs_hide_assembler_input(&inputs, &|path| scans.scan(path), &|path| {
+                sources.iter().any(|source| source == path)
+            })
+        {
             let why = if found == crate::cache_key::CC_INPUT_CHANGED_WHILE_SCANNED {
                 found
             } else {
@@ -9814,7 +11634,7 @@ impl CcCompiler {
         crate::opcounts::record_compiler_run();
         let _trace = crate::phase_trace::phase("cc_compile");
         let mut command = parsed.invocation_env.command(&parsed.program)?;
-        let prefix_maps = cc_prefix_maps(parsed, &self.base_dirs);
+        let prefix_maps = self.prefix_maps(parsed);
         let mut appended = file_prefix_map_args(&prefix_maps);
         appended.extend(extra);
         let args = compose_cc_args(&parsed.rest, appended);
@@ -9825,7 +11645,9 @@ impl CcCompiler {
         // normalization (we already rewrite paths via -ffile-prefix-map); pinning
         // the date is the same stance. Opt out with
         // KACHE_CC_SOURCE_DATE_EPOCH=passthrough (#423).
-        if let Some(epoch) = effective_source_date_epoch_for(&parsed.invocation_env) {
+        if parsed.family != ToolFamily::Msvc
+            && let Some(epoch) = effective_source_date_epoch_for(&parsed.invocation_env)
+        {
             command.env("SOURCE_DATE_EPOCH", epoch);
         }
         let output = command
@@ -9888,7 +11710,7 @@ impl CcCompiler {
         Ok((
             CompileResult {
                 exit_code,
-                signaled: output.status.code().is_none(),
+                signal: crate::compile::exit_signal(&output.status),
                 stdout: String::from_utf8_lossy(&output.stdout).to_string(),
                 stderr: String::from_utf8_lossy(&output.stderr).to_string(),
                 pending_stderr: None,
@@ -10021,6 +11843,19 @@ fn discover_cc_link_sidecars(output: &Path) -> Vec<Artifact> {
     sidecars
 }
 
+/// A named expansion such as Firefox's self-hosting-preprocessed.pp is
+/// source text, even when its suffix normally identifies a dependency file.
+/// Keep the basename check on restore without exposing that suffix to the
+/// store or to older readers that choose a rewrite policy by extension.
+pub(crate) fn preprocess_store_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if classify_by_filename(name) == ArtifactKind::DepInfo {
+        let digest = blake3::hash(name.as_bytes());
+        format!("__kache_cc_{digest}.i").into()
+    } else {
+        name.into()
+    }
+}
+
 /// Discover a successful C/C++ compile's cacheable outputs while preserving
 /// the parsed role of `-MF` instead of trying to recover it from a filename.
 fn discover_cc_output_artifacts(parsed: &CcArgs) -> ArtifactSet {
@@ -10046,6 +11881,10 @@ fn discover_cc_output_artifacts(parsed: &CcArgs) -> ArtifactSet {
         .unwrap_or_default();
     let (kind, store_name) = match parsed.mode {
         CompileMode::Compile => (ArtifactKind::Object, CC_OBJECT_STORE_NAME.to_string()),
+        CompileMode::Preprocess => {
+            let name = preprocess_store_name(&object_name).into_owned();
+            (classify_by_filename(&name), name)
+        }
         _ => (classify_by_filename(&object_name), object_name),
     };
     let mut outputs = vec![Artifact {

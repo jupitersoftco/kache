@@ -504,6 +504,84 @@ fn runtime_fold_key(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// The native-link fold of one linked output under `NIX_LDFLAGS` (unset with
+/// `None`), every probe fixed.
+fn nix_ldflags_fold_key(args: &RustcArgs, nix_ldflags: Option<&str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"base-key");
+    fold_native_link_runtime_identity(
+        &mut hasher,
+        args,
+        GNU_RUSTC_VERSION,
+        true,
+        false,
+        |_| Ok(BTreeMap::from([("crt1.o".to_string(), "aaa".to_string())])),
+        |_, _| Ok("ld: GNU ld 2.46".to_string()),
+        |_| Ok(String::new()),
+        &KeyEnv::from_parts(nix_ldflags.map(|flags| ("NIX_LDFLAGS", flags)), None),
+    )
+    .unwrap();
+    hasher.finalize().to_hex().to_string()
+}
+
+#[test]
+fn a_nix_shells_link_flags_key_the_native_link() {
+    // A Nix shell's cc wrapper writes NIX_LDFLAGS' -rpath entries into the
+    // RUNPATH of whatever it links; a link keyed without them served a binary
+    // with another shell's (or no) library path.
+    let bin = parsed_linked_bin(None);
+    let unset = nix_ldflags_fold_key(&bin, None);
+    let shell = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/a-libcxx/lib"),
+    );
+    let other_rpath = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/b-libcxx/lib -L/nix/store/a-libcxx/lib"),
+    );
+    let other_dir = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/b-libcxx/lib"),
+    );
+    assert_ne!(
+        unset, shell,
+        "a link inside a nix shell must not share the bare link's key"
+    );
+    assert_ne!(
+        shell, other_rpath,
+        "another -rpath entry is another RUNPATH"
+    );
+    assert_ne!(
+        shell, other_dir,
+        "another library directory links other libraries"
+    );
+}
+
+#[test]
+fn nix_flags_preserve_order_and_unpaired_operands() {
+    let bin = parsed_linked_bin(None);
+    let key = |flags| nix_ldflags_fold_key(&bin, Some(flags));
+    assert_eq!(key(""), nix_ldflags_fold_key(&bin, None));
+    assert_ne!(key("-L/a -L/b"), key("-L/b -L/a"));
+    assert_ne!(key("-L/a -L"), key("-L/a"));
+    assert_ne!(key("-L/a -L/a"), key("-L/a"));
+}
+
+#[test]
+fn nix_ldflags_do_not_key_rlibs_or_cross_links() {
+    let rlib = parsed_crate_type("rlib", None);
+    assert_eq!(
+        nix_ldflags_fold_key(&rlib, Some("-rpath /nix/store/a/lib")),
+        nix_ldflags_fold_key(&rlib, None),
+        "an rlib is linked by nobody here; its key must stay shared with every host"
+    );
+    let cross = parsed_linked_bin(Some("aarch64-unknown-linux-gnu"));
+    assert_eq!(
+        nix_ldflags_fold_key(&cross, Some("-rpath /nix/store/a/lib")),
+        nix_ldflags_fold_key(&cross, None),
+    );
+}
+
 #[test]
 fn native_linux_linked_outputs_key_crt_object_hashes() {
     let args = parsed_linked_bin(None);
@@ -823,7 +901,9 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
                 ]))
             },
             |driver, rustc_version| {
-                let linker = native_linker_for(&args, rustc_version, driver, Some(&memo), &env)?;
+                let search = Default::default();
+                let memo = Some((memo.as_path(), &search));
+                let linker = native_linker_for(&args, rustc_version, driver, memo, &env)?;
                 hasher.hash(&linker)
             },
             |_| unreachable!("linux fold must not probe the macOS SDK"),
@@ -837,6 +917,620 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
     assert_eq!(key(), old);
     kache_fs::testutil::write_executable(&bin.join("ld.mold"), "mold 3.0.0");
     assert_ne!(key(), old, "an upgraded linker must re-key the link");
+}
+
+/// Two wrapper scripts that `-C linker` names answer `--version` and place
+/// the CRT objects as the compiler they wrap does, but link differently (one
+/// adds `-no-pie`, one asks for RELR relocations): their links key apart, by
+/// the wrappers' bytes. A link through the `cc` on PATH folds no driver
+/// bytes, so its key stays what it was.
+#[cfg(unix)]
+#[test]
+fn a_wrapper_named_by_linker_keys_its_links_by_its_own_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    for file in ["crt1.o", "crti.o", "libc.so"] {
+        std::fs::write(root.join("lib").join(file), file).unwrap();
+    }
+    let compiler = |extra: &str| {
+        format!(
+            r#"#!/bin/sh
+# {extra}
+case "$1" in
+    --version) echo "cc (GCC) 15.2.0" ;;
+    -print-search-dirs) printf 'libraries: =%s/lib\n' "$PWD" ;;
+    -print-file-name=*)
+        name=${{1#-print-file-name=}}
+        if [ -f "$PWD/lib/$name" ]; then printf '%s\n' "$PWD/lib/$name"; else printf '%s\n' "$name"; fi ;;
+esac
+"#
+        )
+    };
+    kache_fs::testutil::write_executable(&bin.join("cc"), compiler("the compiler"));
+    let no_pie = root.join("cc-no-pie");
+    let relr = root.join("cc-relr");
+    kache_fs::testutil::write_executable(&no_pie, compiler("adds -no-pie"));
+    kache_fs::testutil::write_executable(&relr, compiler("adds -Wl,-z,pack-relative-relocs"));
+    let env = InvocationEnv::from_parts(
+        [("PATH", bin.to_str().unwrap())],
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let memo = root.join("probes");
+    let hash = |path: &Path| -> Result<String> {
+        Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string())
+    };
+    let objects = |driver: &Path| {
+        native_linux_link_objects_for(&memo, driver, hash, &Default::default(), &env).unwrap()
+    };
+
+    assert_eq!(objects(&no_pie)["crt1.o"], objects(&relr)["crt1.o"]);
+    assert_ne!(
+        objects(&no_pie),
+        objects(&relr),
+        "two wrappers with one banner must not share a link key"
+    );
+    let through_cc = objects(&bin.join("cc"));
+    assert_eq!(
+        through_cc,
+        crate::native_link_key::probe_linux_crt_objects_memoized_for(
+            &memo,
+            &bin.join("cc"),
+            hash,
+            &Default::default(),
+            &env
+        )
+        .unwrap(),
+        "a link through the PATH's cc keeps its key"
+    );
+    let alias = root.join("gcc");
+    std::os::unix::fs::symlink(bin.join("cc"), &alias).unwrap();
+    assert_eq!(
+        objects(&alias),
+        through_cc,
+        "a symlink to the PATH's cc is that cc"
+    );
+}
+
+/// The SDK identity the macOS link tests start from.
+#[cfg(unix)]
+const MACOS_SDK_IDENTITY: &str = "15.0 (24A348)";
+
+/// A temporary root whose `bin`, the snapshot PATH, holds a `cc`. Nothing
+/// runs it: the key reads the drivers' bytes only.
+#[cfg(unix)]
+fn macos_link_fixture() -> (tempfile::TempDir, PathBuf, InvocationEnv) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    kache_fs::testutil::write_executable(
+        &bin.join("cc"),
+        "#!/bin/sh\necho 'Apple clang version 17.0.0'\n",
+    );
+    let env = InvocationEnv::from_parts(
+        [("PATH", bin.to_str().unwrap())],
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    (directory, root, env)
+}
+
+#[cfg(unix)]
+fn content_hash(path: &Path) -> Result<String> {
+    Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string())
+}
+
+/// What a native macOS link of a bin crate folds as its SDK identity, with
+/// `-C linker` naming `linker` when given.
+#[cfg(unix)]
+fn macos_link_identity(linker: Option<&str>, env: &InvocationEnv) -> Result<String> {
+    let mut argv = ["rustc", "--crate-name", "app", "--crate-type", "bin"]
+        .map(String::from)
+        .to_vec();
+    argv.push("src/main.rs".to_string());
+    if let Some(linker) = linker {
+        argv.push(format!("-Clinker={linker}"));
+    }
+    let args = RustcArgs::parse_for(&argv, env).unwrap();
+    native_macos_link_identity_for(MACOS_SDK_IDENTITY.to_string(), &args, content_hash, env)
+}
+
+/// The case in #1966: two wrappers that `-C linker` names answer `--version`
+/// as the `cc` they run does and differ only in what they pass it, one making
+/// clang run a linker that does not exist. Their links key apart from each
+/// other and from a link through `cc`, by the wrappers' bytes.
+#[cfg(unix)]
+#[test]
+fn a_wrapper_named_by_linker_keys_its_macos_links_by_its_own_bytes() {
+    let (_directory, root, env) = macos_link_fixture();
+    let bin = root.join("bin");
+    kache_fs::testutil::write_executable(
+        &bin.join("cc-bogus"),
+        "#!/bin/sh\nexec cc --ld-path=/nonexistent/ld \"$@\"\n",
+    );
+    kache_fs::testutil::write_executable(&bin.join("cc-plain"), "#!/bin/sh\nexec cc \"$@\"\n");
+
+    let bogus = macos_link_identity(Some("cc-bogus"), &env).unwrap();
+    let plain = macos_link_identity(Some("cc-plain"), &env).unwrap();
+    assert_eq!(
+        bogus,
+        format!(
+            "{MACOS_SDK_IDENTITY}\nlink_driver={}",
+            content_hash(&bin.join("cc-bogus")).unwrap()
+        ),
+        "the wrapper's bytes follow the SDK identity"
+    );
+    assert_ne!(
+        bogus, plain,
+        "two wrappers with one banner must not share a link key"
+    );
+    assert_ne!(
+        plain, MACOS_SDK_IDENTITY,
+        "a wrapper must not key as the cc it runs"
+    );
+}
+
+/// A link without `-C linker` runs the `cc` on PATH and folds the SDK
+/// identity alone, as it did before #1966, so no macOS link key changes.
+#[cfg(unix)]
+#[test]
+fn a_macos_link_through_the_path_cc_keeps_its_sdk_identity() {
+    let (_directory, _root, env) = macos_link_fixture();
+    assert_eq!(macos_link_identity(None, &env).unwrap(), MACOS_SDK_IDENTITY);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_the_path_cc_keeps_the_macos_sdk_identity() {
+    let (_directory, root, env) = macos_link_fixture();
+    let alias = root.join("clang");
+    std::os::unix::fs::symlink(root.join("bin").join("cc"), &alias).unwrap();
+    assert_eq!(
+        macos_link_identity(Some(alias.to_str().unwrap()), &env).unwrap(),
+        MACOS_SDK_IDENTITY,
+        "a symlink to the PATH's cc is that cc"
+    );
+}
+
+/// A driver the key cannot read passes the link through: a path that names
+/// no file, or a name the client's PATH does not hold.
+#[cfg(unix)]
+#[test]
+fn a_macos_link_through_a_missing_driver_is_not_keyed() {
+    let (_directory, root, env) = macos_link_fixture();
+    let missing = root.join("cc-missing");
+    let error = macos_link_identity(Some(missing.to_str().unwrap()), &env).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("hashing the native macOS link driver"),
+        "{error:#}"
+    );
+    let error = macos_link_identity(Some("cc-missing"), &env).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no cc/linker driver"),
+        "{error:#}"
+    );
+}
+
+/// Like cargo-zigbuild's: the glibc version is in the script, and every one
+/// of them answers `--version` with the same line.
+#[cfg(unix)]
+fn zigcc_wrapper(glibc: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+[ "$1" = --version ] && {{ echo "clang version 21.1.0"; exit; }}
+exec cargo-zigbuild zig cc -- -target aarch64-linux-gnu.{glibc} "$@"
+"#
+    )
+}
+
+#[cfg(unix)]
+struct CrossLink {
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    env: InvocationEnv,
+}
+
+#[cfg(unix)]
+impl CrossLink {
+    /// A client whose PATH holds `cc` and nothing else.
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let link = Self {
+            env: InvocationEnv::from_parts(
+                [("PATH", root.join("bin").to_str().unwrap())],
+                Some(root.clone()),
+                None,
+                root.clone(),
+            ),
+            _directory: directory,
+            root,
+        };
+        link.write("bin/cc", "#!/bin/sh\n");
+        link
+    }
+
+    fn write(&self, name: &str, content: &str) -> String {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        kache_fs::testutil::write_executable(&path, content);
+        path.to_str().unwrap().to_string()
+    }
+
+    /// What the driver adds to the key, `None` when it adds nothing.
+    fn fold(
+        &self,
+        args: &[&str],
+        rustc_version: &str,
+        running_on: (bool, bool),
+    ) -> Result<Option<blake3::Hash>> {
+        let argv = ["rustc", "--crate-name", "probe", "src/lib.rs"].iter();
+        let argv: Vec<_> = argv.chain(args).map(|arg| arg.to_string()).collect();
+        let mut hasher = blake3::Hasher::new();
+        fold_cross_link_driver_for(
+            &mut hasher,
+            &RustcArgs::parse(&argv).unwrap(),
+            rustc_version,
+            running_on.0,
+            running_on.1,
+            |path| Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string()),
+            &self.env,
+        )?;
+        let folded = hasher.finalize();
+        Ok((folded != blake3::Hasher::new().finalize()).then_some(folded))
+    }
+
+    /// A program for `aarch64-unknown-linux-gnu` linked through `linker`.
+    fn cross(&self, linker: &str) -> Result<Option<blake3::Hash>> {
+        let linker = format!("-Clinker={linker}");
+        self.fold(
+            &[
+                "--crate-type=bin",
+                "--target=aarch64-unknown-linux-gnu",
+                &linker,
+            ],
+            GNU_RUSTC_VERSION,
+            (true, false),
+        )
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cross_link_keys_its_driver_by_name_and_bytes() {
+    let link = CrossLink::new();
+    let old = link.write("home/zigcc.sh", &zigcc_wrapper("2.17"));
+    let new = link.write("other/zigcc.sh", &zigcc_wrapper("2.28"));
+    let old_key = link.cross(&old).unwrap();
+    assert!(old_key.is_some());
+    assert_ne!(
+        old_key,
+        link.cross(&new).unwrap(),
+        "two wrappers with one banner must not share a link key"
+    );
+
+    let moved = link.write("elsewhere/zigcc.sh", &zigcc_wrapper("2.17"));
+    assert_eq!(
+        old_key,
+        link.cross(&moved).unwrap(),
+        "the driver's directory must stay out of the key"
+    );
+
+    let clang = link.write("bin/aarch64-linux-android21-clang", "one clang");
+    link.write("bin/aarch64-linux-android24-clang", "one clang");
+    assert_ne!(
+        link.cross(&clang).unwrap(),
+        link.cross("aarch64-linux-android24-clang").unwrap(),
+        "a driver can take its target from its own name"
+    );
+
+    let mut aliases = Vec::new();
+    for name in ["aarch64-linux-android21-cc", "aarch64-linux-android24-cc"] {
+        std::os::unix::fs::symlink(link.root.join("bin/cc"), link.root.join("bin").join(name))
+            .unwrap();
+        aliases.push(link.cross(name).unwrap());
+    }
+    assert!(
+        aliases[0].is_some(),
+        "a symlink to cc has a name of its own"
+    );
+    assert_ne!(aliases[0], aliases[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_a_native_identity_or_the_path_cc_describes_fold_no_cross_driver() {
+    let link = CrossLink::new();
+    let driver = format!("-Clinker={}", link.write("cc-wrapper", "wrapper"));
+    let driver = driver.as_str();
+    let bin = "--crate-type=bin";
+    let cross = "--target=aarch64-unknown-linux-gnu";
+    let host = "--target=x86_64-unknown-linux-gnu";
+    let gnu = GNU_RUSTC_VERSION;
+    let darwin = DARWIN_RUSTC_VERSION;
+    let (linux, macos, other) = ((true, false), (false, true), (false, false));
+    for (case, args, rustc, running_on, folds) in [
+        ("another target", vec![bin, cross, driver], gnu, linux, true),
+        (
+            "another target on macOS",
+            vec![bin, cross, driver],
+            darwin,
+            macos,
+            true,
+        ),
+        (
+            "a test program",
+            vec!["--test", cross, driver],
+            gnu,
+            linux,
+            true,
+        ),
+        (
+            "a cdylib",
+            vec!["--crate-type=cdylib", cross, driver],
+            gnu,
+            linux,
+            true,
+        ),
+        (
+            "a host without a native identity",
+            vec![bin, driver],
+            gnu,
+            other,
+            true,
+        ),
+        (
+            "a rustc for another system",
+            vec![bin, driver],
+            darwin,
+            linux,
+            true,
+        ),
+        (
+            "a rustc for another system on macOS",
+            vec![bin, driver],
+            gnu,
+            macos,
+            true,
+        ),
+        ("native Linux", vec![bin, driver], gnu, linux, false),
+        (
+            "native Linux by name",
+            vec![bin, host, driver],
+            gnu,
+            linux,
+            false,
+        ),
+        ("native macOS", vec![bin, driver], darwin, macos, false),
+        ("no -C linker", vec![bin, cross], gnu, linux, false),
+        (
+            "the cc on PATH",
+            vec![bin, cross, "-Clinker=cc"],
+            gnu,
+            linux,
+            false,
+        ),
+        (
+            "rustc's own linker",
+            vec![bin, cross, "-Clinker=rust-lld"],
+            gnu,
+            linux,
+            false,
+        ),
+        (
+            "an rlib",
+            vec!["--crate-type=rlib", cross, driver],
+            gnu,
+            linux,
+            false,
+        ),
+        (
+            "a check",
+            vec![bin, cross, driver, "--emit=metadata"],
+            gnu,
+            linux,
+            false,
+        ),
+    ] {
+        let folded = link.fold(&args, rustc, running_on).unwrap();
+        assert_eq!(folded.is_some(), folds, "{case}");
+    }
+}
+
+/// A shim's bytes are kache's: they would hide a changed compiler and change
+/// with every kache release.
+#[cfg(unix)]
+#[test]
+fn a_cross_link_keys_the_compiler_behind_a_kache_shim() {
+    let mut link = CrossLink::new();
+    let real = link.write("bin/aarch64-linux-gnu-gcc", "one gcc");
+    let without_shims = link.cross("aarch64-linux-gnu-gcc").unwrap();
+    assert!(without_shims.is_some());
+
+    let kache = link.write("install/kache", "kache");
+    let shims = link.root.join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    kache_shims::farm::write_marker(&shims).unwrap();
+    for name in ["aarch64-linux-gnu-gcc", "cc"] {
+        std::os::unix::fs::symlink(&kache, shims.join(name)).unwrap();
+    }
+    let bin = link.root.join("bin");
+    let cc = bin.join("cc");
+    link.env
+        .set("PATH", std::env::join_paths([&shims, &bin]).unwrap());
+    let through_shim = || link.cross("aarch64-linux-gnu-gcc").unwrap();
+    assert_eq!(through_shim(), without_shims);
+    assert_eq!(link.cross(&real).unwrap(), without_shims);
+    assert_eq!(link.cross(cc.to_str().unwrap()).unwrap(), None);
+
+    // By its path, in a marked folder of copies and an unmarked one of links.
+    let copy = link.write("copies/aarch64-linux-gnu-gcc", "kache");
+    kache_shims::farm::write_marker(&link.root.join("copies")).unwrap();
+    let old_farm = link.root.join("old-farm");
+    std::fs::create_dir(&old_farm).unwrap();
+    let old = old_farm.join("aarch64-linux-gnu-gcc");
+    std::os::unix::fs::symlink(&kache, &old).unwrap();
+    for shim in [copy.as_str(), old.to_str().unwrap()] {
+        assert_eq!(link.cross(shim).unwrap(), without_shims, "{shim}");
+    }
+    let cc_shim = shims.join("cc");
+    assert_eq!(link.cross(cc_shim.to_str().unwrap()).unwrap(), None);
+
+    link.write("install/kache", "the next kache release");
+    assert_eq!(through_shim(), without_shims);
+    link.write("bin/aarch64-linux-gnu-gcc", "another gcc");
+    assert_ne!(through_shim(), without_shims);
+}
+
+/// Windows starts `bin/gcc.exe` for `bin/gcc`, even next to a file `gcc`.
+#[cfg(unix)]
+#[test]
+fn a_driver_path_without_its_extension_names_the_file_that_runs() {
+    let link = CrossLink::new();
+    let bare = link.write("mingw/gcc", "a script");
+    let exe = link.write("mingw/gcc.exe", "the compiler");
+    let only_exe = link.write("mingw/ld.exe", "the linker");
+    let started = |linker: &str, extensions: &[&str]| {
+        let path = started_link_driver(linker, &link.env, extensions).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    assert_eq!(started(&bare, &[".exe"]), exe);
+    assert_eq!(started(&exe, &[".exe"]), exe);
+    assert_eq!(started(&bare, &[]), bare);
+    assert_eq!(started("mingw/ld", &[".exe"]), only_exe);
+    let missing = link.root.join("mingw/missing");
+    let missing = missing.to_str().unwrap();
+    assert_eq!(started(missing, &[".exe"]), missing);
+}
+
+/// The link would fail too, so passing it through costs nothing.
+#[cfg(unix)]
+#[test]
+fn a_cross_link_through_a_missing_driver_is_not_keyed() {
+    let link = CrossLink::new();
+    let missing = link.root.join("missing");
+    let error = link.cross(missing.to_str().unwrap()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("hashing the link driver"),
+        "{error:#}"
+    );
+}
+
+/// The whole key: `compute_key_into` hands a link for another target through
+/// [`fold_cross_link_driver_for`]. Naming the PATH's `cc` keeps the key of a
+/// link without `-C linker`.
+#[cfg(unix)]
+#[test]
+fn a_program_for_another_target_keys_the_glibc_version_in_its_wrapper() {
+    let _lock = key_test_lock();
+    let link = CrossLink::new();
+    let source = link.write("main.rs", "fn main() {}");
+    let old = link.write("old/zigcc.sh", &zigcc_wrapper("2.17"));
+    let new = link.write("new/zigcc.sh", &zigcc_wrapper("2.28"));
+    let invocation = client_invocation(&link.root, &[]);
+    let fh = FileHasher::new_for(&invocation);
+    let pn = PathNormalizer::empty();
+    let key = |linker: Option<&str>| {
+        let mut argv: Vec<String> = ["rustc", "--crate-name", "app", &source]
+            .map(str::to_string)
+            .to_vec();
+        argv.push("--crate-type=bin".to_string());
+        argv.push("--target=riscv64gc-unknown-linux-gnu".to_string());
+        argv.extend(linker.map(|linker| format!("-Clinker={linker}")));
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(&parsed, &fh, &pn, &KeyEnv::default()).unwrap()
+    };
+    assert_ne!(
+        key(Some(&old)),
+        key(Some(&new)),
+        "a build for one glibc version must not restore the other's program"
+    );
+    assert_eq!(key(Some("cc")), key(None));
+}
+
+/// A native identity keys the driver's bytes alone, so the whole key shows
+/// whether a link for the host folds the cross driver's name as well.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_for_the_host_does_not_key_its_drivers_name() {
+    let _lock = key_test_lock();
+    let link = CrossLink::new();
+    let source = link.write("main.rs", "fn main() {}");
+    let invocation = client_invocation(&link.root, &[]);
+    let fh = FileHasher::new_for(&invocation);
+    let pn = PathNormalizer::empty();
+    let key = |name: &str| {
+        let linker = link.write(name, "#!/bin/sh\nexec cc \"$@\"\n");
+        let argv: Vec<String> = ["rustc", "--crate-name", "app", &source, "--crate-type=bin"]
+            .into_iter()
+            .map(str::to_string)
+            .chain([format!("-Clinker={linker}")])
+            .collect();
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(&parsed, &fh, &pn, &KeyEnv::default()).unwrap()
+    };
+    assert_eq!(key("one-cc"), key("another-cc"));
+}
+
+/// The whole key on a Mac, with the real SDK: `compute_key_into` hands the
+/// SDK identity through `native_macos_link_identity_for`, so the #1966
+/// wrapper keys apart from a link through `cc` and from another wrapper,
+/// and naming the PATH's `cc` keys as a link without `-C linker` does.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_bin_keys_a_linker_wrapper_by_its_bytes() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("main.rs");
+    std::fs::write(&source, b"fn main() {}").unwrap();
+    let bogus = dir.path().join("cc-bogus");
+    let plain = dir.path().join("cc-plain");
+    kache_fs::testutil::write_executable(
+        &bogus,
+        "#!/bin/sh\nexec cc --ld-path=/nonexistent/ld \"$@\"\n",
+    );
+    kache_fs::testutil::write_executable(&plain, "#!/bin/sh\nexec cc \"$@\"\n");
+    let invocation = client_invocation(dir.path(), &[]);
+    let fh = FileHasher::new_for(&invocation);
+    let pn = PathNormalizer::empty();
+    let key = |linker: Option<&str>| {
+        let mut argv = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "app".to_string(),
+            source.to_string_lossy().to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+        ];
+        argv.extend(linker.map(|linker| format!("-Clinker={linker}")));
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(&parsed, &fh, &pn, &KeyEnv::default()).unwrap()
+    };
+    let through_cc = key(None);
+    assert_eq!(
+        key(Some("cc")),
+        through_cc,
+        "naming the PATH's cc keeps the key"
+    );
+    let bogus = key(Some(bogus.to_str().unwrap()));
+    assert_ne!(
+        bogus, through_cc,
+        "a wrapper must not key as the cc it runs"
+    );
+    assert_ne!(
+        bogus,
+        key(Some(plain.to_str().unwrap())),
+        "two wrappers with one banner must not share a link key"
+    );
 }
 
 #[test]
@@ -1043,6 +1737,65 @@ fn native_windows_msvc_ignores_unrelated_generic_cc_identity() {
         Some("actual generic linker".into())
     });
     assert_ne!(generic.finalize(), fold("anything"));
+}
+
+/// Run `f` under a subscriber that records every level, and return its
+/// result with the log text.
+fn with_key_trace<R>(f: impl FnOnce() -> R) -> (R, String) {
+    // While the capture is the only live dispatcher, tracing registers a
+    // callsite against the default of whichever thread reaches it first. A
+    // parallel test thread with no subscriber then caches it as disabled,
+    // and the capture loses its events. A second dispatcher, kept for the
+    // whole run, makes registration ask every dispatcher, this one included.
+    static PEER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    PEER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || Capture(std::sync::Arc::clone(&writer)))
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    (result, log)
+}
+
+/// The key trace shows the linker banner a linked output folds, and no
+/// banner for a native MSVC link, which does not fold it.
+#[test]
+fn generic_linker_identity_is_traced_as_folded() {
+    let bin = parsed_crate_type("bin", None);
+    let banner = "Apple clang version 17.0.0 (clang-1700.0.13.5)";
+    let trace = |native_windows_msvc: bool| {
+        with_key_trace(|| {
+            fold_generic_linker_identity(
+                &mut blake3::Hasher::new(),
+                &bin,
+                native_windows_msvc,
+                |_| Some(banner.to_string()),
+            )
+        })
+        .1
+    };
+    let log = trace(false);
+    assert!(
+        log.contains(&format!("[key:probe] linker={banner}")),
+        "{log}"
+    );
+    let log = trace(true);
+    assert!(!log.contains("linker="), "{log}");
 }
 
 /// The probe gets the linker `-C linker` names, the MSVC architecture and
@@ -1726,7 +2479,11 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     std::fs::create_dir_all(first_res.parent().unwrap()).unwrap();
     std::fs::write(&first_res, windows_test_resource(b"resource v1")).unwrap();
     std::fs::write(&second_res, windows_test_resource(b"other")).unwrap();
-    let key = |files: &[&Path], extra: Option<&str>| -> Result<String> {
+    let res = |path: &Path| WindowsLinkInput::Resource(path.to_path_buf());
+    let key = |files: &[WindowsLinkInput], extra: Option<&str>| -> Result<String> {
+        let manifest = files
+            .iter()
+            .any(|file| matches!(file, WindowsLinkInput::Manifest(_)));
         let mut argv = vec![
             "rustc".into(),
             "--crate-type=bin".into(),
@@ -1734,11 +2491,15 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
             "-lstatic=example".into(),
             "-Clink-arg=/LIBPATH:C:/sdk-libs".into(),
         ];
-        argv.extend(
-            files
-                .iter()
-                .map(|path| format!("-Clink-arg={}", path.display())),
-        );
+        if manifest {
+            argv.push("-Clink-arg=/MANIFEST:EMBED".into());
+        }
+        argv.extend(files.iter().map(|file| match file {
+            WindowsLinkInput::Resource(path) => format!("-Clink-arg={}", path.display()),
+            WindowsLinkInput::Manifest(path) => {
+                format!("-Clink-arg=/MANIFESTINPUT:{}", path.display())
+            }
+        }));
         argv.extend(extra.map(|argument| format!("-Clink-args={argument}")));
         let args = RustcArgs::parse_for(&argv, &invocation).unwrap();
         let mut hasher = blake3::Hasher::new();
@@ -1759,13 +2520,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
                     search_dirs.linker,
                     [PathBuf::from("native-libs"), PathBuf::from("C:/sdk-libs")]
                 );
-                assert_eq!(
-                    search_dirs.files,
-                    files
-                        .iter()
-                        .map(|path| WindowsLinkInput::Resource(path.to_path_buf()))
-                        .collect::<Vec<_>>()
-                );
+                assert_eq!(search_dirs.files, files);
                 Ok(crate::native_link_key::WindowsMsvcIdentity {
                     linker: "LINK 14".into(),
                     compiler: "cl".into(),
@@ -1774,7 +2529,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
                     ucrt: "10".into(),
                     architecture: architecture.into(),
                     wrapper: None,
-                    manifest_tool: None,
+                    manifest_tool: manifest.then(|| (PathBuf::from("mt.exe"), "mt 10".into())),
                     libraries: BTreeMap::new(),
                 })
             },
@@ -1782,7 +2537,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
         )?;
         Ok(hasher.finalize().to_hex().to_string())
     };
-    let files = [first_arg.as_path(), second_arg.as_path()];
+    let files = [res(&first_arg), res(&second_arg)];
     let first = key(&files, None).unwrap();
     assert_eq!(
         key(&files, None).unwrap(),
@@ -1806,7 +2561,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     );
     std::fs::write(&second_res, windows_test_resource(b"other")).unwrap();
     assert_ne!(
-        key(&[second_arg.as_path(), first_arg.as_path()], None).unwrap(),
+        key(&[res(&second_arg), res(&first_arg)], None).unwrap(),
         first,
         "argument order reaches the key"
     );
@@ -1826,15 +2581,52 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     std::fs::create_dir_all(moved_res.parent().unwrap()).unwrap();
     std::fs::copy(&first_res, &moved_res).unwrap();
     assert_eq!(
-        key(&[moved_arg.as_path(), second_arg.as_path()], None).unwrap(),
+        key(&[res(&moved_arg), res(&second_arg)], None).unwrap(),
         first,
         "a resource keys by its bytes, not its directory"
     );
     std::fs::write(&moved_res, windows_test_resource(b"resource v3")).unwrap();
     assert_ne!(
-        key(&[moved_arg.as_path(), second_arg.as_path()], None).unwrap(),
+        key(&[res(&moved_arg), res(&second_arg)], None).unwrap(),
         first,
         "the moved resource's bytes still reach the key"
+    );
+    // A manifest named alone keys the same way, so a build script's
+    // `/MANIFESTINPUT:<package dir>/app.xml` keys alike in another checkout.
+    let manifest_arg = |checkout: &str| {
+        if cfg!(windows) {
+            dir.path().join(checkout).join("app.xml")
+        } else {
+            PathBuf::from(format!("C:/{checkout}/app.xml"))
+        }
+    };
+    let (manifest, moved_manifest) = (manifest_arg("a"), manifest_arg("b"));
+    for path in [&manifest, &moved_manifest] {
+        let path = file_hasher.resolve_path(path).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, windows_test_manifest("app")).unwrap();
+    }
+    let with_manifest = |path: &Path| {
+        [
+            res(&first_arg),
+            WindowsLinkInput::Manifest(path.to_path_buf()),
+        ]
+    };
+    let manifest_key = key(&with_manifest(&manifest), None).unwrap();
+    assert_eq!(
+        key(&with_manifest(&moved_manifest), None).unwrap(),
+        manifest_key,
+        "a manifest keys by its bytes, not its directory"
+    );
+    std::fs::write(
+        file_hasher.resolve_path(&moved_manifest).unwrap(),
+        windows_test_manifest("edited"),
+    )
+    .unwrap();
+    assert_ne!(
+        key(&with_manifest(&moved_manifest), None).unwrap(),
+        manifest_key,
+        "the moved manifest's bytes still reach the key"
     );
     for argument in [
         "C:/extra.obj",
@@ -1861,6 +2653,50 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
         key(&files, None).is_err(),
         "a directory cannot become a resource input"
     );
+}
+
+/// The generic codegen fields fold a Windows link input named alone as its
+/// constant where its path is never read for the output: a native MSVC link
+/// keys its bytes instead, and a compile that runs no linker reads no link
+/// argument. Everything else keeps its spelling.
+#[test]
+fn codegen_link_argument_folds_inputs_only_where_their_path_is_unread() {
+    let manifest = r"/MANIFESTINPUT:C:\w\a\app.xml";
+    let moved = r"-manifestinput:C:\w\b\app.xml";
+    let resource = r"C:\w\target\debug\build\app-1\out\resource.res";
+    for (native_windows_msvc, links) in [(true, true), (false, false)] {
+        for value in [manifest, moved] {
+            assert_eq!(
+                codegen_link_argument("link-arg", value, native_windows_msvc, links),
+                WINDOWS_MANIFEST_ARGUMENT,
+                "{value} msvc={native_windows_msvc} links={links}"
+            );
+        }
+        assert_eq!(
+            codegen_link_argument("link-arg", resource, native_windows_msvc, links),
+            WINDOWS_RESOURCE_ARGUMENT
+        );
+    }
+    // Another linker, or a link kache does not model, keeps the path.
+    for value in [manifest, resource] {
+        assert_eq!(codegen_link_argument("link-arg", value, false, true), value);
+    }
+    for (key, value) in [
+        ("link-arg", "/MANIFESTINPUT:app.xml"),
+        ("link-arg", "/MANIFEST:EMBED"),
+        ("link-args", manifest),
+        ("link-arg", r"/DEF:C:\w\exports.def"),
+        ("link-arg", r"C:\w\extra.obj"),
+        ("profile-use", r"C:\w\app.profdata"),
+    ] {
+        for (native_windows_msvc, links) in [(true, true), (false, false)] {
+            assert_eq!(
+                codegen_link_argument(key, value, native_windows_msvc, links),
+                value,
+                "{key}={value}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1975,9 +2811,10 @@ async fn file_hash_prefetch_requests_only_eligible_files_and_reuses_the_reply() 
     let root = directory.path().canonicalize().unwrap();
     let large = root.join("large.rlib");
     let small = root.join("small.rs");
-    let bytes = vec![b'l'; 65_537];
+    // The daemon starts prefetching at exactly 64 KiB.
+    let bytes = vec![b'l'; 65_536];
     std::fs::write(&large, &bytes).unwrap();
-    std::fs::write(&small, b"small").unwrap();
+    std::fs::write(&small, vec![b's'; 65_535]).unwrap();
     let fingerprint = FileFingerprint::from_path(&large).unwrap();
     let expected_request = HashFileRequest {
         path: fingerprint.path.clone(),
@@ -1985,6 +2822,7 @@ async fn file_hash_prefetch_requests_only_eligible_files_and_reuses_the_reply() 
         mtime_ns: fingerprint.mtime_ns,
         ctime_ns: fingerprint.ctime_ns,
         inode: fingerprint.inode,
+        refs_id: fingerprint.refs_id,
     };
     let expected = blake3::hash(&bytes).to_hex().to_string();
     let reply = Response::ok_hash_results(vec![HashFileResult {
@@ -1993,6 +2831,7 @@ async fn file_hash_prefetch_requests_only_eligible_files_and_reuses_the_reply() 
         mtime_ns: fingerprint.mtime_ns,
         ctime_ns: fingerprint.ctime_ns,
         inode: fingerprint.inode,
+        refs_id: fingerprint.refs_id,
         hash: Some(expected.clone()),
         cache_hit: true,
         bytes_hashed: 0,
@@ -2109,7 +2948,7 @@ fn weak_windows_inputs_read_fresh_without_hash_or_stamp_memos() {
         assert!(!input.stamp_settled());
         assert!(
             hasher
-                .memo_input_is_unchanged(&input, &|_| vec![path.clone()], &|_| None,)
+                .memo_input_is_unchanged(&input, std::slice::from_ref(&path), &|_| None)
                 .is_none()
         );
         assert!(hasher.hash_static_lib(&path).is_ok());
@@ -2136,6 +2975,7 @@ fn runtime_warmup_reply(
         mtime_ns: request.mtime_ns,
         ctime_ns: request.ctime_ns,
         inode: request.inode,
+        refs_id: request.refs_id,
         cache_hit: hash.is_some(),
         hash,
         bytes_hashed: 0,
@@ -2420,6 +3260,7 @@ fn native_runtime_warmup_admission_requires_strong_settled_fingerprints() {
         mtime_ns: 1_234_567_007,
         ctime_ns: 1_234_567_007,
         inode: 5,
+        refs_id: None,
     };
     assert!(native_runtime_fingerprints_can_warm(
         std::slice::from_ref(&file),
@@ -6330,9 +7171,13 @@ fn an_out_dir_suffix_keeps_a_parent_component_that_stays_inside() {
     );
     assert_eq!(suffix("/o/x/../../y.rs", "/o"), None);
     assert_eq!(
-        suffix("/o/x\\y/../../z.rs", "/o"),
-        None,
-        "on Unix `x\\y` is one level, so this leaves `/o`"
+        suffix("/o/x\\y/../../z.rs", "/o").as_deref(),
+        if cfg!(windows) {
+            Some("/x\\y/../../z.rs")
+        } else {
+            None
+        },
+        "on Unix `x\\y` is one level, so this leaves `/o`; on Windows it is two"
     );
     assert_eq!(
         suffix("/o/x\\..\\..\\y.rs", "/o"),
@@ -6415,6 +7260,7 @@ fn workspace_test_roots() -> WorkspaceRoots {
         out_dir: Some(PathBuf::from("/w/target/debug/build/kt-1/out")),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     }
 }
 
@@ -6655,53 +7501,75 @@ fn a_flight_waiter_digests_the_tree_again() {
 }
 
 /// Checkouts of one workspace share a unit's discovery flight. A checkout
-/// whose tree differs from the owner's cannot use the owner's record, and
-/// must not keep the flight through its own compile: every other checkout
-/// would then wait for that compile too, one checkout at a time. A checkout
-/// with the owner's tree still waits for the owner and uses its record.
+/// whose tree differs from the owner's cannot use the owner's record: it
+/// neither waits for the owner's whole compile nor takes the flight, but
+/// keys without it once the short grace for a small unit has passed. When
+/// the owner releases within the grace, the other tree takes the flight,
+/// finds the owner's record unusable and releases it rather than keeping it
+/// through its own compile. A checkout with the owner's tree still waits for
+/// the owner and uses its record.
 #[test]
-fn a_waiter_that_cannot_use_the_owners_record_releases_the_flight() {
+fn a_checkout_on_another_tree_keys_without_waiting_for_the_owner() {
     let _lock = key_test_lock();
     if get_rustc_version(Path::new("rustc")).is_err() {
         return;
     }
-    let base = tempfile::tempdir().unwrap();
-    let db = base.path().join("index.db");
-    let flights = base.path().join("cache");
-    let checkout = |name: &str, source: &str| {
-        let (root, args) = workspace_invocation(base.path(), name, "kt");
-        write_file(&root.join("kt/src/lib.rs"), source);
-        let manifest = root.join("kt");
-        let env = client_invocation(
-            &root,
-            &[
-                ("CARGO_MANIFEST_DIR", Some(manifest.as_os_str())),
-                ("OUT_DIR", None),
-            ],
-        );
-        let args = reparse_for_client(&args, &env);
-        (root, env, args)
-    };
-    let hasher = |env: &InvocationEnv| {
-        FileHasher::persistent(&db)
-            .with_invocation_env(env)
-            .with_input_predictions(true)
-            .with_prediction_flights(Some(flights.clone()))
-    };
-    let resolve = |args: &RustcArgs, hasher: &FileHasher<'_>| {
-        set_defer_discovery(true);
-        set_compile_while_keying(true);
-        let mut outputs = KeyOutputs::default();
-        let result = resolve_key_inputs(args, hasher, "kt", &KeyEnv::default(), &mut outputs);
-        set_compile_while_keying(false);
-        set_defer_discovery(false);
-        (result, outputs)
-    };
+    another_tree_joins_the_flight(false);
+    another_tree_joins_the_flight(true);
+}
+
+/// Checkout `base/<name>` of a workspace with the member `kt`, its
+/// `lib.rs` holding `source`, and the member's invocation there. The kache
+/// cache, with the discovery flights, is `base/cache`.
+fn kt_checkout(base: &Path, name: &str, source: &str) -> (PathBuf, InvocationEnv, RustcArgs) {
+    let (root, args) = workspace_invocation(base, name, "kt");
+    write_file(&root.join("kt/src/lib.rs"), source);
+    let manifest = root.join("kt");
+    let cache = base.join("cache");
+    let env = client_invocation(
+        &root,
+        &[
+            ("CARGO_MANIFEST_DIR", Some(manifest.as_os_str())),
+            ("OUT_DIR", None),
+            ("KACHE_CACHE_DIR", Some(cache.as_os_str())),
+        ],
+    );
+    let args = reparse_for_client(&args, &env);
+    (root, env, args)
+}
+
+/// A hasher for a [`kt_checkout`] under `base` that predicts inputs and
+/// shares the checkouts' discovery flights and index.
+fn flight_hasher<'a>(base: &Path, env: &'a InvocationEnv) -> FileHasher<'a> {
+    FileHasher::persistent(&base.join("index.db"))
+        .with_invocation_env(env)
+        .with_input_predictions(true)
+        .with_prediction_flights(Some(base.join("cache")))
+}
+
+/// Keys `kt` as a unit that compiles before keying does: a holder of the
+/// discovery flight leaves the discovery to its compile.
+fn resolve_compiling_first(
+    args: &RustcArgs,
+    hasher: &FileHasher<'_>,
+) -> (Result<Option<DepInfo>>, KeyOutputs) {
+    set_defer_discovery(true);
+    set_compile_while_keying(true);
+    let mut outputs = KeyOutputs::default();
+    let result = resolve_key_inputs(args, hasher, "kt", &KeyEnv::default(), &mut outputs);
+    set_compile_while_keying(false);
+    set_defer_discovery(false);
+    (result, outputs)
+}
+
+fn another_tree_joins_the_flight(release_within_grace: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
 
     // The first checkout owns the flight and compiles before keying.
-    let (root, env, args) = checkout("a", "pub fn value() -> u32 { 1 }\n");
-    let owner = hasher(&env);
-    let (deferred, outputs) = resolve(&args, &owner);
+    let (root, env, args) = kt_checkout(base, "a", "pub fn value() -> u32 { 1 }\n");
+    let owner = flight_hasher(base, &env);
+    let (deferred, outputs) = resolve_compiling_first(&args, &owner);
     assert!(deferred.unwrap_err().is::<DeferredDiscovery>());
     // What its compile records, under its own tree.
     let tree = outputs
@@ -6717,15 +7585,18 @@ fn a_waiter_that_cannot_use_the_owners_record_releases_the_flight() {
     };
     let record = workspace_portable_prediction(&closure, &roots, Some(&tree)).unwrap();
 
+    let released = std::sync::atomic::AtomicBool::new(false);
     let (waiting, observed) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let wait = |name: &'static str, source: &'static str| {
             let waiting = waiting.clone();
+            let released = &released;
             scope.spawn(move || {
-                let (root, env, args) = checkout(name, source);
-                let hasher = hasher(&env);
+                let (root, env, args) = kt_checkout(base, name, source);
+                let hasher = flight_hasher(base, &env);
                 crate::scheduler::observe_next_discovery_wait_for_test(waiting);
-                let (result, outputs) = resolve(&args, &hasher);
+                let (result, outputs) = resolve_compiling_first(&args, &hasher);
+                let before_release = !released.load(std::sync::atomic::Ordering::SeqCst);
                 let deferred = result
                     .as_ref()
                     .is_err_and(|error| error.is::<DeferredDiscovery>());
@@ -6736,31 +7607,54 @@ fn a_waiter_that_cannot_use_the_owners_record_releases_the_flight() {
                     outputs.used_prediction,
                     deferred,
                     held,
+                    before_release,
                 )
             })
         };
         let other_tree = wait("b", "pub fn value() -> u32 { 2 }\n");
-        let same_tree = wait("c", "pub fn value() -> u32 { 1 }\n");
+        // Within the grace, the owner releases as soon as the other tree
+        // waits: a second checkout's set-up could outlast the grace.
+        let same_tree = (!release_within_grace).then(|| wait("c", "pub fn value() -> u32 { 1 }\n"));
         // Publish only after each waiter has found no usable record and
         // failed its first lock attempt. Starting a thread proves neither.
-        let both_waiting = observed
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .and_then(|()| observed.recv_timeout(std::time::Duration::from_secs(30)));
+        let waiters = if release_within_grace { 1 } else { 2 };
+        let all_waiting = (0..waiters)
+            .try_for_each(|_| observed.recv_timeout(std::time::Duration::from_secs(30)));
+        // Another tree's wait ends after the grace. Bounded here: a waiter
+        // that kept waiting would sit until the owner releases.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !release_within_grace
+            && !other_tree.is_finished()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         owner.record_portable_prediction(&identity, Some("kt"), &record);
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(owner.take_discovery_flight());
         // Release before asserting so a failed handshake cannot leave the
         // scoped workers blocked behind the owner's lock during unwinding.
-        both_waiting.expect("both checkouts must observe the held discovery flight");
+        all_waiting.expect("each checkout must observe the held discovery flight");
 
-        let (_, inputs, predicted, deferred, held) = other_tree.join().unwrap();
+        let (_, inputs, predicted, deferred, held, before_release) = other_tree.join().unwrap();
+        assert_eq!(
+            before_release, !release_within_grace,
+            "another tree does not wait for the owner's whole compile, \
+             and takes the flight when the owner releases within the grace"
+        );
         assert!(
             !deferred && !held,
-            "another tree keys without the flight instead of compiling under it"
+            "another tree keys without the flight instead of compiling under it \
+             (released within the grace: {release_within_grace})"
         );
         assert!(!predicted);
         assert!(inputs.is_some(), "the pre-pass found the closure");
 
-        let (root, inputs, predicted, deferred, held) = same_tree.join().unwrap();
+        let Some(same_tree) = same_tree else {
+            return;
+        };
+        let (root, inputs, predicted, deferred, held, before_release) = same_tree.join().unwrap();
+        assert!(!before_release, "the owner's tree waits for the owner");
         assert!(!deferred);
         assert!(predicted, "the owner's tree uses the owner's record");
         assert!(held, "and keeps the flight until it publishes");
@@ -6768,6 +7662,143 @@ fn a_waiter_that_cannot_use_the_owners_record_releases_the_flight() {
             inputs.map(|inputs| inputs.source_files),
             Some(vec![root.join("kt/src/lib.rs")])
         );
+    });
+}
+
+/// A [`kt_checkout`] of a workspace past the guard's entry budget, as its
+/// first unit to walk the tree leaves it, with its walked workspace root.
+fn checkout_past_the_guard_budget(
+    base: &Path,
+    name: &str,
+    source: &str,
+) -> (PathBuf, InvocationEnv, RustcArgs) {
+    let (_, env, args) = kt_checkout(base, name, source);
+    let vars: Vec<_> = env.vars_os().collect();
+    let walked = env
+        .resolve(&workspace_roots(&args, &vars).unwrap().root)
+        .unwrap();
+    write_marker(&oversized_tree_marker(
+        &crate::config::probe_memo_dir_for(&env).unwrap(),
+        &walked,
+        &[],
+        CRATE_TREE_MAX_ENTRIES,
+    ));
+    (walked, env, args)
+}
+
+/// A workspace unit without a tree guard notes its workspace root alone
+/// beside a discovery flight: another checkout is another tree, and the
+/// same checkout is not. A guarded unit notes its guard, and any other unit
+/// without one notes nothing.
+#[test]
+fn an_unguarded_workspace_unit_notes_its_workspace_root() {
+    let _lock = key_test_lock();
+    let base = tempfile::tempdir().unwrap();
+    let note = |args: &RustcArgs, hasher: &FileHasher<'_>| {
+        let mut guard = None;
+        let prediction = predicted_key_inputs(args, hasher, &mut guard);
+        assert_eq!(prediction, Err(Rejection::NotEligible));
+        assert!(guard.is_none(), "no guard past the budget");
+        discovery_flight_note(args, hasher, None, &prediction).expect("a workspace root to note")
+    };
+    let (walked, env, args) = checkout_past_the_guard_budget(base.path(), "a", "");
+    let hasher = flight_hasher(base.path(), &env);
+    let a = note(&args, &hasher);
+    assert_eq!(a, format!("\n{}", walked.to_string_lossy()));
+    let guard = TreeGuard::stamping("d", &walked);
+    assert_eq!(
+        discovery_flight_note(&args, &hasher, Some(&guard), &Err(Rejection::NotEligible)),
+        Some(guard.flight_note()),
+        "a guard notes itself"
+    );
+    assert_eq!(
+        discovery_flight_note(&args, &hasher, None, &Err(Rejection::NoRecord)),
+        None,
+        "a unit that needs no guard notes nothing"
+    );
+
+    let (_, env_b, args_b) = checkout_past_the_guard_budget(base.path(), "b", "");
+    let b = note(&args_b, &flight_hasher(base.path(), &env_b));
+    assert!(
+        crate::scheduler::is_another_tree(&a, &b),
+        "another checkout"
+    );
+    let again = note(&args, &flight_hasher(base.path(), &env));
+    assert!(
+        !crate::scheduler::is_another_tree(&a, &again),
+        "the same checkout"
+    );
+}
+
+/// Checkouts of a workspace without a tree guard share a unit's discovery
+/// flight, though its holder publishes nothing they can use. A unit in
+/// another checkout keys without the flight once the grace has passed,
+/// instead of waiting through the holder's whole compile. A unit in the
+/// holder's checkout still waits, for the entry the holder stores, then keys
+/// without the flight.
+#[test]
+fn an_unguarded_checkout_waits_only_for_its_own_checkout() {
+    let _lock = key_test_lock();
+    if get_rustc_version(Path::new("rustc")).is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+
+    // The first checkout owns the flight and compiles before keying.
+    let (_, env, args) = checkout_past_the_guard_budget(base, "a", "pub fn one() {}\n");
+    let owner = flight_hasher(base, &env);
+    let (deferred, _) = resolve_compiling_first(&args, &owner);
+    assert!(deferred.unwrap_err().is::<DeferredDiscovery>());
+
+    let released = std::sync::atomic::AtomicBool::new(false);
+    let (waiting, observed) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (finished, completion) = std::sync::mpsc::channel();
+        let wait = |env: InvocationEnv, args: RustcArgs, other: bool| {
+            let waiting = waiting.clone();
+            let finished = finished.clone();
+            let released = &released;
+            scope.spawn(move || {
+                let hasher = flight_hasher(base, &env);
+                crate::scheduler::observe_next_discovery_wait_for_test(waiting);
+                let (result, _) = resolve_compiling_first(&args, &hasher);
+                let before_release = !released.load(std::sync::atomic::Ordering::SeqCst);
+                let held = hasher.take_discovery_flight().is_some();
+                if other {
+                    let _ = finished.send(());
+                }
+                (result.ok().flatten(), held, before_release)
+            })
+        };
+        let (_, other_env, other_args) =
+            checkout_past_the_guard_budget(base, "b", "pub fn one() {}\n");
+        let other_checkout = wait(other_env, other_args, true);
+        let same_checkout = wait(env.clone(), args.clone(), false);
+        let all_waiting =
+            (0..2).try_for_each(|_| observed.recv_timeout(std::time::Duration::from_secs(30)));
+        // Bounded here: a waiter that kept waiting would sit until the owner
+        // releases.
+        let completed = completion.recv_timeout(std::time::Duration::from_secs(30));
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(owner.take_discovery_flight());
+        // Release before asserting so a failed handshake cannot leave the
+        // scoped workers blocked behind the owner's lock during unwinding.
+        all_waiting.expect("each checkout must observe the held discovery flight");
+
+        completed.expect("the other checkout should finish while the owner holds the flight");
+        let (inputs, held, before_release) = other_checkout.join().unwrap();
+        assert!(
+            before_release,
+            "another checkout does not wait for the owner's whole compile"
+        );
+        assert!(!held, "and keys without the flight");
+        assert!(inputs.is_some(), "the pre-pass found the closure");
+
+        let (inputs, held, before_release) = same_checkout.join().unwrap();
+        assert!(!before_release, "the owner's checkout waits for the owner");
+        assert!(!held, "and keys without the flight it cannot use");
+        assert!(inputs.is_some(), "the pre-pass found the closure");
     });
 }
 
@@ -6878,7 +7909,7 @@ fn a_build_script_compile_leaves_out_the_whole_target_directory() {
 }
 
 #[test]
-fn a_linker_or_search_path_in_the_checkout_does_not_split_the_identity() {
+fn a_linker_link_argument_or_search_path_in_the_checkout_does_not_split_the_identity() {
     let dir = tempfile::tempdir().unwrap();
     let identity = |name: &str, extra: &[String]| {
         let (root, mut args) = workspace_invocation(dir.path(), name, "kt");
@@ -6896,6 +7927,14 @@ fn a_linker_or_search_path_in_the_checkout_does_not_split_the_identity() {
     assert_eq!(identity("a", &linker), identity("b", &linker));
     let joined = strings(&["-Clinker=ROOT/build/cargo-linker"]);
     assert_eq!(identity("a", &joined), identity("b", &joined));
+    let manifest = strings(&["-C", "link-arg=/MANIFESTINPUT:ROOT/kt/app.xml"]);
+    assert_eq!(identity("a", &manifest), identity("b", &manifest));
+    let other = strings(&["-C", "link-arg=/MANIFESTINPUT:ROOT/kt/other.xml"]);
+    assert_ne!(
+        identity("a", &manifest),
+        identity("a", &other),
+        "another manifest"
+    );
     let search = strings(&["-L", "native=ROOT/lib"]);
     assert_ne!(
         identity("a", &search),
@@ -7071,6 +8110,50 @@ fn only_linker_paths_under_the_root_are_made_neutral() {
 }
 
 #[test]
+fn link_argument_paths_under_the_root_are_made_neutral() {
+    let roots = workspace_test_roots();
+    let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+    let some = |arg: &str| Some(arg.to_string());
+    assert_eq!(
+        workspace_neutral_link_args(
+            &args(&[
+                "-C",
+                "link-arg=/MANIFESTINPUT:/w/app/app.xml",
+                "-Clink-arg=/private/w/app.res",
+                "--codegen=link-arg=-Wl,-rpath,/w/lib",
+                "--codegen",
+                "link-arg=-Wl,--version-script=/w/v.map",
+            ]),
+            &roots
+        ),
+        vec![
+            None,
+            some("link-arg=/MANIFESTINPUT:kache-workspace:/app/app.xml"),
+            some("-Clink-arg=kache-workspace:/app.res"),
+            some("--codegen=link-arg=-Wl,-rpath,kache-workspace:/lib"),
+            None,
+            some("link-arg=-Wl,--version-script=kache-workspace:/v.map"),
+        ]
+    );
+    let kept = args(&[
+        "-C",
+        "link-arg=/MANIFESTINPUT:/w2/app.xml",
+        "-C",
+        "link-arg=/w/../outside.res",
+        "-C",
+        "link-args=/MANIFESTINPUT:/w/app.xml",
+        "-C",
+        "profile-use=/w/merged.profdata",
+        "link-arg=/w/app.res",
+    ]);
+    assert!(
+        workspace_neutral_link_args(&kept, &roots)
+            .iter()
+            .all(Option::is_none)
+    );
+}
+
+#[test]
 fn a_workspace_identity_is_the_same_in_every_checkout_and_per_unit() {
     let dir = tempfile::tempdir().unwrap();
     let identity = |name: &str, crate_name: &str| {
@@ -7208,6 +8291,15 @@ fn a_relative_source_must_stay_in_the_workspace() {
         None,
         "a Windows walk that leaves, which a `/` split alone would miss"
     );
+    // rustc on Windows spells an include in a module's subdirectory with
+    // both separators. There `\` separates, so it stays inside; on Unix
+    // `kt\src\media\..` is one name and the walk leaves.
+    let mixed = "kt\\src\\media\\../../../assets/a.txt";
+    assert_eq!(
+        source(mixed, &roots),
+        if cfg!(windows) { kept(mixed) } else { None },
+        "a walk read the way this system reads it"
+    );
     roots.cwd = "/kt".to_string();
     assert_eq!(source("../assets/a.txt", &roots), kept("../assets/a.txt"));
     assert_eq!(source("../../outside.txt", &roots), None);
@@ -7288,6 +8380,7 @@ fn the_guard_sees_only_the_files_its_walk_reaches() {
         out_dir: Some(out.clone()),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let covers = |sources: &[PathBuf]| guard_covers(sources, &roots);
     let relative = PathBuf::from;
@@ -7428,6 +8521,7 @@ fn the_workspace_guard_covers_everything_but_target_and_git() {
         out_dir: Some(root.join("target/debug/build/kt-1/out")),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = || workspace_tree_digest(&roots, &hasher).unwrap();
@@ -7483,6 +8577,7 @@ fn a_cargo_build_dir_in_the_workspace_counts_by_its_tag() {
         out_dir: Some(out.clone()),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = |budget| workspace_tree_digest_within(&roots, &hasher, budget);
@@ -7586,6 +8681,99 @@ fn guard_exclude_leaves_named_directories_out_of_the_workspace_guard() {
     );
 }
 
+/// A left-out directory made, replaced or renamed while a unit compiles
+/// leaves the guard held, though its parent's own times move; any other
+/// change still moves it.
+#[test]
+fn a_guard_holds_while_only_left_out_directories_come_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, args) = workspace_invocation(dir.path(), "w", "kt");
+    write_file(&root.join("kt/src/lib.rs"), "pub fn a() {}\n");
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_exclude = [\"test-results\", \"report\"]\n",
+    );
+    let roots = workspace_roots_in(&args, &manifest_vars(&root.join("kt")), &root).unwrap();
+    let hasher = FileHasher::new();
+    let held_across = |change: &dyn Fn()| {
+        let taken = tree_guard_of(&hasher, || workspace_tree_digest(&roots, &hasher)).unwrap();
+        change();
+        taken.held()
+    };
+    let made = |path: &str| std::fs::create_dir_all(root.join(path)).unwrap();
+    // A coarse directory clock could leave a change in the same tick as the
+    // one before it.
+    let aged = |path: &str| {
+        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(root.join(path), old).unwrap();
+    };
+    let came_and_went = |path: &str| {
+        write_file(&root.join(path), "");
+        std::fs::remove_file(root.join(path)).unwrap();
+    };
+
+    aged("");
+    assert!(held_across(&|| made("test-results")), "made at the root");
+    aged("kt");
+    assert!(
+        held_across(&|| made("kt/test-results/run")),
+        "made below it"
+    );
+    assert!(
+        held_across(&|| made("test-results/again")),
+        "made inside one"
+    );
+    // Keep the original outside the workspace until after the check. Deleting
+    // it first can recycle its inode within the same creation-time tick.
+    aged("kt");
+    if cfg!(unix) || root.metadata().unwrap().created().is_ok() {
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            held_across(&|| {
+                std::fs::rename(root.join("kt/test-results"), dir.path().join("previous")).unwrap();
+                made("kt/test-results");
+            }),
+            "remade"
+        );
+    }
+    let renamed = || std::fs::rename(root.join("test-results"), root.join("report")).unwrap();
+    assert!(held_across(&renamed), "renamed");
+
+    #[cfg(unix)]
+    {
+        made("kt/empty");
+        let old = dir.path().join("old-parent");
+        assert!(!held_across(&|| {
+            std::fs::rename(root.join("kt/empty"), &old).unwrap();
+            made("kt/empty/report");
+        }));
+    }
+
+    assert!(!held_across(&|| made("kt/assets")), "a new directory");
+    assert!(
+        !held_across(&|| std::fs::remove_dir(root.join("kt/assets")).unwrap()),
+        "a removed directory"
+    );
+    assert!(
+        !held_across(&|| write_file(&root.join("kt/src/lib.rs"), "pub fn bb() {}\n")),
+        "a rewritten source"
+    );
+    aged("");
+    assert!(
+        !held_across(&|| came_and_went("gone.txt")),
+        "a name that came and went"
+    );
+    aged("kt");
+    assert!(
+        !held_across(&|| {
+            made("kt/test-results/more");
+            came_and_went("kt/gone.txt");
+        }),
+        "a write inside a left-out directory excuses nothing"
+    );
+}
+
 /// The guard leaves out the target directory and `.git` at the workspace
 /// root only. Entries with those names deeper in the tree still count, in
 /// the digest and in the stat walk behind the guard.
@@ -7608,6 +8796,7 @@ fn a_skipped_path_leaves_out_only_itself_not_its_name_elsewhere() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     for nested in ["assets/target/b.txt", "vendor/.git/index"] {
@@ -7645,6 +8834,7 @@ fn a_closure_reading_a_guard_excluded_directory_keeps_no_guard() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let sources = |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
     let lib = sources(&["kt/src/lib.rs"]);
@@ -7695,6 +8885,96 @@ fn guard_exclude_accepts_only_plain_directory_names() {
     assert!(workspace_guard_excluded(dir.path()).is_empty());
 }
 
+/// A workspace past the guard's entry budget gets no guard, and
+/// `[workspace] guard_max_entries` sets the budget.
+#[test]
+fn guard_max_entries_sets_the_workspace_guard_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, args) = workspace_invocation(dir.path(), "w", "kt");
+    for module in 0..8 {
+        write_file(&root.join(format!("kt/src/m{module}.rs")), "");
+    }
+    let roots = || workspace_roots_in(&args, &manifest_vars(&root.join("kt")), &root).unwrap();
+    let hasher = FileHasher::new();
+    assert_eq!(roots().guard_max_entries, CRATE_TREE_MAX_ENTRIES);
+    assert!(workspace_tree_digest(&roots(), &hasher).is_some());
+
+    // Twelve entries: `Cargo.toml`, `.kache.toml`, `kt`, `kt/src` and the
+    // eight modules. The target directory is left out.
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_max_entries = 11\n",
+    );
+    assert_eq!(roots().guard_max_entries, 11);
+    assert!(
+        workspace_tree_digest(&roots(), &hasher).is_none(),
+        "one entry past the budget"
+    );
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_max_entries = 12\n",
+    );
+    assert_eq!(roots().guard_max_entries, 12);
+    assert!(workspace_tree_digest(&roots(), &hasher).is_some());
+}
+
+/// `guard_max_entries` is used only when it is a positive whole number;
+/// anything else leaves the default. It does not depend on `guard_exclude`
+/// being valid, nor the other way round.
+#[test]
+fn guard_max_entries_accepts_only_a_positive_whole_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = |config: &str| {
+        std::fs::write(dir.path().join(".kache.toml"), config).unwrap();
+        workspace_guard_max_entries(
+            dir.path(),
+            workspace_guard_settings(dir.path()).guard_max_entries,
+        )
+    };
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = 1\nguard_max_entries = 37\n"),
+        37
+    );
+    assert!(workspace_guard_excluded(dir.path()).is_empty());
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = ['build']\nguard_max_entries = 42\n"),
+        42
+    );
+    assert_eq!(workspace_guard_excluded(dir.path()), ["build"]);
+    assert_eq!(budget("[workspace]\nguard_max_entries = 50000\n"), 50_000);
+    assert_eq!(budget("[workspace]\nguard_max_entries = 1\n"), 1);
+    for config in [
+        "[workspace]\nguard_max_entries = 0\n",
+        "[workspace]\nguard_max_entries = -1\n",
+        "[workspace]\nguard_max_entries = 1.5\n",
+        "[workspace]\nguard_max_entries = \"50000\"\n",
+        "[workspace]\nguard_exclude = [\"node_modules\"]\n",
+        "guard_max_entries = 50000\n",
+        "workspace = 50000\n",
+        "[workspace\n",
+        "",
+    ] {
+        assert_eq!(budget(config), CRATE_TREE_MAX_ENTRIES, "{config}");
+    }
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = [\"web/node_modules\"]\nguard_max_entries = 50000\n"),
+        50_000
+    );
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = [\"node_modules\"]\nguard_max_entries = \"many\"\n"),
+        CRATE_TREE_MAX_ENTRIES
+    );
+    assert_eq!(workspace_guard_excluded(dir.path()), ["node_modules"]);
+    std::fs::remove_file(dir.path().join(".kache.toml")).unwrap();
+    assert_eq!(
+        workspace_guard_max_entries(
+            dir.path(),
+            workspace_guard_settings(dir.path()).guard_max_entries
+        ),
+        CRATE_TREE_MAX_ENTRIES
+    );
+}
+
 #[test]
 fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
@@ -7717,6 +8997,7 @@ fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
         out_dir: Some(root.join("target/debug/build/foo-1/out")),
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = |roots: &WorkspaceRoots| workspace_tree_digest(roots, &hasher).unwrap();
@@ -7793,6 +9074,7 @@ fn a_vendored_guard_moves_with_a_file_at_the_top_of_an_ancestor() {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     // Old times, so a name added beside the package moves them on any clock.
     let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
@@ -7837,6 +9119,7 @@ fn vendored_workspace(root: &Path) -> WorkspaceRoots {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     }
 }
 
@@ -7949,6 +9232,7 @@ fn a_vendored_guard_counts_an_unreadable_ancestor_file_as_unreadable() {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let readable = workspace_tree_digest(&roots, &hasher).unwrap();
@@ -8058,6 +9342,7 @@ fn the_workspace_guard_gives_up_past_its_entry_budget() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     // Three files; `target` is skipped before it is counted.
@@ -8253,6 +9538,48 @@ fn a_relocated_record_is_checked_against_this_out_dir_and_guard() {
     assert_eq!(check("tree-2", "/u/out"), Err(Rejection::TreeChanged));
 }
 
+/// `env_deps` as an input prediction holds them.
+fn recorded_env_deps(env_deps: &[(String, Option<String>)]) -> Vec<(String, Option<String>)> {
+    InputPrediction::from_dep_info(
+        &DepInfo {
+            source_files: vec![],
+            env_deps: env_deps.to_vec(),
+        },
+        None,
+    )
+    .env_deps
+}
+
+#[test]
+fn a_prediction_returns_the_current_env_values_only_when_they_match() {
+    let env_deps = vec![
+        ("ABSENT".to_string(), None),
+        ("VALUE".to_string(), Some("hello".to_string())),
+    ];
+    let record = InputPrediction {
+        schema: PREDICTION_SCHEMA,
+        sources: vec![],
+        env_deps: recorded_env_deps(&env_deps),
+        tree: None,
+    };
+    let check = |absent: Option<&str>, value: Option<&str>| {
+        validate_prediction(
+            &record,
+            |_| None,
+            |_| false,
+            |var| match var {
+                "ABSENT" => absent.map(Into::into),
+                _ => value.map(Into::into),
+            },
+        )
+        .map(|dep_info| dep_info.env_deps)
+    };
+    assert_eq!(check(None, Some("hello")), Ok(env_deps));
+    assert_eq!(check(None, Some("other")), Err(Rejection::EnvChanged));
+    assert_eq!(check(None, None), Err(Rejection::EnvChanged));
+    assert_eq!(check(Some(""), Some("hello")), Err(Rejection::EnvChanged));
+}
+
 #[test]
 fn portable_predictions_preserve_absent_and_empty_env_values() {
     let roots = portable_roots_for_test();
@@ -8274,29 +9601,40 @@ fn portable_predictions_preserve_absent_and_empty_env_values() {
         resolved.env_deps[0].1, resolved.env_deps[1].1,
         "a relocated record keeps ABSENT apart from EMPTY"
     );
-    assert_eq!(resolved.env_deps, dep_info.env_deps);
+    assert!(!serialized.contains("hello"));
+    assert_eq!(resolved.env_deps, recorded_env_deps(&dep_info.env_deps));
 }
 
 #[test]
 fn mentions_root_finds_raw_canonical_and_escaped_spellings() {
     let raw = Path::new("/t/target");
     let canonical = Path::new("/private/t/target");
-    assert!(mentions_root(b"// built in /t/target/debug\n", &[raw]));
+    assert!(mentions_root(b"// built in /t/target/debug\n", &[raw], &[]));
     assert!(
         mentions_root(
             b"x /private/t/target/y",
-            &[Path::new("/nowhere"), canonical]
+            &[Path::new("/nowhere"), canonical],
+            &[]
         ),
         "any root"
     );
-    assert!(!mentions_root(b"pub fn generated() {}", &[raw, canonical]));
+    assert!(!mentions_root(
+        b"pub fn generated() {}",
+        &[raw, canonical],
+        &[]
+    ));
     let windows = Path::new("C:\\t\\target");
-    assert!(mentions_root(b"C:\\t\\target\\x", &[windows]), "as-is");
+    assert!(mentions_root(b"C:\\t\\target\\x", &[windows], &[]), "as-is");
     assert!(
-        mentions_root(b"\"C:\\\\t\\\\target\\\\x.rs\"", &[windows]),
+        mentions_root(b"\"C:\\\\t\\\\target\\\\x.rs\"", &[windows], &[]),
         "escaped in a string literal"
     );
-    assert!(!mentions_root(b"C:/t/target", &[windows]));
+    assert!(!mentions_root(b"C:/t/target", &[windows], &[]));
+    let short = ["CHECKO~1".to_string()];
+    for text in ["C:/w/CHECKO~1/target", r"C:\\w\\CHECKO~1\\target"] {
+        assert!(mentions_root(text.as_bytes(), &[windows], &short), "{text}");
+        assert!(!mentions_root(text.as_bytes(), &[windows], &[]), "{text}");
+    }
 }
 
 #[test]
@@ -8323,6 +9661,10 @@ fn an_out_dir_is_relocatable_only_when_no_file_names_the_target() {
         assert!(!out_dir_spells_no_root(&out, &roots), "a symlink's text");
         std::fs::remove_file(link).unwrap();
     }
+    let nested = "// C:/w/CHECKO~1/target\npub fn h() {}\n";
+    std::fs::write(out.join("nested/more.rs"), nested).unwrap();
+    let short = ["CHECKO~1".to_string()];
+    assert!(!out_dir_spells_none_of(&out, &roots, &short), "an 8.3 name");
     assert!(out_dir_spells_no_root(&out, &roots));
     assert!(
         !out_dir_spells_no_root(&dir.path().join("absent"), &roots),
@@ -8564,7 +9906,7 @@ fn an_out_dir_naming_only_the_canonical_target_is_not_relocated() {
     assert!(relocatable_record_in(&args, &dep_info, Some("tree"), vars()).is_some());
 
     let content = format!("// {}\n", real.display());
-    assert!(!mentions_root(content.as_bytes(), &[&target]));
+    assert!(!mentions_root(content.as_bytes(), &[&target], &[]));
     std::fs::write(out.join("gen.rs"), content).unwrap();
     assert_eq!(
         relocatable_record_in(&args, &dep_info, Some("tree"), vars()),
@@ -10022,9 +11364,10 @@ fn cache_key_ignores_linker_path() {
 }
 
 #[test]
-fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
-    // Only a native MSVC link keys a lone `.res` link-arg by its bytes; a
-    // unit that does not link there still keys the path as spelled.
+fn a_resource_path_does_not_key_a_unit_that_runs_no_linker() {
+    // rustc reads no link argument for an rlib, so a lone `.res` link-arg
+    // folds as a constant there. A link that is not native MSVC keeps the
+    // spelling (codegen_link_argument_folds_inputs_only_where_their_path_is_unread).
     let _lock = key_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("lib.rs");
@@ -10047,10 +11390,104 @@ fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
         )
         .unwrap()
     };
-    assert_ne!(
+    assert_eq!(
         key(r"C:\one\resource.res"),
         key(r"C:\two\resource.res"),
-        "off a native MSVC link the resource path stays in the key"
+        "a unit that runs no linker keys no resource path"
+    );
+}
+
+/// `cargo check --tests` and `cargo clippy --all-targets` compile a test
+/// target with `--test --emit=dep-info,metadata`: rustc runs no linker, so a
+/// build script's `/MANIFESTINPUT:<package dir>/app.xml` keys nothing of the
+/// checkout and two checkouts share the check's entry. A link that is not a
+/// native MSVC link keeps the spelling (a native one keys the manifest's
+/// bytes, see windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone).
+#[test]
+fn a_manifest_input_does_not_key_a_check_of_a_test_target() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let key = |checkout: &str, unit: &str, emit: &str, with_manifest: bool| {
+        let workspace = dir.path().join(checkout);
+        let src = workspace.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let source = src.join("lib.rs");
+        std::fs::write(&source, b"pub fn hello() {}").unwrap();
+        // Only a Windows-spelled path names a manifest (windows_absolute_path).
+        let manifest = if cfg!(windows) {
+            workspace.join("app.xml").display().to_string()
+        } else {
+            format!(r"C:\{checkout}\app.xml")
+        };
+        let mut argv = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "mylib".to_string(),
+            source.to_string_lossy().to_string(),
+            format!("--emit={emit}"),
+        ];
+        argv.extend(unit.split_ascii_whitespace().map(str::to_owned));
+        if with_manifest {
+            argv.push(format!("-Clink-arg=/MANIFESTINPUT:{manifest}"));
+        }
+        let invocation = client_invocation(&workspace, &[]);
+        // Clear the source so no real `--emit=dep-info` pre-pass runs: the
+        // fold under test reads only the argv (see key_of_flags).
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(
+            &parsed,
+            &FileHasher::new().with_invocation_env(&invocation),
+            &PathNormalizer::from_invocation(Some(&workspace), &invocation),
+            &KeyEnv::from_invocation(&invocation),
+        )
+        .unwrap()
+    };
+    let check = "dep-info,metadata";
+    assert_eq!(
+        key("checkout-a", "--test", check, true),
+        key("checkout-b", "--test", check, true),
+        "a check of a test target keys no manifest path"
+    );
+    // rustc links a comma-joined crate type that names a linked kind, and a
+    // unit without `--crate-type` (a bin by default). Neither is a native
+    // MSVC link to kache on any host, so the spelling stays in the key.
+    for unit in ["--crate-type=lib,cdylib", ""] {
+        assert_eq!(
+            key("checkout-a", unit, "dep-info,link", false),
+            key("checkout-b", unit, "dep-info,link", false),
+            "{unit:?}: the two checkouts key a link alike without the manifest"
+        );
+        assert_ne!(
+            key("checkout-a", unit, "dep-info,link", true),
+            key("checkout-b", unit, "dep-info,link", true),
+            "{unit:?}: a link keeps the manifest's spelling"
+        );
+    }
+    // On a Windows host this link is a native MSVC link.
+    if cfg!(windows) {
+        return;
+    }
+    // --test builds an executable even when Cargo names a library crate.
+    let harness = "--test --crate-type=lib";
+    assert_eq!(
+        key("checkout-a", harness, check, true),
+        key("checkout-b", harness, check, true)
+    );
+    assert_ne!(
+        key("checkout-a", harness, "dep-info,link", true),
+        key("checkout-b", harness, "dep-info,link", true)
+    );
+    let (bin, link) = ("--crate-type=bin", "dep-info,link");
+    assert_eq!(
+        key("checkout-a", bin, link, false),
+        key("checkout-b", bin, link, false),
+        "the two checkouts key a link alike without the manifest"
+    );
+    assert_ne!(
+        key("checkout-a", bin, link, true),
+        key("checkout-b", bin, link, true),
+        "a link off a native MSVC link keeps the manifest's spelling"
     );
 }
 
@@ -10724,8 +12161,16 @@ fn hash_static_lib_ignores_legacy_namespaces() {
         path: format!("static-ar-v7\0{}", fingerprint.path),
         ..fingerprint.clone()
     };
-    let current_key = FileFingerprint {
+    let legacy_v8_key = FileFingerprint {
         path: format!("static-ar-v8\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let legacy_v9_key = FileFingerprint {
+        path: format!("static-ar-v9\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let current_key = FileFingerprint {
+        path: format!("static-ar-v10\0{}", fingerprint.path),
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
@@ -10749,6 +12194,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     cache
         .put(&legacy_v7_key, "legacy-path-bound-bsd-elf-sentinel")
         .unwrap();
+    cache
+        .put(&legacy_v8_key, "legacy-path-bound-coff-sentinel")
+        .unwrap();
+    cache
+        .put(&legacy_v9_key, "legacy-path-bound-import-library-sentinel")
+        .unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
     assert!(computed.starts_with("gnu-ar-v2:"));
@@ -10759,6 +12210,8 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     assert_ne!(computed, "legacy-path-bound-dwarf-sentinel");
     assert_ne!(computed, "legacy-path-bound-blank-longname-sentinel");
     assert_ne!(computed, "legacy-path-bound-bsd-elf-sentinel");
+    assert_ne!(computed, "legacy-path-bound-coff-sentinel");
+    assert_ne!(computed, "legacy-path-bound-import-library-sentinel");
     fh.flush_memo_as_if_settled();
     assert_eq!(cache.get(&current_key).unwrap(), Some(computed.clone()));
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), computed);
@@ -10804,6 +12257,106 @@ fn static_lib_fallback_binds_lexical_archive_path() {
     assert!(first_hash.starts_with("path-ar-v1:"));
     assert!(second_hash.starts_with("path-ar-v1:"));
     assert_ne!(first_hash, second_hash);
+}
+
+#[test]
+fn only_an_rlib_shares_identical_opaque_archive_bytes_across_checkouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let left = dir.path().join("checkout-a/lib/probe.lib");
+    let right = dir.path().join("checkout-b/lib/probe.lib");
+    let bytes = crate::native_archive::closed_coff_archive_for_tests(b"original");
+    for file in [&left, &right] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, &bytes).unwrap();
+    }
+    let hash = |p: &Path, usage| fh.hash_static_lib_for(p, usage).unwrap();
+    let portable = hash(&left, StaticLibUse::Rlib);
+    assert!(portable.starts_with("rlib-ar-v1:"));
+    assert_eq!(portable, hash(&right, StaticLibUse::Rlib));
+    // Even an ld64 link under -oso_prefix has no proof for an opaque member.
+    for usage in [StaticLibUse::Linked, StaticLibUse::Bundled] {
+        assert_ne!(hash(&left, usage), hash(&right, usage));
+    }
+    let renamed = right.with_file_name("libprobe.a");
+    std::fs::copy(&right, &renamed).unwrap();
+    assert_ne!(portable, hash(&renamed, StaticLibUse::Rlib));
+    std::fs::write(
+        &right,
+        crate::native_archive::closed_coff_archive_for_tests(b"changed"),
+    )
+    .unwrap();
+    assert_ne!(portable, hash(&right, StaticLibUse::Rlib));
+    std::fs::write(&right, b"!<thin>\n").unwrap();
+    assert!(fh.hash_static_lib_for(&right, StaticLibUse::Rlib).is_err());
+    std::fs::write(&right, b"not a regular archive").unwrap();
+    assert!(hash(&right, StaticLibUse::Rlib).starts_with("path-ar-v1:"));
+}
+
+/// An rlib that unpacks an MSVC library `cc` built in another build directory
+/// gets the same loose variant: the library's own directory is left out of
+/// its member and object names. Its raw variant still keys the exact bytes,
+/// and a change to the code changes both.
+#[test]
+fn an_unpacked_msvc_library_keys_its_loose_variant_across_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |tree: &str, code: &[u8]| {
+        let out = dir.path().join(tree).join("debug/build/blake3/cf1e/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let lib = out.join("blake3_avx512_assembly.lib");
+        let archive =
+            crate::native_archive::cc_msvc_archive_for_tests(&out.display().to_string(), code);
+        std::fs::write(&lib, archive).unwrap();
+        lib
+    };
+    let left = write("build-a", b"\x48\x31\xc0\xc3");
+    let right = write("other-build-b", b"\x48\x31\xc0\xc3");
+    let changed = write("build-c", b"\x48\x31\xc0\x90");
+    let split = |p: &Path| {
+        let digest = fh.hash_static_lib_for(p, StaticLibUse::LooseCoff).unwrap();
+        let (raw, loose) = digest.split_once('\0').expect("a loose variant");
+        (raw.to_owned(), loose.to_owned())
+    };
+    let (left_raw, left_loose) = split(&left);
+    let (right_raw, right_loose) = split(&right);
+    let (changed_raw, changed_loose) = split(&changed);
+    assert!(left_loose.starts_with("coff-rlib-v2:"), "{left_loose}");
+    assert_eq!(left_loose, right_loose);
+    assert_ne!(left_raw, right_raw);
+    assert_ne!(left_loose, changed_loose);
+    assert_ne!(left_raw, changed_raw);
+}
+
+/// An unpacked MSVC library the directory-free digest cannot read (here an
+/// object with an optional header) keeps the loose variant that leaves out
+/// only member dates.
+#[test]
+fn an_unpacked_msvc_library_the_portable_digest_refuses_keeps_the_date_free_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let mut bytes = crate::native_archive::indexed_coff_archive_for_tests(b"payload");
+    let object = bytes.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+    bytes[object + 16] = 1;
+    let loose = |tree: &str, bytes: &[u8]| {
+        let lib = dir.path().join(tree).join("probe.lib");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, bytes).unwrap();
+        let digest = fh
+            .hash_static_lib_for(&lib, StaticLibUse::LooseCoff)
+            .unwrap();
+        digest
+            .split_once('\0')
+            .expect("a loose variant")
+            .1
+            .to_owned()
+    };
+    let first = loose("first", &bytes);
+    assert!(first.starts_with("coff-rlib-v1:"), "{first}");
+    let header = object - 60;
+    assert_ne!(&bytes[header + 16..header + 28], b"1750000000  ");
+    bytes[header + 16..header + 28].copy_from_slice(b"1750000000  ");
+    assert_eq!(loose("redated", &bytes), first);
 }
 
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
@@ -10868,6 +12421,311 @@ fn an_archive_linked_through_a_sealed_out_dir_counts_as_under_the_root() {
     );
 }
 
+/// `cc` writes the directory it built an MSVC library in into the library,
+/// at a length that moves every offset after it. A unit that links the
+/// library keys it without that directory; a unit whose output copies its
+/// members stays bound to the path.
+#[test]
+fn a_linked_msvc_library_keys_the_same_in_any_build_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let build = |checkout: &str, code: &[u8]| {
+        let out = dir.path().join(checkout).join("debug/build/ring-1/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let resolved = fh.resolve_path(&out).unwrap();
+        let lib = out.join("ring_core.lib");
+        std::fs::write(
+            &lib,
+            crate::native_archive::cc_msvc_archive_for_tests(resolved.to_str().unwrap(), code),
+        )
+        .unwrap();
+        lib
+    };
+    let short = build("a", b"code");
+    let long = build("a-much-longer-checkout-name", b"code");
+    assert_ne!(
+        std::fs::metadata(&short).unwrap().len(),
+        std::fs::metadata(&long).unwrap().len()
+    );
+    let hash = |lib: &Path, usage| fh.hash_static_lib_for(lib, usage).unwrap();
+    let digest = hash(&short, StaticLibUse::Linked);
+    assert!(digest.starts_with("coff-ar-v1:"), "{digest}");
+    assert_eq!(digest, hash(&long, StaticLibUse::Linked));
+    // An rlib or staticlib copies the members, paths included.
+    for usage in [
+        StaticLibUse::Rlib,
+        StaticLibUse::Bundled,
+        StaticLibUse::LinkedAndBundled,
+    ] {
+        assert_ne!(hash(&short, usage), hash(&long, usage), "{usage:?}");
+    }
+    // Changed content keys differently, and so does another file name.
+    let changed = build("c", b"other code");
+    let renamed = short.with_file_name("ring_core_other.lib");
+    std::fs::copy(&short, &renamed).unwrap();
+    assert_ne!(
+        hash(&short, StaticLibUse::Linked),
+        hash(&changed, StaticLibUse::Linked)
+    );
+    assert_ne!(
+        hash(&short, StaticLibUse::Linked),
+        hash(&renamed, StaticLibUse::Linked)
+    );
+}
+
+/// Metadata-only compiles (`cargo check`, `cargo clippy`) never open static
+/// archives, so opaque or differing archives in separate target directories
+/// produce the same key while the `-l` spec stays keyed and unmodeled
+/// modifiers still fail closed.
+#[test]
+fn metadata_only_compile_skips_static_archive_content_and_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("t1");
+    let second = dir.path().join("t2");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let first_lib = first.join("libopaque.a");
+    let second_lib = second.join("libopaque.a");
+    std::fs::write(&first_lib, b"not an archive kache can read (one)").unwrap();
+    std::fs::write(&second_lib, b"not an archive kache can read (two)").unwrap();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("x86_64-pc-windows-msvc", &normalizer);
+    let fold_check = |crate_type: &str, test: bool, lib_spec: &str, native_dir: &Path| {
+        let mut argv = vec![
+            "rustc".to_string(),
+            "src/lib.rs".to_string(),
+            "--crate-type".to_string(),
+            crate_type.to_string(),
+            "--emit=dep-info,metadata".to_string(),
+            "-l".to_string(),
+            lib_spec.to_string(),
+        ];
+        if test {
+            argv.push("--test".to_string());
+        }
+        fold_inputs(&argv, &[native_dir.to_path_buf()], &[], &context)
+    };
+    for (crate_type, test) in [
+        ("lib", false),
+        ("staticlib", false),
+        ("bin", false),
+        ("cdylib", false),
+        ("lib,cdylib", false),
+        ("lib", true),
+    ] {
+        let one = fold_check(crate_type, test, "static=opaque", &first)
+            .unwrap()
+            .0;
+        let two = fold_check(crate_type, test, "static=opaque", &second)
+            .unwrap()
+            .0;
+        let missing = fold_check(
+            crate_type,
+            test,
+            "static=opaque",
+            &dir.path().join("absent"),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(one, two, "{crate_type} test={test}");
+        assert_eq!(one, missing, "{crate_type} test={test}");
+        let renamed_spec = fold_check(crate_type, test, "static=other", &first)
+            .unwrap()
+            .0;
+        assert_ne!(one, renamed_spec, "{crate_type} test={test}");
+        assert!(
+            fold_check(crate_type, test, "static=opaque:bar", &first).is_err(),
+            "{crate_type} test={test} must reject unmodeled modifiers"
+        );
+    }
+    // Positive control: a linking compile still binds the archive.
+    let link_argv = vec![
+        "rustc".to_string(),
+        "src/lib.rs".to_string(),
+        "--crate-type".to_string(),
+        "bin".to_string(),
+        "--emit=dep-info,metadata,link".to_string(),
+        "-l".to_string(),
+        "static=opaque".to_string(),
+    ];
+    let linked_one = fold_inputs(&link_argv, std::slice::from_ref(&first), &[], &context)
+        .unwrap()
+        .0;
+    let linked_two = fold_inputs(&link_argv, std::slice::from_ref(&second), &[], &context)
+        .unwrap()
+        .0;
+    assert_ne!(linked_one, linked_two);
+}
+
+/// The link-input fold of a unit with `flags` and `-l spec`, searching `dirs`.
+fn bundle_lookup_key(flags: &[&str], spec: &str, dirs: &[&Path]) -> String {
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("x86_64-unknown-linux-gnu", &normalizer);
+    let mut argv: Vec<String> = ["rustc", "src/lib.rs"].map(String::from).into();
+    argv.extend(flags.iter().map(|flag| flag.to_string()));
+    argv.extend(["-l".to_string(), spec.to_string()]);
+    let dirs: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+    fold_inputs(&argv, &dirs, &[], &context).unwrap().0
+}
+
+/// Up to 1.98, rustc looks up an archive it would pack whole even when it
+/// writes only metadata, and records its file name. A check that hits must
+/// have found the same name, but its bytes and directory do not matter.
+#[test]
+fn a_check_keys_the_name_of_an_archive_it_would_pack_whole() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = |name: &str, files: &[&str]| {
+        let path = temp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        for file in files {
+            // Every copy differs, and none is an archive kache can read.
+            std::fs::write(path.join(file), format!("{name}/{file}")).unwrap();
+        }
+        path
+    };
+    let empty = dir("empty", &[]);
+    let unix = dir("unix", &["libfoo.a"]);
+    let moved = dir("moved", &["libfoo.a"]);
+    let msvc = dir("msvc", &["foo.lib"]);
+    let both = dir("both", &["libfoo.a", "foo.lib"]);
+    let whole = "static:+whole-archive=foo";
+
+    for emit in ["--emit=dep-info,metadata", "--emit=obj"] {
+        let key = |dirs: &[&Path]| bundle_lookup_key(&["--crate-type=lib", emit], whole, dirs);
+        let present = key(&[&unix]);
+        assert_eq!(present, key(&[&moved]), "{emit}: directory and bytes");
+        assert_eq!(present, key(&[&empty, &unix]), "{emit}: an empty dir first");
+        assert_eq!(present, key(&[&unix, &moved]), "{emit}: a later copy");
+        // Each state rustc can tell apart has its own key.
+        let states = [
+            key(&[&empty]),
+            present,
+            key(&[&msvc]),
+            key(&[&both]),
+            key(&[&unix, &msvc]),
+            key(&[&msvc, &unix]),
+        ];
+        for (index, state) in states.iter().enumerate() {
+            assert!(!states[..index].contains(state), "{emit}: state {index}");
+        }
+    }
+
+    // rustc accepts anything that exists under the name.
+    let odd = temp.path().join("odd");
+    std::fs::create_dir_all(odd.join("libfoo.a")).unwrap();
+    let check = ["--crate-type=lib", "--emit=metadata"];
+    assert_eq!(
+        bundle_lookup_key(&check, whole, &[&odd]),
+        bundle_lookup_key(&check, whole, &[&unix])
+    );
+}
+
+/// Only a unit whose crate types take a bundled archive looks it up, and only
+/// for a spec that packs it whole.
+#[test]
+fn a_check_ignores_an_archive_rustc_does_not_look_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let absent = temp.path().join("absent");
+    let present = temp.path().join("present");
+    std::fs::create_dir(&absent).unwrap();
+    std::fs::create_dir(&present).unwrap();
+    std::fs::write(present.join("libfoo.a"), b"archive").unwrap();
+    let looks_up = |flags: &[&str], spec: &str| {
+        let mut flags = flags.to_vec();
+        flags.push("--emit=dep-info,metadata");
+        bundle_lookup_key(&flags, spec, &[&absent]) != bundle_lookup_key(&flags, spec, &[&present])
+    };
+    let whole = "static:+whole-archive=foo";
+    let lib = "--crate-type=lib";
+    let packed = "-Zpacked-bundled-libs";
+    for (flags, spec, expected) in [
+        (&[lib][..], whole, true),
+        (&["--crate-type=rlib"], whole, true),
+        (&["--crate-type=staticlib"], whole, true),
+        (&["--crate-type=cdylib,lib"], whole, true),
+        // The source can name the crate type.
+        (&[], whole, true),
+        (&["--crate-type=bin"], whole, false),
+        (&["--crate-type=cdylib"], whole, false),
+        (&[lib, "--test"], whole, false),
+        (&["--test"], whole, false),
+        (&[lib], "static=foo", false),
+        (&[lib], "static:+whole-archive,-whole-archive=foo", false),
+        (&[lib], "static:+whole-archive,-bundle=foo", false),
+        (&[lib], "dylib=foo", false),
+        (&[lib, packed], "static=foo", true),
+        (&[lib, packed], "static:-bundle=foo", false),
+        (&["--crate-type=bin", packed], "static=foo", false),
+    ] {
+        assert_eq!(looks_up(flags, spec), expected, "{flags:?} {spec}");
+    }
+    // A later mention replaces the kind after rustc looked the archive up.
+    assert!(looks_up(&[lib, packed, "-lstatic=foo"], "dylib=foo"));
+}
+
+/// The lookup adds nothing to the key of a unit that makes none.
+#[test]
+fn a_check_of_a_plain_static_library_keys_only_its_name() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("libfoo.a"), b"archive").unwrap();
+    let check = ["--crate-type=lib", "--emit=dep-info,metadata"];
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"link_lib:static=foo\n");
+    assert_eq!(
+        bundle_lookup_key(&check, "static=foo", &[temp.path()]),
+        expected.finalize().to_hex().to_string()
+    );
+}
+
+/// A unit that links the archive and also writes an rlib or staticlib copies it.
+#[test]
+fn an_archive_use_follows_what_the_unit_writes() {
+    let archive = Path::new("/w/target/debug/build/s-1/out/libfoo.a");
+    let use_of = |crate_types: &[&str], test: bool, emit: &str| {
+        let mut argv = vec!["rustc".to_string(), "src/lib.rs".to_string()];
+        for crate_type in crate_types {
+            argv.extend(["--crate-type".to_string(), (*crate_type).to_string()]);
+        }
+        argv.push(format!("--emit={emit}"));
+        if test {
+            argv.push("--test".to_string());
+        }
+        linked_archive_use(&RustcArgs::parse(&argv).unwrap(), archive, None)
+    };
+    let build = "dep-info,metadata,link";
+    for (crate_types, test, emit, expected) in [
+        (&["lib"][..], false, build, StaticLibUse::Rlib),
+        (&["staticlib"], false, build, StaticLibUse::Bundled),
+        (&["bin"], false, "link", StaticLibUse::Linked),
+        (&["cdylib"], false, build, StaticLibUse::Linked),
+        (&["lib"], true, build, StaticLibUse::Linked),
+        (
+            &["lib", "cdylib"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+        (
+            &["staticlib", "cdylib"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+        (
+            &["rlib", "bin"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+    ] {
+        assert_eq!(
+            use_of(crate_types, test, emit),
+            expected,
+            "{crate_types:?} test={test} emit={emit}"
+        );
+    }
+}
+
 /// A unit that does not link bundles the archive. A link reads it by path
 /// unless the injected `-oso_prefix` root covers it.
 #[test]
@@ -10887,10 +12745,14 @@ fn linked_archive_use_follows_output_and_oso_root() {
         }
         linked_archive_use(&RustcArgs::parse(&argv).unwrap(), archive, oso_root)
     };
-    for crate_type in ["lib", "rlib", "staticlib"] {
+    assert_eq!(
+        use_of("staticlib", false, outside, None),
+        StaticLibUse::Bundled
+    );
+    for crate_type in ["lib", "rlib"] {
         assert_eq!(
             use_of(crate_type, false, outside, None),
-            StaticLibUse::Bundled,
+            StaticLibUse::Rlib,
             "{crate_type}"
         );
     }
@@ -10978,7 +12840,7 @@ fn hash_static_lib_memo_rows_are_per_use() {
     let cache = fh.cache.as_ref().expect("persistent cache opens");
     for (namespace, expected) in [
         ("static-ar-v8-bundled", &bundled),
-        ("static-ar-v8", &linked),
+        ("static-ar-v10", &linked),
     ] {
         let key = FileFingerprint {
             path: format!("{namespace}\0{}", fingerprint.path),
@@ -11006,7 +12868,7 @@ fn hash_static_lib_memo_threshold_is_exclusive() {
         fh.flush_memo_as_if_settled();
         let fingerprint = FileFingerprint::from_path(&lib).unwrap();
         let key = FileFingerprint {
-            path: format!("static-ar-v8\0{}", fingerprint.path),
+            path: format!("static-ar-v10\0{}", fingerprint.path),
             ..fingerprint
         };
         let expected = memoized.then_some(hash);
@@ -11326,6 +13188,7 @@ fn fold_inputs(
         &NativeSearchDirs { native, framework },
         context,
         &FileHasher::new(),
+        false,
     )?;
     Ok((hasher.finalize().to_hex().to_string(), keyed))
 }
@@ -11410,6 +13273,41 @@ fn apple_dylib_and_framework_install_names_bind_link_keys() {
     }
 }
 
+/// The key trace shows each install name entry the link key folds, with the
+/// search directory's index, under the unit's crate name.
+#[test]
+fn apple_install_names_are_traced_as_folded() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("aarch64-apple-darwin", &normalizer);
+    std::fs::write(
+        tree.elsewhere.join("libfoo.dylib"),
+        apple_install_name::tests::dylib("/target/one/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    let bundle = tree.out.join("Foo.framework");
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("Foo"),
+        apple_install_name::tests::dylib("@rpath/Foo.framework/Foo", false, true),
+    )
+    .unwrap();
+    let argv = unit_args("bin", &tree.deps, &[]);
+    let native = [tree.out.clone(), tree.elsewhere.clone()];
+    let (folded, log) =
+        with_key_trace(|| fold_inputs(&argv, &native, std::slice::from_ref(&tree.out), &context));
+    folded.unwrap();
+    for line in [
+        "[key:mylib] apple_install_name:1/libfoo.dylib=/target/one/libfoo.dylib".to_string(),
+        format!(
+            "[key:mylib] apple_install_name:0/{}=@rpath/Foo.framework/Foo",
+            Path::new("Foo.framework").join("Foo").display()
+        ),
+    ] {
+        assert!(log.contains(&line), "{line}\n{log}");
+    }
+}
+
 #[test]
 fn apple_dynamic_scan_ignores_non_library_entries() {
     let tree = native_tree();
@@ -11426,6 +13324,42 @@ fn apple_dynamic_scan_ignores_non_library_entries() {
     assert_eq!(before, fold());
     std::fs::create_dir(tree.out.join("generated.dylib")).unwrap();
     assert_eq!(before, fold());
+}
+
+#[test]
+fn apple_library_search_keys_bundles_without_an_install_name() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("aarch64-apple-darwin", &normalizer);
+    let argv = unit_args("bin", &tree.deps, &[]);
+    let dirs = [tree.out.clone(), tree.elsewhere.clone()];
+    let fold = || fold_inputs(&argv, &dirs, &[], &context).unwrap().0;
+    let library = tree.elsewhere.join("libfoo.dylib");
+    std::fs::write(
+        &library,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    let only_dylib = fold();
+
+    let bundle = tree.out.join("libfoo.dylib");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+    header[12..16].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&bundle, header).unwrap();
+    let (with_bundle, log) = with_key_trace(fold);
+    assert_ne!(only_dylib, with_bundle, "a bundle can shadow a later dylib");
+    assert!(
+        log.contains("[key:mylib] apple_bundle:0/libfoo.dylib"),
+        "{log}"
+    );
+
+    std::fs::write(
+        &bundle,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    assert_ne!(with_bundle, fold(), "a dylib can provide an install name");
 }
 
 #[test]
@@ -11964,6 +13898,31 @@ fn build_tree_roots_read_the_unit_out_dir_and_target() {
         "the target dir comes from --out-dir and --target"
     );
 }
+
+/// The bundle audit takes any `ar` archive, by its content and not its name.
+#[test]
+fn native_dir_ar_files_go_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("value.blob", &b"!<arch>\n"[..]),
+        ("libthin.a", b"!<thin>\n"),
+        ("libm.a", b"/* GNU ld script */"),
+        ("short.a", b"x"),
+    ] {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    std::fs::create_dir(dir.path().join("sub.a")).unwrap();
+    assert_eq!(
+        native_dir_ar_files(dir.path()).unwrap(),
+        ["libthin.a", "value.blob"].map(|name| dir.path().join(name))
+    );
+    assert!(
+        native_dir_ar_files(&dir.path().join("absent"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn native_dir_archives_list_regular_archives_in_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -12107,11 +14066,11 @@ fn is_under_any_compares_whole_components() {
     assert!(!is_under_any(Path::new("/a"), &[]));
 }
 
-/// The bundle audit reads an rlib's scanned `-L` dirs, so a system
-/// library dir outside the build tree cannot refuse every rlib that sees
-/// it. Other units report none.
+/// The bundle audit covers every native `-L` dir of an rlib outside Cargo's
+/// packages, system library dirs included: the scan reads those for no unit,
+/// so nothing else sees an archive bundled from one. Other units report none.
 #[test]
-fn audit_dirs_are_an_rlibs_scanned_dirs() {
+fn audit_dirs_are_an_rlibs_native_dirs() {
     let tree = native_tree();
     let normalizer = PathNormalizer::empty();
     let context = NativeLinkContext {
@@ -12123,8 +14082,87 @@ fn audit_dirs_are_an_rlibs_scanned_dirs() {
         let argv = unit_args(crate_type, &tree.deps, &[]);
         fold_inputs(&argv, &dirs, &[], &context).unwrap().1.dirs
     };
-    assert_eq!(audit_dirs("rlib"), std::slice::from_ref(&tree.out));
+    assert_eq!(
+        audit_dirs("rlib"),
+        [tree.out.clone(), tree.elsewhere.clone()]
+    );
     assert!(audit_dirs("bin").is_empty());
+
+    let cargo_home = PathNormalizer::from_invocation(
+        None,
+        &InvocationEnv::from_parts(
+            [("CARGO_HOME", tree.target.as_os_str())],
+            None,
+            None,
+            tree.deps.clone(),
+        ),
+    );
+    let package = PathBuf::from(crate::path_normalizer::canonical_string(&tree.target).unwrap())
+        .join("registry/src/index-1/foo-1.0.0/lib");
+    let argv = unit_args("rlib", &tree.deps, &[]);
+    let context = unix_context("x86_64-unknown-linux-gnu", &cargo_home);
+    let dirs = [package, tree.elsewhere.clone()];
+    assert_eq!(
+        fold_inputs(&argv, &dirs, &[], &context).unwrap().1.dirs,
+        std::slice::from_ref(&tree.elsewhere)
+    );
+}
+
+/// The scan skips a dir that is a symlink into a system library dir, so a
+/// linked output is keyed by where the link leads. A dir that needs no link,
+/// or that leads into the build tree, folds nothing.
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_system_dir_keys_a_linked_output_by_its_target() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let system = resolved_path(&tree.elsewhere);
+    let versions = ["1", "2"].map(|version| {
+        let dir = system.join(version);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    });
+    let link = tree.out.join("linked");
+    let context = |build_tree: Vec<PathBuf>| NativeLinkContext {
+        system_dirs: vec![system.clone()],
+        build_tree,
+        ..unix_context("x86_64-unknown-linux-gnu", &normalizer)
+    };
+    let outside = context(Vec::new());
+    let folds = |crate_type: &str, framework: bool| {
+        let argv = unit_args(crate_type, &tree.deps, &[]);
+        versions.each_ref().map(|version| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(version, &link).unwrap();
+            let dirs = std::slice::from_ref(&link);
+            let none: &[PathBuf] = &[];
+            let (native, frameworks) = if framework {
+                (none, dirs)
+            } else {
+                (dirs, none)
+            };
+            fold_inputs(&argv, native, frameworks, &outside).unwrap().0
+        })
+    };
+    for (crate_type, framework) in [("bin", false), ("staticlib", false), ("bin", true)] {
+        let [one, two] = folds(crate_type, framework);
+        assert_ne!(one, two, "{crate_type} framework={framework}");
+    }
+    // An rlib's bundle audit reads through the link instead.
+    let [one, two] = folds("rlib", false);
+    assert_eq!(one, two);
+
+    let env = InvocationEnv::capture();
+    let dirs = [tree.out.clone(), link.clone(), versions[0].clone()];
+    assert_eq!(
+        outside.linked_system_dirs(dirs.iter(), &env),
+        [(1, versions[1].clone())]
+    );
+    assert!(
+        context(vec![versions[1].clone()])
+            .linked_system_dirs(dirs.iter(), &env)
+            .is_empty()
+    );
 }
 
 /// rustc hands the value of a `link-arg` `-l` spec to the linker as is,
@@ -12666,7 +14704,7 @@ fn rlib_bundle_uses_one_effective_spec_per_library() {
 /// hashed and what the rlib carries.
 ///
 /// A dir outside the workspace counts like one inside it (see
-/// [`audit_dirs_are_an_rlibs_scanned_dirs`] for system library dirs).
+/// [`audit_dirs_are_an_rlibs_native_dirs`] for system library dirs).
 #[test]
 fn native_bundle_audit_marks_rlibs_with_a_native_dir() {
     let _lock = key_test_lock();
@@ -12925,11 +14963,136 @@ fn silenced_lints_share_width_keys_but_keep_other_diagnostic_options() {
                 "{width}"
             );
         }
-        for flag in ["--color=always", "--error-format=json", "--json=artifacts"] {
+        for flag in ["--error-format=json", "--json=artifacts"] {
             let other = key(&[flag]);
             assert_ne!(base, other, "{flag}");
             assert_eq!(other, key(&[flag, "--diagnostic-width=80"]), "{flag}");
         }
+    }
+}
+
+#[test]
+fn capped_units_key_only_their_emission_class_and_check_cfg() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}\n").unwrap();
+    const CARGO: [&str; 2] = [
+        "--error-format=json",
+        "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+    ];
+    let key = |flags: &[&str]| key_of_flags(&diagnostic_flag_base(&source, flags));
+    let with = |base: &[&str], extra: &[&str]| {
+        let mut flags = base.to_vec();
+        flags.extend_from_slice(extra);
+        key(&flags)
+    };
+    let capped = with(&CARGO, &["--cap-lints", "allow"]);
+    // `cargo build`, `--message-format short`, an IDE asking for JSON and a
+    // profile with `-D warnings` in its rustflags.
+    for same in [
+        &["--cap-lints=allow"][..],
+        &["--json=diagnostic-short", "--cap-lints=allow"][..],
+        &["--cap-lints=allow", "-D", "warnings"][..],
+        &[
+            "-Awarnings",
+            "--cap-lints=allow",
+            "--warn=unused",
+            "-Fmissing_docs",
+        ][..],
+        &["--cap-lints=allow", "--diagnostic-width=80"][..],
+    ] {
+        assert_eq!(capped, with(&CARGO, same), "{same:?}");
+    }
+    let text = key(&["--cap-lints=allow"]);
+    for same in [
+        &["--cap-lints=allow", "--error-format=human"][..],
+        &[
+            "--error-format=short",
+            "--color=always",
+            "--cap-lints=allow",
+        ][..],
+        &["--cap-lints=allow", "--color", "never", "-Dwarnings"][..],
+    ] {
+        assert_eq!(text, key(same), "{same:?}");
+    }
+    let checked = with(&CARGO, &["--cap-lints=allow", "--check-cfg=cfg(a)"]);
+    assert_ne!(capped, checked);
+    assert_eq!(
+        checked,
+        with(
+            &CARGO,
+            &["--check-cfg=cfg(a)", "-Dwarnings", "--cap-lints=allow"]
+        )
+    );
+    assert_ne!(
+        checked,
+        with(&CARGO, &["--cap-lints=allow", "--check-cfg=cfg(b)"])
+    );
+    // Cargo's silent unused-dependency report is a class of its own, and the
+    // forced lint that prints it stays keyed.
+    const SILENT: [&str; 2] = [
+        "--error-format=json",
+        "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
+    ];
+    const FORCED: [&str; 2] = [
+        "--cap-lints=allow",
+        "--force-warn=unused_crate_dependencies",
+    ];
+    let reported = with(&SILENT, &FORCED);
+    for same in [
+        &["--json=diagnostic-short"][..],
+        &["-D", "warnings"][..],
+        &["--diagnostic-width=80"][..],
+    ] {
+        assert_eq!(
+            reported,
+            with(&SILENT, &[&FORCED[..], same].concat()),
+            "{same:?}"
+        );
+    }
+    // Every emission class keys apart, and apart from uncapped units.
+    let mut classes = vec![
+        capped.clone(),
+        text.clone(),
+        key(&["--error-format=json", "--cap-lints=allow"]),
+        key(&[
+            "--error-format=json",
+            "--json=artifacts",
+            "--cap-lints=allow",
+        ]),
+        key(&[
+            "--error-format=json",
+            "--json=future-incompat",
+            "--cap-lints=allow",
+        ]),
+        with(&CARGO, &[]),
+        key(&[]),
+        reported,
+        with(&SILENT, &["--cap-lints=allow"]),
+    ];
+    classes.sort();
+    classes.dedup();
+    assert_eq!(classes.len(), 9, "{classes:?}");
+    // A unit the cap does not fully model keeps every flag keyed.
+    for keyed in [
+        &["--cap-lints=allow", "--force-warn=unused"][..],
+        &FORCED[..],
+        &["--cap-lints=allow", "--cap-lints=allow"][..],
+        &["--cap-lints=warn"][..],
+        &["--cap-lints=allow", "-W", "help"][..],
+        &["--cap-lints=allow", "--json=timings"][..],
+    ] {
+        assert_ne!(
+            with(&CARGO, keyed),
+            with(&CARGO, &[keyed, &["-Dwarnings"][..]].concat()),
+            "{keyed:?}"
+        );
+        assert_ne!(
+            with(&CARGO, keyed),
+            with(&CARGO, &[keyed, &["--json=diagnostic-short"][..]].concat()),
+            "{keyed:?}"
+        );
     }
 }
 
@@ -13572,6 +15735,54 @@ fn named_codegen_backend_is_keyed_by_its_library() {
     );
 }
 
+/// Under `cargo clippy` the outer compiler is `clippy-driver`, whose
+/// `--version --verbose` has no `host:` line. A named backend is still keyed,
+/// with the host and sysroot of the inner rustc (#1944).
+#[cfg(unix)]
+#[test]
+fn named_codegen_backend_is_keyed_under_clippy_driver() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    let driver = dir.path().join("clippy-driver");
+    kache_fs::testutil::write_executable(
+        &driver,
+        "#!/bin/sh\necho 'clippy 0.1.98 (abc 2026-09-01)'\n",
+    );
+    let sysroot = dir.path().join("sysroot");
+    let library = sysroot_codegen_backends(&sysroot).join(backend_library("kachetest", ""));
+    let key = || {
+        let mut args = vec![driver.to_string_lossy().into_owned()];
+        args.extend(flag_base(
+            &source,
+            &[
+                "--sysroot",
+                &sysroot.to_string_lossy(),
+                "-Zcodegen-backend=kachetest",
+            ],
+        ));
+        let mut parsed = RustcArgs::parse(&args).unwrap();
+        assert!(parsed.is_clippy_chain());
+        parsed.source_file = None;
+        compute_cache_key(
+            &parsed,
+            &FileHasher::new(),
+            &PathNormalizer::empty(),
+            &KeyEnv::default(),
+        )
+    };
+
+    std::fs::write(&library, b"v1").unwrap();
+    let first = key().unwrap();
+    std::fs::write(&library, b"v2 rebuilt").unwrap();
+    assert_ne!(
+        first,
+        key().unwrap(),
+        "a rebuilt backend must change the key"
+    );
+}
+
 /// Every sysroot rustc may search contributes its backend libraries; a
 /// sysroot without a `codegen-backends` directory contributes none.
 #[test]
@@ -13791,6 +16002,251 @@ fn test_unreadable_dep_produces_stable_key() {
         key_a, key_b,
         "unreadable deps with different paths should produce the same key"
     );
+}
+
+/// MSVC writes the time and a new PDB GUID into every link; an incremental
+/// rustc names the objects of a macOS debug map with a new suffix. A proc
+/// macro relinked from the same code keeps the key of a crate that uses it;
+/// a change to its code still changes that key.
+#[test]
+fn relinked_proc_macro_keeps_the_dependent_key() {
+    use crate::extern_digest::fixture_dylib;
+    use crate::pe_pdb::fixture_dll;
+    let _lock = key_test_lock();
+    for (name, fixture) in [
+        (
+            "pm-0123456789abcdef.dll",
+            fixture_dll as fn(u8, u8) -> Vec<u8>,
+        ),
+        ("libpm-0123456789abcdef.dylib", fixture_dylib),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join(name);
+        let key_with =
+            |link: u8, code: u8| dependent_key(dir.path(), &library, &fixture(link, code));
+        let first_link = key_with(1, 0);
+        assert_eq!(first_link, key_with(2, 0), "{name} relinked");
+        assert_ne!(first_link, key_with(1, 1), "{name} code changed");
+    }
+}
+
+/// The key of a crate in `dir` that uses the proc macro at `library`,
+/// written with `bytes`.
+fn dependent_key(dir: &Path, library: &Path, bytes: &[u8]) -> String {
+    let source = dir.join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    std::fs::write(library, bytes).unwrap();
+    let args_vec: Vec<String> = vec![
+        "rustc".to_string(),
+        "--crate-name".to_string(),
+        "mylib".to_string(),
+        source.to_string_lossy().to_string(),
+        "--crate-type".to_string(),
+        "lib".to_string(),
+        "--extern".to_string(),
+        format!("pm={}", library.display()),
+    ];
+    let parsed = RustcArgs::parse(&args_vec).unwrap();
+    let (key, outputs) = compute_cache_key_with_outputs(
+        &parsed,
+        &FileHasher::new(),
+        &PathNormalizer::empty(),
+        &KeyEnv::default(),
+    );
+    let size = bytes.len() as u64;
+    assert_eq!(
+        externs_key_field(&parsed.externs, &FileHasher::new(), 2 * size - 1),
+        None,
+        "link-stamped externs need two reads without the memo"
+    );
+    assert_eq!(
+        externs_key_field(&parsed.externs, &FileHasher::new(), 2 * size).as_ref(),
+        outputs.fields.unwrap().get("externs"),
+        "adaptive dependency comparison must use the same unstamped digest"
+    );
+    key.unwrap()
+}
+
+/// Links a real proc macro twice from the same code with debug info, then
+/// once changed: the two links key a dependent the same, the change does
+/// not. On Linux the links are byte-identical; on macOS and Windows they are
+/// not.
+#[test]
+fn a_proc_macro_relinked_by_rustc_keeps_the_dependent_key() {
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let link = |answer: &str, copy: &str| {
+        let source = dir.path().join("pm.rs");
+        let code = format!(
+            "extern crate proc_macro;\n#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"{answer}\".parse().unwrap() }}\n"
+        );
+        std::fs::write(&source, code).unwrap();
+        let mut rustc = std::process::Command::new("rustc");
+        // Other tests move the process's working directory into temporary
+        // directories that may be gone by now; rustup refuses to run there.
+        rustc.current_dir(dir.path());
+        rustc
+            .args([
+                "--crate-type=proc-macro",
+                "--crate-name=pm",
+                "--edition=2021",
+            ])
+            .args(["-Cdebuginfo=2", "-Cextra-filename=-0123456789abcdef"])
+            .arg("--out-dir")
+            .arg(dir.path().join("out"))
+            .arg(&source);
+        if cfg!(target_os = "macos") {
+            // Cargo's default for dev profiles on macOS; it keeps the debug
+            // map's object names in the dylib. Under -Cincremental, rustc
+            // gives those names a random suffix per invocation. Elsewhere a
+            // plain link suffices: link.exe rewrites its stamps on every
+            // link, and an ELF relink is byte-identical.
+            rustc.arg("-Csplit-debuginfo=unpacked").arg(format!(
+                "-Cincremental={}",
+                dir.path().join("incremental").display()
+            ));
+        }
+        let output = rustc.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let library = std::fs::read_dir(dir.path().join("out"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|ext| ["dll", "dylib", "so"].contains(&ext.to_str().unwrap()))
+            })
+            .expect("rustc linked the proc macro");
+        let kept = dir.path().join(copy).join(library.file_name().unwrap());
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::copy(&library, &kept).unwrap();
+        FileHasher::new().hash_extern(&kept).unwrap()
+    };
+    let first = link("42", "first");
+    assert_eq!(first, link("42", "second"), "relinked");
+    assert_ne!(first, link("43", "changed"), "code changed");
+}
+
+#[test]
+fn hash_extern_unstamps_only_a_dll_or_dylib() {
+    use crate::extern_digest::{fixture_dylib, unstamped_digest};
+    use crate::pe_pdb::fixture_dll;
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    // A Linux library or an rlib is keyed by every byte.
+    for name in ["libpm.so", "libdep.rlib"] {
+        let path = write(name, &fixture_dylib(1, 0));
+        assert_eq!(fh.hash_extern(&path).unwrap(), fh.hash(&path).unwrap());
+    }
+    for (name, bytes) in [
+        ("PM.DLL", fixture_dll(1, 0)),
+        ("libpm.dylib", fixture_dylib(1, 0)),
+    ] {
+        let path = write(name, &bytes);
+        assert_eq!(
+            Some(fh.hash_extern(&path).unwrap()),
+            unstamped_digest(&mut bytes.clone()),
+            "{name}"
+        );
+    }
+    let path = write("pm.dll", b"not a PE image");
+    assert_eq!(fh.hash_extern(&path).unwrap(), fh.hash(&path).unwrap());
+    // The second read of a PE `.dll` counts as one more miss.
+    let path = write("pm.dll", &fixture_dll(1, 0));
+    let whole = hash_cost(&fh, || fh.hash(&path).unwrap()).1;
+    let unstamped = hash_cost(&fh, || fh.hash_extern(&path).unwrap()).1;
+    let len = fixture_dll(1, 0).len() as u64;
+    assert_eq!(unstamped, (whole.0, whole.1 + 1, whole.2 + len));
+}
+
+/// What `call` returns, and the hits, misses and bytes it added to
+/// `fh`'s statistics.
+fn hash_cost<T>(fh: &FileHasher<'_>, call: impl FnOnce() -> T) -> (T, (u64, u64, u64)) {
+    let before = fh.stats();
+    let value = call();
+    let after = fh.stats();
+    let cost = (
+        after.cache_hits - before.cache_hits,
+        after.cache_misses - before.cache_misses,
+        after.bytes_hashed - before.bytes_hashed,
+    );
+    (value, cost)
+}
+
+/// The unstamped digest is of the bytes the whole-file hash guards: a
+/// `.dll` rewritten between the two reads keeps the whole-file hash.
+#[test]
+fn hash_extern_keeps_the_whole_file_hash_when_the_dll_moves_between_reads() {
+    use crate::pe_pdb::fixture_dll;
+    let dir = tempfile::tempdir().unwrap();
+    let dll = dir.path().join("pm.dll");
+    std::fs::write(&dll, fixture_dll(1, 0)).unwrap();
+    let relinked = std::cell::Cell::new(false);
+    let relinked = std::rc::Rc::new(relinked);
+    let seen = relinked.clone();
+    set_before_read(Some(Box::new(move |path| {
+        if path.ends_with("pm.dll") && !seen.replace(true) {
+            std::fs::write(path, fixture_dll(2, 0)).unwrap();
+        }
+    })));
+    let hashed = FileHasher::new().hash_extern(&dll);
+    set_before_read(None);
+    assert!(relinked.get(), "the hook ran before the second read");
+    assert_eq!(
+        hashed.unwrap(),
+        blake3::hash(&fixture_dll(1, 0)).to_hex().to_string()
+    );
+}
+
+/// The digest is memoised per stamp under its own namespace, from
+/// `MIN_PERSISTED_HASH_BYTES` up, and a row is served without a read.
+#[test]
+fn hash_extern_memoises_the_unstamped_digest_per_stamp() {
+    use crate::extern_digest::unstamped_digest;
+    use crate::pe_pdb::fixture_dll;
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::persistent(&dir.path().join("index.db"));
+    let cache = fh.cache.as_ref().expect("persistent cache opens");
+    let threshold = usize::try_from(MIN_PERSISTED_HASH_BYTES).unwrap();
+    let row_for = |path: &Path| {
+        let fingerprint = FileFingerprint::from_path(path).unwrap();
+        FileFingerprint {
+            path: format!("extern-unstamped-v1\0{}", fingerprint.path),
+            ..fingerprint
+        }
+    };
+    for (name, len, memoised) in [
+        ("small.dll", threshold - 1, false),
+        ("exact.dll", threshold, true),
+    ] {
+        let dll = dir.path().join(name);
+        let mut bytes = fixture_dll(1, 0);
+        bytes.resize(len, 0);
+        std::fs::write(&dll, &bytes).unwrap();
+        let hash = fh.hash_extern(&dll).unwrap();
+        assert_eq!(Some(hash.clone()), unstamped_digest(&mut bytes), "{name}");
+        fh.flush_memo_as_if_settled();
+        let expected = memoised.then_some(hash);
+        assert_eq!(cache.get(&row_for(&dll)).unwrap(), expected, "{name}");
+    }
+    let dll = dir.path().join("exact.dll");
+    cache.put(&row_for(&dll), "memoised-sentinel").unwrap();
+    let whole = hash_cost(&fh, || fh.hash(&dll).unwrap()).1;
+    let (hash, served) = hash_cost(&fh, || fh.hash_extern(&dll).unwrap());
+    assert_eq!(hash, "memoised-sentinel");
+    assert_eq!(served, (whole.0 + 1, whole.1, whole.2), "a hit, no read");
+    let mut budget = 0;
+    assert_eq!(fh.hash_within(&dll, &mut budget).unwrap().unwrap(), hash);
 }
 
 /// [`path_is_only_used_for_includes`] with both sides in probe form, as the
@@ -14078,6 +16534,10 @@ fn env_dep_normalization_decision_trace_labels_are_stable() {
             "forced path-only (user-asserted)",
         ),
         (
+            EnvDepNormalizationDecision::SharedUnlessEmbedded,
+            "normalized unless an output names the path",
+        ),
+        (
             EnvDepNormalizationDecision::AliasedOutDir,
             "aliased OUT_DIR",
         ),
@@ -14177,6 +16637,7 @@ fn env_dep_bakes_out_dir_when_an_out_dir_path_stays_literal() {
         D::KeptAbsoluteNoIncludeProof,
         D::KeptAbsoluteRuntimeUse,
         D::KeptAbsoluteScanError,
+        D::SharedUnlessEmbedded,
         D::AliasedOutDir,
     ];
     for decision in literal {
@@ -14243,6 +16704,155 @@ fn key_computation_reports_whether_it_bakes_out_dir() {
     let mut no_source = args.clone();
     no_source.source_file = None;
     assert!(!bakes(&no_source), "a key with no closure bakes nothing");
+}
+
+/// Another crate's macro includes a file below OUT_DIR. Two checkouts share
+/// the key, and the alternate key holds the path each of them read. A compile
+/// whose outputs cannot be checked keeps the path in the key itself.
+#[test]
+fn an_include_from_another_crates_macro_keys_both_with_and_without_the_path() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let key = |checkout: &str, source_text: &str, flags: &[&str]| {
+        let workspace = dir.path().join(checkout);
+        let out_dir = workspace.join("target/debug/build/helper-0123456789abcdef/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let source = workspace.join("lib.rs");
+        std::fs::write(&source, source_text).unwrap();
+        let generated = out_dir.join("code.rs");
+        std::fs::write(&generated, "pub const X: u8 = 1;").unwrap();
+        let mut argv = vec!["rustc", "--crate-name", "helper", source.to_str().unwrap()];
+        argv.extend(flags);
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        let args = RustcArgs::parse(&argv).unwrap();
+        provide_dep_info(
+            DepInfo {
+                source_files: vec![source.clone(), generated],
+                env_deps: vec![(
+                    "OUT_DIR".into(),
+                    Some(out_dir.to_str().unwrap().to_string()),
+                )],
+            },
+            None,
+        );
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &args,
+            &FileHasher::new(),
+            &PathNormalizer::from_env(Some(&workspace)),
+            &KeyEnv::from_parts([("OUT_DIR", out_dir.as_path())], None),
+        );
+        (key.unwrap(), outputs, out_dir)
+    };
+    let hidden = "generated::include_code!(\"code.rs\");";
+    let (first, first_outputs, first_out_dir) = key("one", hidden, &[]);
+    let (second, second_outputs, _) = key("two", hidden, &[]);
+    assert_eq!(first, second, "the checkouts share the key");
+    assert_eq!(first_outputs.unproven_paths, [first_out_dir]);
+    let literal = first_outputs.literal_paths_key.unwrap();
+    assert_ne!(literal, first);
+    assert_ne!(Some(literal), second_outputs.literal_paths_key);
+
+    let shown = r#"include!(concat!(env!("OUT_DIR"), "/code.rs"));"#;
+    let (_, proven, _) = key("one", shown, &[]);
+    assert_eq!(proven.literal_paths_key, None, "the source is proof enough");
+    assert!(proven.unproven_paths.is_empty());
+
+    for flags in [["-C", "linker-plugin-lto"], ["-C", "instrument-coverage"]] {
+        let (first, outputs, _) = key("one", hidden, &flags);
+        let (second, _, _) = key("two", hidden, &flags);
+        assert_ne!(first, second, "{flags:?}");
+        assert_eq!(outputs.literal_paths_key, None);
+        assert!(outputs.unproven_paths.is_empty());
+    }
+}
+
+/// Cargo gives an integration test paths in its target directory. The shared
+/// key leaves out the ones rustc did not report, the alternate key holds them,
+/// and a compile whose outputs cannot be checked has them in the key itself.
+#[test]
+fn unreported_test_paths_are_only_in_the_alternate_key() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, "fn main() {}").unwrap();
+    let key = |vars: &[(&str, &str)], reported: &[&str], flags: &[&str]| {
+        let mut argv = vec!["rustc", "--crate-name", "helper", source.to_str().unwrap()];
+        argv.extend(flags);
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        let env_deps = vars
+            .iter()
+            .filter(|(name, _)| reported.contains(name))
+            .map(|(name, value)| (name.to_string(), Some(value.to_string())))
+            .collect();
+        provide_dep_info(
+            DepInfo {
+                source_files: vec![source.clone()],
+                env_deps,
+            },
+            None,
+        );
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &RustcArgs::parse(&argv).unwrap(),
+            &FileHasher::new(),
+            &PathNormalizer::empty(),
+            &KeyEnv::from_parts(vars.iter().copied(), None),
+        );
+        (
+            key.unwrap(),
+            outputs.literal_paths_key,
+            outputs.unreported_paths,
+        )
+    };
+    const TMP: &str = "CARGO_TARGET_TMPDIR";
+    const TOOL: &str = "CARGO_BIN_EXE_tool";
+    const TOOL2: &str = "CARGO_BIN_EXE_tool2";
+    let one = [
+        (TMP, "/one/tmp"),
+        (TOOL, "/one/debug/tool"),
+        (TOOL2, "/one/debug/tool2"),
+    ];
+    let two = [
+        (TMP, "/two/tmp"),
+        (TOOL, "/two/debug/tool"),
+        (TOOL2, "/two/debug/tool2"),
+    ];
+
+    let first = key(&one, &[], &[]);
+    let second = key(&two, &[], &[]);
+    assert_eq!(first.0, second.0);
+    assert_eq!(
+        first.2,
+        ["/one/debug/tool", "/one/debug/tool2", "/one/tmp"].map(PathBuf::from)
+    );
+    assert!(first.1.is_some());
+    assert_ne!(first.1, second.1);
+    let one_differs = key(&[one[0], two[1], one[2]], &[], &[]);
+    assert_eq!(one_differs.0, first.0);
+    assert_ne!(one_differs.1, first.1, "every path counts");
+
+    let library = key(&[], &[], &[]);
+    assert_eq!((&library.1, library.2.len()), (&None, 0));
+    assert_ne!(library.0, first.0, "older entries of a test are not reused");
+    assert_eq!(key(&one[1..], &[], &[]), library, "an inherited variable");
+
+    let reported = key(&one, &[TOOL], &[]);
+    assert_eq!(reported.2, [PathBuf::from("/one/tmp")], "tool2 is settled");
+    assert_ne!(reported.0, key(&two, &[TOOL], &[]).0);
+    let all = key(&one, &[TMP, TOOL], &[]);
+    assert_eq!((all.1, all.2.len()), (None, 0));
+
+    for (flags, searched) in [
+        (&["-C", "linker-plugin-lto"][..], false),
+        (&["-O"], false),
+        (&["-C", "opt-level=0", "-C", "opt_level=s"], false),
+        (&["-C", "opt-level=0"], true),
+        (&["-O", "-C", "opt-level=0"], true),
+    ] {
+        let first = key(&one, &[], flags);
+        assert_eq!(first.1.is_some(), searched, "{flags:?}");
+        assert_eq!(first.2.len(), if searched { 3 } else { 0 }, "{flags:?}");
+        assert_eq!(first.0 == key(&two, &[], flags).0, searched, "{flags:?}");
+    }
 }
 
 /// The unit's OUT_DIR comes from the snapshot: a value under it is baked
@@ -15967,10 +18577,13 @@ fn header_scans_share_content_and_warm_memos_do_not_reread_small_headers() {
     // The include-shadowing derivation rides on the row it was set for.
     first.cc_preprocess_memo_set_shadowing("memo", &"b".repeat(64), "other row");
     first.cc_preprocess_memo_set_shadowing("memo", &"a".repeat(64), "derived");
-    let (_, _, shadowing) = FileHasher::persistent(&db)
-        .cc_preprocess_memo_lookup_shadowing("memo", no_remap, &no_mapping)
+    first.cc_preprocess_memo_set_lookups("memo", &"b".repeat(64), b"other row");
+    first.cc_preprocess_memo_set_lookups("memo", &"a".repeat(64), b"proof");
+    let hit = FileHasher::persistent(&db)
+        .cc_preprocess_memo_lookup_derived("memo", no_remap, &no_mapping)
         .unwrap();
-    assert_eq!(shadowing.as_deref(), Some("derived"));
+    assert_eq!(hit.shadowing.as_deref(), Some("derived"));
+    assert_eq!(hit.lookups.as_deref(), Some(&b"proof"[..]));
     let warm = FileHasher::persistent(&db);
     let (_, satisfied) = warm
         .cc_preprocess_memo_lookup("memo", no_remap, &no_mapping)
@@ -16509,6 +19122,10 @@ fn a_stamp_observed_before_it_settled_never_answers_a_lookup() {
             .get_cc_preprocess_memo(file)
             .unwrap()
             .expect("the memo is recorded either way");
+        // Only the preprocess memo should answer this lookup. The separate
+        // header hash uses the real observation time and may already be
+        // settled when the recorder drops on a slow filesystem.
+        hasher.pending_memo.borrow_mut().clear();
         (inputs.remove(0), recorded.inputs[0].fingerprint.clone())
     };
     let reads_on_lookup = |file: &str| {
@@ -16852,6 +19469,7 @@ fn the_too_new_guard_allows_for_coarse_file_clocks_and_keeps_its_margin() {
             mtime_ns: stamp_ns,
             ctime_ns: stamp_ns,
             inode: 1,
+            refs_id: None,
         });
         hasher.too_new()
     };
@@ -17638,7 +20256,8 @@ fn each_root_of_a_tree_digest_is_memoised_alone() {
 
 /// On Unix a memo answers while every entry has the stamp it was recorded
 /// under. A new target directory moves only the root's own times, and
-/// changes nothing the digest reads; a guard taken before still sees it.
+/// changes nothing the digest reads; a guard taken before still holds, as
+/// the walk leaves the target directory out.
 #[cfg(unix)]
 #[test]
 fn a_tree_memo_outlives_a_new_target_directory() {
@@ -17664,11 +20283,12 @@ fn a_tree_memo_outlives_a_new_target_directory() {
     };
     let (taken, read) = guard();
     assert_eq!(read, 1);
-    std::fs::remove_dir_all(root.join("target")).unwrap();
+    // Keep the old inode allocated until both stamps have been compared.
+    std::fs::rename(root.join("target"), dir.path().join("previous")).unwrap();
     write_file(&root.join("target/debug/b"), "");
     let (again, read) = guard();
     assert_eq!((again.digest.as_str(), read), (taken.digest.as_str(), 0));
-    assert!(!taken.held(), "the root's own times moved");
+    assert!(taken.held(), "the walk leaves the target directory out");
     assert!(again.held());
 }
 
@@ -17798,10 +20418,34 @@ fn a_root_read_after_the_stamps_spends_what_the_others_leave() {
     assert!(tree_digest_memoised(roots(), &hasher, 3, &memo, settled).is_some());
 }
 
+/// Gives a path its mode back when a test ends, so its directory can be
+/// removed.
+#[cfg(unix)]
+struct Mode(PathBuf, u32);
+
+#[cfg(unix)]
+impl Mode {
+    fn set(path: PathBuf, mode: u32, restored: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Self(path, restored)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
 /// What the tree guard cannot read counts as unreadable instead of
 /// withholding the digest: a proc macro the build starts cannot read it
-/// either. A file it cannot read keeps the digest out of the memo, since only
-/// a change time would show the file becoming readable.
+/// either. A directory it cannot list stays in the memo, as the stamp walk
+/// could not list it either and the stamp changes once it can. A file it
+/// cannot read keeps the digest out, since only a change time would show the
+/// file becoming readable.
 #[cfg(unix)]
 #[test]
 fn what_the_tree_guard_cannot_read_counts_as_unreadable() {
@@ -17812,12 +20456,6 @@ fn what_the_tree_guard_cannot_read_counts_as_unreadable() {
     write_file(&tree.join("src/lib.rs"), "");
     write_file(&tree.join("pgdata/PG_VERSION"), "16");
     write_file(&tree.join("secret.env"), "A=1");
-    struct Mode(PathBuf, u32);
-    impl Drop for Mode {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
-        }
-    }
     let _pgdata = Mode(tree.join("pgdata"), 0o755);
     let _secret = Mode(tree.join("secret.env"), 0o644);
     let mode = |path: &str, mode| {
@@ -17828,19 +20466,21 @@ fn what_the_tree_guard_cannot_read_counts_as_unreadable() {
     let settled = || std::time::SystemTime::now() + crate::tree_stamp::TreeStamp::SETTLE * 2;
     let digest = || tree_digest_memoised(roots(), &hasher, 10, &memo, settled());
     let readable = digest().unwrap();
+    let file = tree_digest_memo(&memo, &roots()[0]);
 
     mode("pgdata", 0o000);
     if std::fs::read_dir(tree.join("pgdata")).is_ok() {
         eprintln!("skipped: this user reads past permissions");
         return;
     }
+    let _ = std::fs::remove_file(&file);
     let unlisted = digest().expect("a directory it cannot list");
     assert_ne!(unlisted, readable);
+    assert!(file.exists(), "memoised: the stamp walk could not list it");
     mode("pgdata", 0o755);
     assert_eq!(digest().as_ref(), Some(&readable));
 
     mode("secret.env", 0o000);
-    let file = tree_digest_memo(&memo, &roots()[0]);
     let _ = std::fs::remove_file(&file);
     let unread = digest().expect("a file it cannot read");
     assert_ne!(unread, readable);
@@ -17877,8 +20517,127 @@ fn a_root_the_tree_fold_cannot_list_gives_no_digest() {
             &mut budget,
         )
     };
-    assert_eq!(fold(dir.path()), Some(true), "a directory below the root");
+    let unlisted = Unread {
+        entries: 1,
+        files: 0,
+    };
+    assert_eq!(
+        fold(dir.path()),
+        Some(unlisted),
+        "a directory below the root"
+    );
     assert_eq!(fold(&gone), None, "the root");
+}
+
+/// The content fold counts the directories it cannot list and the entries it
+/// cannot stat as the stamp walk does, at any depth. The files it cannot
+/// read it counts apart: a stamp walk opens none.
+#[cfg(unix)]
+#[test]
+fn the_tree_fold_counts_what_it_cannot_read_as_the_stamp_walk_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    write_file(&tree.join("src/lib.rs"), "");
+    write_file(&tree.join("deep/unlisted/a"), "");
+    write_file(&tree.join("deep/listed/a"), "");
+    write_file(&tree.join("deep/listed/b"), "");
+    write_file(&tree.join("deep/secret.env"), "A=1");
+    let _unlisted = Mode::set(tree.join("deep/unlisted"), 0o000, 0o755);
+    // Listed, but its entries cannot be stat'ed.
+    let _listed = Mode::set(tree.join("deep/listed"), 0o444, 0o755);
+    let _secret = Mode::set(tree.join("deep/secret.env"), 0o000, 0o644);
+    if std::fs::read_dir(tree.join("deep/unlisted")).is_ok() {
+        eprintln!("skipped: this user reads past permissions");
+        return;
+    }
+    let root = TreeRoot::new(tree.clone(), b"workspace", &[]);
+    let stamp = stamp_root(&root.walked(), 20).unwrap();
+    let hasher = FileHasher::new();
+    let mut budget = 20;
+    let unread = crate_tree_fold(
+        &tree,
+        &tree,
+        GuardSkips {
+            paths: &[],
+            dir_names: &[],
+        },
+        false,
+        &GuardFileHashes {
+            hasher: &hasher,
+            memoised: HashMap::new(),
+        },
+        &mut blake3::Hasher::new(),
+        &mut budget,
+    );
+    let expected = Unread {
+        entries: 3,
+        files: 1,
+    };
+    assert_eq!(unread, Some(expected), "`unlisted` and what `listed` holds");
+    assert_eq!(stamp.unreadable, 3);
+}
+
+/// A failure the content fold alone met keeps its digest out of the memo:
+/// the stamp walks before and after it read that entry, so the stamp cannot
+/// show it. Here the root is a link that names another directory while the
+/// fold stats `src/m.txt`. That directory holds the same two other files and
+/// no `m.txt`, and the tree itself is never touched.
+#[cfg(unix)]
+#[test]
+fn a_failure_only_the_tree_fold_met_keeps_its_digest_out_of_the_memo() {
+    let dir = tempfile::tempdir().unwrap();
+    let memo = dir.path().join("memo");
+    let (real, other) = (dir.path().join("real"), dir.path().join("other"));
+    let tree = dir.path().join("tree");
+    for name in ["a.txt", "m.txt", "z.txt"] {
+        write_file(&real.join("src").join(name), name);
+    }
+    std::fs::create_dir_all(other.join("src")).unwrap();
+    for name in ["src/a.txt", "src/z.txt"] {
+        std::fs::hard_link(real.join(name), other.join(name)).unwrap();
+    }
+    let point_at = {
+        let tree = tree.clone();
+        move |target: &Path| {
+            let _ = std::fs::remove_file(&tree);
+            std::os::unix::fs::symlink(target, &tree).unwrap();
+        }
+    };
+    point_at(&real);
+    let roots = || vec![TreeRoot::new(tree.clone(), b"workspace", &[])];
+    let file = tree_digest_memo(&memo, &roots()[0]);
+    let stamp = || stamp_root(&roots()[0].walked(), 10).unwrap().digest;
+    let stamped = stamp();
+    // Only a hasher with a memo reads through the hook.
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    ensure_file_hash_cache_schema(&db).unwrap();
+    let hasher = FileHasher::from_cache(FileHashCache::Borrowed(&db));
+    let settled = std::time::SystemTime::now() + crate::tree_stamp::TreeStamp::SETTLE * 2;
+
+    // From the read of `a.txt` to the read of `z.txt`.
+    let elsewhere = {
+        let (real, other, point_at) = (real.clone(), other.clone(), point_at.clone());
+        move |path: &Path| {
+            point_at(if path.ends_with("a.txt") {
+                &other
+            } else {
+                &real
+            })
+        }
+    };
+    set_before_read(Some(Box::new(elsewhere)));
+    let digest = tree_digest_memoised(roots(), &hasher, 10, &memo, settled);
+    set_before_read(None);
+    assert!(digest.is_some(), "the unit still has its digest");
+    assert_eq!(hasher.stats().cache_misses, 2, "both other files were read");
+    assert_eq!(stamp(), stamped, "and the tree kept its stamp");
+    assert!(!file.exists(), "the stamp walk had read `m.txt`");
+
+    assert_ne!(
+        tree_digest_memoised(roots(), &hasher, 10, &memo, settled),
+        digest
+    );
+    assert!(file.exists(), "every entry read");
 }
 
 /// A digest is memoised only while the tree still has the stamp it had
@@ -17901,7 +20660,7 @@ fn a_tree_that_moved_while_it_was_read_is_not_memoised() {
         let walk = GuardWalk {
             root: walked,
             max_entries: 10,
-            stamp: stamp.digest.clone(),
+            stamp: stamp.clone(),
         };
         (walk, stamp)
     };
@@ -17923,6 +20682,234 @@ fn a_tree_that_moved_while_it_was_read_is_not_memoised() {
     assert_eq!(
         crate::tree_stamp::memoised_digest(&file, stamp.memo_key()),
         Some(digest)
+    );
+}
+
+/// A guard's check asks for the walk a unit stamping the root asks for, so
+/// the two share walks: behind a walk that is under way, both wait for the
+/// next one.
+#[test]
+fn a_guard_check_and_a_unit_wait_for_the_same_stamp_walk() {
+    let patience = std::time::Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    write_file(&dir.path().join("src/lib.rs"), "");
+    let root = TreeRoot::new(dir.path().to_path_buf(), b"workspace", &[]).walked();
+    let guard = GuardWalk {
+        root: root.clone(),
+        max_entries: 10,
+        stamp: stamp_root(&root, 10).unwrap(),
+    };
+    let key = (root.clone(), 10);
+    let (walking, wait_walking) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel::<()>();
+    // A walk of the root, held under way until it is released or the test
+    // has failed.
+    let held = std::thread::spawn({
+        let (key, root) = (key.clone(), root.clone());
+        move || {
+            STAMP_WALKS.run(&key, || {
+                walking.send(()).unwrap();
+                let _ = wait_release.recv();
+                walk_one_root(&root, 10)
+            })
+        }
+    });
+    wait_walking
+        .recv_timeout(patience)
+        .expect("the walk starts");
+    let (answered, wait_answered) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let answered = answered.clone();
+        move || answered.send(guard.holds())
+    });
+    std::thread::spawn({
+        let root = root.clone();
+        move || answered.send(stamp_roots(&[root], 10).is_ok())
+    });
+    let deadline = std::time::Instant::now() + patience;
+    while STAMP_WALKS.parked(&key) != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the check and the unit never waited for one walk"
+        );
+        std::thread::yield_now();
+    }
+    release.send(()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(wait_answered.recv_timeout(patience), Ok(true));
+    }
+    assert!(held.join().unwrap().is_ok());
+}
+
+/// What a [`tree_unit`] gave: its digest, and how many files it read.
+#[cfg(unix)]
+struct TreeUnit(std::sync::mpsc::Receiver<(Option<String>, u64)>);
+
+#[cfg(unix)]
+impl TreeUnit {
+    /// A timeout, not a join: a unit left waiting on a fold must fail the
+    /// test, not hang it.
+    fn finish(self) -> (Option<String>, u64) {
+        self.0
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the unit was left waiting")
+    }
+}
+
+/// One unit's digest of `tree`, taken on its own thread with its own memo
+/// database, and how many files it read for it. A unit given `hold` says
+/// when its fold is about to read its first file, and waits there until it
+/// is released.
+///
+/// Unix only, as are the tests that use it: elsewhere the guard does not
+/// read every file through the hook this holds a fold with.
+#[cfg(unix)]
+fn tree_unit(
+    tree: &Path,
+    memo: &Path,
+    now: std::time::SystemTime,
+    hold: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+) -> TreeUnit {
+    let (tree, memo) = (tree.to_path_buf(), memo.to_path_buf());
+    let (finished, wait_finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_file_hash_cache_schema(&db).unwrap();
+        let hasher = FileHasher::from_cache(FileHashCache::Borrowed(&db));
+        let mut hold = hold;
+        set_before_read(Some(Box::new(move |_| {
+            if let Some((reading, release)) = hold.take() {
+                reading.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        })));
+        let roots = vec![TreeRoot::new(tree, b"workspace", &[])];
+        let digest = tree_digest_memoised(roots, &hasher, 10, &memo, now);
+        set_before_read(None);
+        finished.send((digest, hasher.stats().cache_misses))
+    });
+    TreeUnit(wait_finished)
+}
+
+/// Wait until `units` units are in one fold of `tree`: the unit reading it
+/// and the units waiting for that.
+#[cfg(unix)]
+fn wait_for_units_in_one_fold(tree: &Path, memo: &Path, units: usize) {
+    let root = TreeRoot::new(tree.to_path_buf(), b"workspace", &[]);
+    let stamp = stamp_root(&root.walked(), 10).unwrap();
+    let fold = (
+        tree_digest_memo(memo, &root),
+        stamp.memo_key().to_owned(),
+        10,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while TREE_FOLDS.callers(&fold) != units {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the units never met in one fold"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// A unit that reads `tree` and is held at its first file, and the channels
+/// that say it got there and release it.
+#[cfg(unix)]
+fn held_tree_unit(
+    tree: &Path,
+    memo: &Path,
+    now: std::time::SystemTime,
+) -> (TreeUnit, std::sync::mpsc::Sender<()>) {
+    let (reading, wait_reading) = std::sync::mpsc::channel();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let unit = tree_unit(tree, memo, now, Some((reading, wait_release)));
+    wait_reading
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the unit reads the tree");
+    (unit, release)
+}
+
+/// Units of one workspace that miss the tree memo together share one fold: a
+/// unit that arrives while another reads the tree waits for it, and takes
+/// the digest the memo recorded without reading a file.
+#[cfg(unix)]
+#[test]
+fn units_that_miss_a_settled_tree_together_share_one_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (memo, tree) = (dir.path().join("memo"), dir.path().join("tree"));
+    write_file(&tree.join("src/lib.rs"), "pub fn a() {}\n");
+    let settled = std::time::SystemTime::now() + crate::tree_stamp::TreeStamp::SETTLE;
+
+    let (reader, release) = held_tree_unit(&tree, &memo, settled);
+    let waiter = tree_unit(&tree, &memo, settled, None);
+    wait_for_units_in_one_fold(&tree, &memo, 2);
+    release.send(()).unwrap();
+
+    let (digest, read) = reader.finish();
+    assert!(digest.is_some());
+    assert_eq!(read, 1);
+    assert_eq!(waiter.finish(), (digest, 0), "took the fold under way");
+}
+
+/// A fold of a tree that moved while it was read is the reading unit's
+/// alone. A name that came and went directly under the root leaves every
+/// entry as it was, so a unit that stamps the tree afterwards waits on that
+/// fold. The memo refuses its digest, and the unit reads the tree itself.
+#[cfg(unix)]
+#[test]
+fn a_unit_reads_a_tree_itself_when_it_moved_under_the_fold_it_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (memo, tree) = (dir.path().join("memo"), dir.path().join("tree"));
+    write_file(&tree.join("a.txt"), "a");
+    let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+    filetime::set_file_mtime(tree.join("a.txt"), old).unwrap();
+    filetime::set_file_mtime(&tree, old).unwrap();
+    // Settled for the unit that stamps the root after the name went, too.
+    let settled = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+
+    let (reader, release) = held_tree_unit(&tree, &memo, settled);
+    write_file(&tree.join("transient.txt"), "t");
+    std::fs::remove_file(tree.join("transient.txt")).unwrap();
+    let waiter = tree_unit(&tree, &memo, settled, None);
+    wait_for_units_in_one_fold(&tree, &memo, 2);
+    release.send(()).unwrap();
+
+    let (digest, _) = reader.finish();
+    assert!(digest.is_some());
+    assert_eq!(waiter.finish(), (digest, 1), "the same bytes, read again");
+}
+
+/// A fold that could not read a file is its unit's alone too: only a change
+/// time would show the file becoming readable, so the memo refuses the
+/// digest, and a unit that waited on the fold reads the tree itself.
+#[cfg(unix)]
+#[test]
+fn a_unit_reads_a_tree_itself_when_the_fold_it_waited_for_could_not_read_a_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (memo, tree) = (dir.path().join("memo"), dir.path().join("tree"));
+    write_file(&tree.join("a.txt"), "a");
+    let secret = tree.join("secret.env");
+    write_file(&secret, "A=1");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&secret).is_ok() {
+        eprintln!("skipped: this user reads past permissions");
+        return;
+    }
+    let settled = std::time::SystemTime::now() + crate::tree_stamp::TreeStamp::SETTLE;
+
+    let (reader, release) = held_tree_unit(&tree, &memo, settled);
+    let waiter = tree_unit(&tree, &memo, settled, None);
+    wait_for_units_in_one_fold(&tree, &memo, 2);
+    release.send(()).unwrap();
+
+    let (digest, read) = reader.finish();
+    assert!(digest.is_some());
+    assert_eq!(read, 1, "all but the file it cannot read");
+    assert_eq!(
+        waiter.finish(),
+        (digest, 1),
+        "the same marker, from its own read"
     );
 }
 
@@ -18020,7 +21007,7 @@ fn guard_stamp_collection_respects_kinds_exclusions_and_build_tags() {
     let root = TreeRoot::new(dir.path().to_path_buf(), b"workspace", &["excluded"])
         .skipping_build_dirs()
         .walked();
-    let stamped = stamp_roots(std::slice::from_ref(&root), 20, true)
+    let stamped = stamp_roots(std::slice::from_ref(&root), 20)
         .unwrap()
         .pop()
         .unwrap();
@@ -18046,15 +21033,8 @@ fn guard_stamp_collection_respects_kinds_exclusions_and_build_tags() {
     } else {
         assert!(collected.is_empty());
     }
-    let default = stamp_roots(std::slice::from_ref(&root), 20, false)
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert!(default.small_files.is_empty());
-    assert_eq!(stamped.stamp.digest, default.stamp.digest);
-    assert_eq!(stamped.entries, default.entries);
     assert!(matches!(
-        stamp_roots(&[root], 1, true),
+        stamp_roots(&[root], 1),
         Err(StampRefusal::TooLarge(0))
     ));
 }
@@ -18085,11 +21065,7 @@ fn guard_file_memos_do_not_merge_lossy_path_spellings() {
     write_file(&paths[0], "first");
     write_file(&paths[1], "other");
     let roots = [TreeRoot::new(dir.path().to_path_buf(), b"workspace", &[]).walked()];
-    assert!(
-        stamp_roots(&roots, 10, true).unwrap()[0]
-            .small_files
-            .is_empty()
-    );
+    assert!(stamp_roots(&roots, 10).unwrap()[0].small_files.is_empty());
     let db = rusqlite::Connection::open_in_memory().unwrap();
     ensure_file_hash_cache_schema(&db).unwrap();
     let hasher = FileHasher::from_cache(FileHashCache::Borrowed(&db));
@@ -18503,6 +21479,7 @@ fn a_row_observed_inside_the_settle_window_is_never_memoised_however_late_the_fl
         mtime_ns: 1,
         ctime_ns: 1,
         inode: 7,
+        refs_id: None,
     };
     let hasher = FileHasher::from_cache(FileHashCache::Borrowed(&db));
     for (path, observed_ns) in [
@@ -19307,6 +22284,8 @@ fn key_computation_returns_unit_identity() {
         "src/lib.rs",
         "-C",
         "extra-filename=-843f02d6a46ebef1",
+        "-C",
+        "metadata=5a389f3abfd1976d",
         "--extern",
         "foo_old=/w/target/debug/deps/libfoo-0532daf0ee3516f0.rlib",
     ]
@@ -19331,6 +22310,7 @@ fn key_computation_returns_unit_identity() {
         Some("843f02d6a46ebef1"),
         "the compile's own `-C extra-filename`"
     );
+    assert_eq!(outputs.unit_metadata.as_deref(), Some("5a389f3abfd1976d"));
 
     let units = outputs.extern_units.expect("recorded with the digests");
     assert_eq!(
@@ -19492,6 +22472,49 @@ fn hash_within_spends_its_budget_only_on_files_the_memo_lacks() {
         memoised.hash_within(&file, &mut budget).is_none(),
         "a row for other bytes is no memo"
     );
+}
+
+/// Cargo can pass one dependency as `.rlib` and `.rmeta` under one name. Both
+/// digests are recorded, so a change in either names the dependency.
+#[test]
+fn a_dependency_passed_twice_records_both_digests() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let rlib = dir.path().join("libdep-0532daf0ee3516f0.rlib");
+    let rmeta = dir.path().join("libdep-0532daf0ee3516f0.rmeta");
+    std::fs::write(&rmeta, b"rmeta").unwrap();
+    let record = |rlib_bytes: &[u8]| {
+        std::fs::write(&rlib, rlib_bytes).unwrap();
+        let args: Vec<String> = [
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "src/lib.rs".to_string(),
+            "--extern".to_string(),
+            format!("dep={}", rlib.display()),
+            "--extern".to_string(),
+            format!("dep={}", rmeta.display()),
+        ]
+        .to_vec();
+        let mut parsed = RustcArgs::parse(&args).unwrap();
+        parsed.source_file = None;
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &parsed,
+            &FileHasher::new(),
+            &PathNormalizer::empty(),
+            &KeyEnv::default(),
+        );
+        (key.unwrap(), outputs.externs.unwrap()["dep"].clone())
+    };
+    let (first_key, first) = record(b"one");
+    let (second_key, second) = record(b"two");
+    assert_ne!(first_key, second_key);
+    assert_ne!(first, second, "the .rlib changed, the .rmeta did not");
+    let (first_rlib, first_rmeta) = first.split_once('+').unwrap();
+    let (second_rlib, second_rmeta) = second.split_once('+').unwrap();
+    assert_ne!(first_rlib, second_rlib);
+    assert_eq!(first_rmeta, second_rmeta);
+    assert_eq!(first_rlib.len(), KEY_FIELD_HEX);
 }
 
 /// True if a bare `rustc` is invocable. `compute_cache_key` forks
@@ -20451,6 +23474,59 @@ fn key_matrix_direct_remap_path_prefix_is_keyed_portably_and_in_order() {
     );
 }
 
+#[test]
+fn key_matrix_remap_path_scope_keys_every_occurrence_in_order() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    let key = |extra: &[&str]| key_of_flags(&flag_base(&source, extra));
+
+    let none = key(&[]);
+    let all = key(&["--remap-path-scope=all"]);
+    let object = key(&["--remap-path-scope=object"]);
+    assert_ne!(none, all, "adding a scope must change the key");
+    assert_ne!(none, object, "adding a scope must change the key");
+    assert_ne!(all, object, "the scope decides which outputs keep a path");
+    assert_eq!(
+        object,
+        key(&["--remap-path-scope", "object"]),
+        "both rustc spellings are equivalent"
+    );
+
+    // Rustc refuses the flag twice. A hit on the key of one of the values would
+    // hide that error.
+    let all_object = key(&["--remap-path-scope=all", "--remap-path-scope=object"]);
+    let object_all = key(&["--remap-path-scope=object", "--remap-path-scope=all"]);
+    assert_ne!(all_object, object, "a repeat is not its last value");
+    assert_ne!(all_object, all, "a repeat is not its first value");
+    assert_ne!(all_object, object_all, "a repeat keeps its order");
+}
+
+/// kunobi-ninja/kache#2307: Cargo's `trim-paths` passes `--remap-path-scope` to
+/// every crate, and each one logged the unknown-flag warning.
+#[test]
+fn remap_path_scope_is_not_reported_as_an_unmodeled_flag() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    let log = |flag: &str| with_key_trace(|| key_of_flags(&flag_base(&source, &[flag]))).1;
+
+    let known = log("--remap-path-scope=all");
+    assert!(
+        known.contains("[key:mylib] argv --remap-path-scope=all"),
+        "{known}"
+    );
+    assert!(!known.contains("unmodeled rustc flag"), "{known}");
+    let unknown = log("--future-kache-flag=all");
+    assert!(
+        unknown.contains("1 unmodeled rustc flag(s)")
+            && unknown.contains("--future-kache-flag=all"),
+        "{unknown}"
+    );
+}
+
 /// The cross-checkout fix (v14): a build system's own `--remap-path-prefix`
 /// (Firefox `--enable-path-remapping`) carries the checkout path on its
 /// `from` side, so two clones at different paths must still hash identically
@@ -21075,6 +24151,51 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
     unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
     assert_eq!(identity.as_deref(), Some("my-ld 9.9"));
     assert_eq!(missing, None, "a linker that cannot run has no identity");
+}
+
+/// A driver that forwards `--version` to the `cc` its environment selects (a
+/// link driver that only swaps the linker) answers for that compiler, so the
+/// identity follows the environment. A memo keyed by the driver file served
+/// the first environment's banner to every later one: two C drivers, one key.
+#[cfg(unix)]
+#[test]
+fn a_forwarding_drivers_linker_identity_follows_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let driver = dir.path().join("link-driver");
+    kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexec cc \"$@\"\n");
+    for (host, banner) in [("host", "cc (GCC) 16.2.1"), ("shell", "gcc (GCC) 15.3.0")] {
+        let bin = dir.path().join(host);
+        std::fs::create_dir(&bin).unwrap();
+        kache_fs::testutil::write_executable(
+            &bin.join("cc"),
+            format!("#!/bin/sh\necho '{banner}'\n"),
+        );
+    }
+    let args = RustcArgs::parse(&[
+        "rustc".to_string(),
+        "src/main.rs".to_string(),
+        "-C".to_string(),
+        format!("linker={}", driver.display()),
+    ])
+    .unwrap();
+    let identity_in = |bin: &str| {
+        let env = InvocationEnv::from_parts(
+            [
+                ("PATH", dir.path().join(bin)),
+                ("KACHE_CACHE_DIR", store.clone()),
+            ],
+            Some(dir.path().to_owned()),
+            None,
+            dir.path().to_owned(),
+        );
+        get_linker_identity_for(&args, &env)
+    };
+    assert_eq!(identity_in("host").as_deref(), Some("cc (GCC) 16.2.1"));
+    assert_eq!(identity_in("shell").as_deref(), Some("gcc (GCC) 15.3.0"));
+    // A repeated lookup can use the first environment's cached answer.
+    std::fs::remove_file(dir.path().join("host/cc")).unwrap();
+    assert_eq!(identity_in("host").as_deref(), Some("cc (GCC) 16.2.1"));
 }
 
 #[test]
@@ -21985,6 +25106,84 @@ mod build_script_target_paths {
         }
     }
 
+    #[test]
+    fn only_msvc_rlibs_with_loose_native_objects_gain_an_alternate_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let target = unit.workspace.join("target");
+        let out = Unit::out_dir(&target);
+        let path = out.join("libfoo.a");
+        let make_key = |extra: &[&str]| {
+            unit.key(
+                Some(&target),
+                Some(&out),
+                &[native(&out)],
+                "rlib",
+                extra,
+                None,
+            )
+        };
+        let ordinary = ["--target=x86_64-pc-windows-msvc", "-lstatic=foo"];
+        // `-bundle`: the rlib carries none of the library, which reaches the
+        // key only through the archive scan.
+        let unbundled = ["--target=x86_64-pc-windows-msvc", "-lstatic:-bundle=foo"];
+        let mut original = crate::native_archive::indexed_coff_archive_for_tests(b"original");
+        std::fs::write(&path, &original).unwrap();
+        // cc-rs creates two names for identical bytes. Both the declared
+        // library and the archive scan contribute to both keys.
+        let alias = out.join("foo.lib");
+        std::fs::write(&alias, &original).unwrap();
+        let first = make_key(&ordinary);
+        let loose = first.1.loose_coff_key.unwrap();
+        let first_unbundled = make_key(&unbundled);
+        let loose_unbundled = first_unbundled.1.loose_coff_key.unwrap();
+        original[8 + 16..8 + 28].copy_from_slice(b"1750000000  ");
+        for p in [&path, &alias] {
+            std::fs::write(p, &original).unwrap();
+        }
+        let rebuilt = make_key(&ordinary);
+        assert_ne!(first.0, rebuilt.0);
+        assert_eq!(rebuilt.1.loose_coff_key.as_deref(), Some(loose.as_str()));
+        let rebuilt_unbundled = make_key(&unbundled);
+        assert_ne!(first_unbundled.0, rebuilt_unbundled.0);
+        assert_eq!(
+            rebuilt_unbundled.1.loose_coff_key.as_deref(),
+            Some(loose_unbundled.as_str())
+        );
+        // Nothing named at all: the scanned archives still give the variant.
+        assert!(
+            make_key(&["--target=x86_64-pc-windows-msvc"])
+                .1
+                .loose_coff_key
+                .is_some()
+        );
+        for flags in [
+            vec![
+                "--target=x86_64-pc-windows-msvc",
+                "-lstatic:+whole-archive=foo",
+            ],
+            vec![
+                "--target=x86_64-pc-windows-msvc",
+                "-Zpacked-bundled-libs",
+                "-lstatic=foo",
+            ],
+            vec!["--target=x86_64-unknown-linux-gnu", "-lstatic=foo"],
+        ] {
+            assert!(make_key(&flags).1.loose_coff_key.is_none(), "{flags:?}");
+        }
+        let changed = crate::native_archive::indexed_coff_archive_for_tests(b"modified");
+        for p in [&path, &alias] {
+            std::fs::write(p, &changed).unwrap();
+        }
+        let changed = make_key(&ordinary);
+        assert_ne!(rebuilt.0, changed.0);
+        assert_ne!(changed.1.loose_coff_key.unwrap(), loose);
+        for p in [&path, &alias] {
+            std::fs::write(p, gnu_ar_named_object("other.obj", b"opaque")).unwrap();
+        }
+        assert!(make_key(&ordinary).1.loose_coff_key.is_none());
+    }
+
     fn native(path: &Path) -> String {
         format!("native={}", path.to_str().unwrap())
     }
@@ -21998,6 +25197,269 @@ mod build_script_target_paths {
             b.1.fields.unwrap()["link"],
             "{why}"
         );
+    }
+
+    /// The key does not read an ELF shared library, so a linked output keeps
+    /// the name of a nested target dir that holds one.
+    #[test]
+    fn shared_libraries_keep_linked_outputs_of_nested_target_dirs_apart() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let elf = |e_type: [u8; 2], tail: &[u8]| {
+            let mut bytes = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+            bytes.extend_from_slice(&e_type);
+            bytes.extend_from_slice(tail);
+            bytes
+        };
+        for (file, first, second) in [
+            ("libx.so", elf([3, 0], b"one"), elf([3, 0], b"two")),
+            ("libx.so.1", elf([3, 0], b"one"), elf([3, 0], b"two")),
+            // MinGW links a DLL directly.
+            ("x.DLL", b"MZ one".to_vec(), b"MZ two".to_vec()),
+            // `-l dylib:+verbatim=plugin`.
+            ("plugin", elf([0, 3], b"one"), elf([0, 3], b"two")),
+            // A linker script.
+            (
+                "libs.so",
+                b"INPUT(libx.so.1)".to_vec(),
+                b"INPUT(libx.so.2)".to_vec(),
+            ),
+        ] {
+            for (crate_type, extra) in [("bin", &[][..]), ("lib", &["--test"][..])] {
+                // Only a Linux host links for ELF by default.
+                if crate_type == "bin" && !cfg!(target_os = "linux") {
+                    continue;
+                }
+                let [a, b] = [("target-a", &first), ("target-b", &second)].map(|(name, bytes)| {
+                    let target = unit.workspace.join(name);
+                    let out = target.join("debug/build/x-sys-0123456789abcdef/out");
+                    let _ = std::fs::remove_dir_all(&out);
+                    std::fs::create_dir_all(&out).unwrap();
+                    std::fs::write(out.join(file), bytes).unwrap();
+                    unit.key(
+                        Some(&target),
+                        None,
+                        &[native(&out)],
+                        crate_type,
+                        extra,
+                        None,
+                    )
+                });
+                assert_distinct_link(a, b, &format!("{file} {crate_type}"));
+            }
+        }
+
+        let out = unit.workspace.join("shapes");
+        std::fs::create_dir(&out).unwrap();
+        assert!(!may_hold_shared_library(&out));
+        assert!(!may_hold_shared_library(&unit.workspace.join("absent")));
+        std::fs::write(out.join("x.o"), elf([1, 0], b"object")).unwrap();
+        std::fs::write(out.join("libx.a"), b"!<arch>\n").unwrap();
+        std::fs::write(out.join("notes.solution"), b"\x7fELF").unwrap();
+        std::fs::write(out.join("raw"), b"not an elf file\0\x03\0").unwrap();
+        assert!(!may_hold_shared_library(&out));
+        #[cfg(unix)]
+        {
+            let link = out.join("libx.so");
+            std::os::unix::fs::symlink(out.join("gone"), &link).unwrap();
+            assert!(may_hold_shared_library(&out), "a dangling link");
+            std::fs::remove_file(&link).unwrap();
+            assert!(may_hold_shared_library(&out.join("x.o")), "unreadable");
+        }
+    }
+
+    /// Target dirs inside the workspace share a search path's spelling, so
+    /// only the archive bytes keep their keys apart.
+    #[test]
+    fn nested_target_dirs_share_a_key_only_for_the_same_archive_bytes() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let targets = ["target-a", "target-b"].map(|name| unit.workspace.join(name));
+        let outs = targets.each_ref().map(|target| Unit::out_dir(target));
+        let set_second = |bytes: &[u8]| {
+            std::fs::write(
+                outs[1].join("libfoo.a"),
+                gnu_ar_named_object("foo.o", bytes),
+            )
+            .unwrap();
+        };
+        let keys = |kind: &str, crate_type: &str| {
+            [0, 1].map(|i| {
+                let search = format!("{kind}{}", outs[i].display());
+                unit.key(
+                    Some(&targets[i]),
+                    Some(&outs[i]),
+                    &[search],
+                    crate_type,
+                    &[],
+                    None,
+                )
+            })
+        };
+        for kind in ["native=", "all=", ""] {
+            set_second(b"object");
+            let [a, b] = keys(kind, "rlib");
+            assert_eq!(a.0, b.0, "{kind}: same bytes");
+            set_second(b"another object");
+            for crate_type in ["rlib", "staticlib"] {
+                let [a, b] = keys(kind, crate_type);
+                assert_distinct_link(a, b, &format!("{kind} {crate_type}: other bytes"));
+            }
+        }
+    }
+
+    /// Only a unit that links, reading a dir that may hold a shared library,
+    /// keeps the target dir's name in the path.
+    #[test]
+    fn a_nested_search_path_keeps_the_target_name_only_beside_a_shared_library() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let target = unit.workspace.join("target-a");
+        let [plain, shared] = ["plain", "shared"].map(|name| {
+            let dir = target.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        std::fs::write(shared.join("libx.so.1"), b"library").unwrap();
+        let normalizer = PathNormalizer::from_invocation(Some(&unit.workspace), &unit.invocation)
+            .with_target_dir(Some(&target));
+        let kept = |dir: &Path, flags: &[&str]| {
+            let argv = ["rustc", "--crate-name=mylib", "lib.rs"]
+                .iter()
+                .chain(flags)
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>();
+            let args = RustcArgs::parse_for(&argv, &unit.invocation).unwrap();
+            let path = dir.to_str().unwrap();
+            link_search_spelling(&args, path, &normalizer).contains("target-a")
+        };
+        for linked in [
+            &["--crate-type=bin"][..],
+            &["--crate-type=proc-macro"],
+            &["--crate-type=lib", "--test"],
+        ] {
+            assert!(kept(&shared, linked), "{linked:?}");
+            assert!(!kept(&plain, linked), "{linked:?}");
+        }
+        assert!(!kept(&shared, &["--crate-type=rlib"]));
+    }
+
+    /// An rlib's key does not read an archive outside the unit's own OUT_DIR,
+    /// so two nested target dirs that hold different ones share the key. The
+    /// key then has to hand the dir to the store-time bundle audit, which
+    /// refuses the rlib. A unit that links the archive scans the dir instead.
+    #[test]
+    fn an_unscanned_archive_in_nested_target_dirs_is_left_to_the_audit() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let shapes: &[&str] = if cfg!(unix) {
+            &["sibling", "symlink"]
+        } else {
+            &["sibling"]
+        };
+        for shape in shapes {
+            let keys = |crate_type: &str| {
+                [
+                    ("target-a", &b"object"[..]),
+                    ("target-b", b"another object"),
+                ]
+                .map(|(name, bytes)| {
+                    let target = unit.workspace.join(name);
+                    let own = Unit::out_dir(&target);
+                    let sibling = target.join("debug/build/dep-sys-0123456789abcdef/out");
+                    std::fs::create_dir_all(&sibling).unwrap();
+                    std::fs::write(
+                        sibling.join("libdep.a"),
+                        gnu_ar_named_object("dep.o", bytes),
+                    )
+                    .unwrap();
+                    let search = if *shape == "symlink" {
+                        let link = own.join("linked");
+                        let _ = std::fs::remove_file(&link);
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+                        link
+                    } else {
+                        sibling
+                    };
+                    let key = unit.key(
+                        Some(&target),
+                        Some(&own),
+                        &[native(&search)],
+                        crate_type,
+                        &[],
+                        None,
+                    );
+                    (search, key)
+                })
+            };
+            let [a, b] = keys("rlib");
+            assert_eq!(a.1.0, b.1.0, "{shape}: the key cannot tell them apart");
+            for (search, (_, outputs)) in [a, b] {
+                let native = outputs.native_archives.unwrap();
+                assert!(native.archives.is_empty(), "{shape}");
+                assert_eq!(native.dirs, [search], "{shape}");
+            }
+            let [(_, a), (_, b)] = keys("staticlib");
+            assert_distinct_link(a, b, &format!("{shape}: a staticlib scans the dir"));
+        }
+    }
+
+    /// The key holds a sysroot's path and none of its files, so two target
+    /// dirs in one workspace keep their sysroots apart. The same goes for a
+    /// path in a flag kache does not model.
+    #[test]
+    fn path_only_inputs_in_nested_target_dirs_stay_apart() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let keys = |flag: Option<&str>| {
+            ["target-a", "target-b"].map(|name| {
+                let target = unit.workspace.join(name);
+                let extra = flag.map(|flag| format!("{flag}={}", target.join("sysroot").display()));
+                let extra: Vec<&str> = extra.as_deref().into_iter().collect();
+                unit.key(Some(&target), None, &[], "rlib", &extra, None)
+            })
+        };
+        let [a, b] = keys(None);
+        assert_eq!(a.0, b.0, "the target dir's name alone keys nothing");
+        let [a, b] = keys(Some("--sysroot"));
+        assert_distinct_link(a, b, "--sysroot");
+        let [a, b] = keys(Some("--kache-unmodeled"));
+        assert_ne!(a.0, b.0, "an unmodeled flag");
+    }
+
+    /// The key trace shows the profile-relative OUT_DIR an rlib's own native
+    /// search path folds as, in place of its `link_search:` line.
+    #[cfg(unix)]
+    #[test]
+    fn own_out_dir_native_search_is_traced_as_folded() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let target = unit.workspace.join("target");
+        let out = Unit::out_dir(&target);
+        let (_, log) = with_key_trace(|| {
+            unit.key(
+                Some(&target),
+                Some(&out),
+                &[native(&out)],
+                "rlib",
+                &[],
+                None,
+            )
+        });
+        assert!(
+            log.contains(
+                "[key:mylib] link_search_native_out_dir:build/foo-sys-0123456789abcdef/out"
+            ),
+            "{log}"
+        );
+        assert!(!log.contains("[key:mylib] link_search:"), "{log}");
     }
 
     #[test]
@@ -22070,11 +25532,11 @@ mod build_script_target_paths {
     fn native_target_alias_excludes_other_search_kinds_outputs_and_unremapped_units() {
         let _lock = key_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let unit = Unit::new(dir.path());
+        let mut unit = Unit::new(dir.path());
         let a = unit.workspace.join("target-a");
         let b = unit.workspace.join("target-b");
-        let out_a = Unit::out_dir(&a);
-        let out_b = Unit::out_dir(&b);
+        let out_a = Unit::out_dir_in(&a, "debug");
+        let out_b = Unit::out_dir_in(&b, "alt");
         for (kind, crate_type, extra) in [
             ("all=", "rlib", &[][..]),
             ("", "rlib", &[][..]),
@@ -22087,7 +25549,8 @@ mod build_script_target_paths {
             ("native=", "rlib", &["-Cinstrument-coverage"][..]),
             ("native=", "rlib", &["--cfg=trybuild"][..]),
         ] {
-            let key = |target: &Path, out: &Path| {
+            let mut key = |target: &Path, profile: &'static str, out: &Path| {
+                unit.profile = profile;
                 unit.key(
                     Some(target),
                     Some(out),
@@ -22098,8 +25561,8 @@ mod build_script_target_paths {
                 )
             };
             assert_distinct_link(
-                key(&a, &out_a),
-                key(&b, &out_b),
+                key(&a, "debug", &out_a),
+                key(&b, "alt", &out_b),
                 &format!("{kind} {crate_type} {extra:?}"),
             );
         }
@@ -22114,12 +25577,13 @@ mod build_script_target_paths {
             no_remap.invocation.home_dir().map(Path::to_path_buf),
             no_remap.invocation.temp_dir().to_path_buf(),
         );
-        let key = |target: &Path, out: &Path| {
+        let mut key = |target: &Path, profile: &'static str, out: &Path| {
+            no_remap.profile = profile;
             no_remap.key(Some(target), Some(out), &[native(out)], "rlib", &[], None)
         };
         assert_distinct_link(
-            key(&a, &out_a),
-            key(&b, &out_b),
+            key(&a, "debug", &out_a),
+            key(&b, "alt", &out_b),
             "normalization opt-out retains search path identity",
         );
     }
@@ -22128,12 +25592,16 @@ mod build_script_target_paths {
     fn native_target_alias_requires_an_absolute_scanned_path_and_unit_target() {
         let _lock = key_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let unit = Unit::new(dir.path());
+        let mut unit = Unit::new(dir.path());
         let targets = [
             unit.workspace.join("target-a"),
             unit.workspace.join("target-b"),
         ];
-        let outs = targets.each_ref().map(|target| Unit::out_dir(target));
+        let profiles = ["debug", "alt"];
+        let outs = [
+            Unit::out_dir_in(&targets[0], profiles[0]),
+            Unit::out_dir_in(&targets[1], profiles[1]),
+        ];
         for case in [
             "no-target",
             "no-out-dir",
@@ -22146,18 +25614,20 @@ mod build_script_target_paths {
             "empty-suffix",
         ] {
             let keys = [0, 1].map(|i| {
-                let (target, out) = (&targets[i], &outs[i]);
+                let (target, profile, out) = (&targets[i], profiles[i], &outs[i]);
+                let profile_dir = target.join(profile);
+                unit.profile = profile;
                 let relative = out.strip_prefix(&unit.workspace).unwrap();
                 let search = match case {
                     "relative-search" => relative.to_path_buf(),
-                    "outside-out-dir" => target.join("debug/build/other/out"),
+                    "outside-out-dir" => profile_dir.join("build/other/out"),
                     "outside-target" => unit
                         .workspace
                         .join(target.file_name().unwrap())
                         .with_extension("external"),
                     "parent-component" => out.join("../out"),
-                    "parent-escape" => target.join("../escape"),
-                    "empty-suffix" => target.clone(),
+                    "parent-escape" => profile_dir.join("../escape"),
+                    "empty-suffix" => profile_dir.clone(),
                     _ => out.clone(),
                 };
                 if matches!(case, "parent-component" | "parent-escape") {
@@ -22289,13 +25759,14 @@ mod build_script_target_paths {
     fn native_target_alias_never_admits_an_unscanned_symlink_escape() {
         let _lock = key_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let unit = Unit::new(dir.path());
+        let mut unit = Unit::new(dir.path());
         let external = unit.workspace.join("external");
         std::fs::create_dir(&external).unwrap();
         std::fs::write(external.join("libfoo.a"), gnu_ar_one_object(b"object")).unwrap();
-        let keys = ["target-a", "target-b"].map(|name| {
+        let keys = [("target-a", "debug"), ("target-b", "alt")].map(|(name, profile)| {
+            unit.profile = profile;
             let target = unit.workspace.join(name);
-            let out = Unit::out_dir(&target);
+            let out = Unit::out_dir_in(&target, profile);
             let alias = out.join("escape");
             std::os::unix::fs::symlink(&external, &alias).unwrap();
             unit.key(
@@ -22369,6 +25840,74 @@ mod build_script_target_paths {
 }
 
 #[test]
+fn old_shared_archive_keys_are_retired_for_static_and_import_libraries() {
+    let _lock = key_test_lock();
+    let invocation = InvocationEnv::capture();
+    let parse = |flags: &[&str]| {
+        let argv = ["rustc", "src/lib.rs"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        RustcArgs::parse_for(&argv, &invocation).unwrap()
+    };
+    let linux = Some("x86_64-unknown-linux-gnu");
+    let windows = Some("x86_64-pc-windows-msvc");
+    assert!(checkout_archive_admission(&parse(&[]), linux, false));
+    for (kind, target, custom, expected) in [
+        ("rlib,staticlib", linux, false, true),
+        ("staticlib", linux, false, true),
+        ("staticlib", windows, false, true),
+        ("cdylib", windows, false, true),
+        ("dylib", windows, false, true),
+        ("proc-macro", windows, false, true),
+        ("cdylib", linux, true, true),
+        ("cdylib", None, false, true),
+        ("cdylib", linux, false, false),
+        ("rlib", windows, false, false),
+        ("bin", windows, false, true),
+        ("bin", Some("x86_64-pc-windows-gnu"), false, true),
+        ("bin", linux, false, false),
+        ("bin", None, false, true),
+        ("bin", linux, true, true),
+    ] {
+        let args = parse(&["--crate-type", kind]);
+        assert_eq!(
+            checkout_archive_admission(&args, target, custom),
+            expected,
+            "{kind} {target:?} {custom}"
+        );
+    }
+    for (flags, expected) in [
+        (
+            ["--crate-type=rlib", "--emit=link", "-o", "custom.LIB"],
+            true,
+        ),
+        (
+            ["--crate-type=rlib", "--emit=metadata", "-o", "custom.A"],
+            true,
+        ),
+        (
+            ["--crate-type=bin", "--emit=metadata", "-o", "app.rmeta"],
+            false,
+        ),
+        (
+            ["--crate-type=rlib", "--emit=link", "-o", "custom.rlib"],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            checkout_archive_admission(&parse(&flags), linux, false),
+            expected,
+            "{flags:?}"
+        );
+    }
+    let harness = parse(&["--crate-type", "lib", "--test"]);
+    assert!(checkout_archive_admission(&harness, windows, false));
+    assert!(!checkout_archive_admission(&harness, linux, false));
+}
+
+#[test]
 fn pdb_pairing_admission_is_scoped_to_windows_or_custom_linked_executables() {
     let _lock = key_test_lock();
     let invocation = InvocationEnv::capture();
@@ -22434,7 +25973,7 @@ fn pdb_pairing_admission_is_scoped_to_windows_or_custom_linked_executables() {
 }
 
 #[test]
-fn a_windows_executable_full_key_carries_the_pdb_admission_namespace() {
+fn a_windows_executable_full_key_carries_pdb_and_archive_admission_namespaces() {
     let _lock = key_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
@@ -22475,10 +26014,56 @@ fn a_windows_executable_full_key_carries_the_pdb_admission_namespace() {
         &KeyEnv::from_invocation(&invocation),
     );
     key.unwrap();
+    let fields = output.fields.unwrap();
+    assert!(fields.contains_key("pe_pdb_admission"));
     assert!(
-        output.fields.unwrap().contains_key("pe_pdb_admission"),
-        "legacy producers cannot write this namespace"
+        fields.contains_key("checkout_archive"),
+        "a producer that checked the EXE/PDB pair could still store an unscanned import library"
     );
+}
+
+#[test]
+fn archive_keys_record_the_checkout_scan_admission() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, "pub fn value() {}").unwrap();
+    let invocation = client_invocation(dir.path(), &[("OUT_DIR", None)]);
+    for (kind, emit, expected) in [
+        ("staticlib", "link", true),
+        ("rlib", "link", false),
+        ("staticlib", "metadata", false),
+    ] {
+        let args = RustcArgs::parse_for(
+            &[
+                "rustc".into(),
+                source.to_str().unwrap().into(),
+                "--crate-name=app".into(),
+                format!("--crate-type={kind}"),
+                format!("--emit={emit}"),
+            ],
+            &invocation,
+        )
+        .unwrap();
+        provide_dep_info(
+            DepInfo {
+                source_files: vec![source.clone()],
+                env_deps: vec![],
+            },
+            None,
+        );
+        let (key, output) = compute_cache_key_with_outputs(
+            &args,
+            &FileHasher::new_for(&invocation),
+            &PathNormalizer::from_invocation(Some(dir.path()), &invocation),
+            &KeyEnv::from_invocation(&invocation),
+        );
+        key.unwrap();
+        assert_eq!(
+            output.fields.unwrap().contains_key("checkout_archive"),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -23895,4 +27480,636 @@ fn a_small_windows_source_is_hashed_from_the_memo_in_the_next_process() {
     let edited = FileHasher::persistent(&db);
     assert_ne!(edited.hash(&source).unwrap(), hash);
     assert_eq!(edited.stats().cache_misses, 1);
+}
+
+/// A crate that embeds a folder with rust-embed (the canonical
+/// `\\?\C:\…\a.svg`) and also includes each file through
+/// `concat!(env!("CARGO_MANIFEST_DIR"), "/…/a.svg")` (`C:\…/a.svg`) names it
+/// twice on Windows: the file is read once and both spellings get its hash.
+#[cfg(windows)]
+#[test]
+fn a_windows_file_named_twice_in_one_closure_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("icons").join("bot.svg");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"<svg/>").unwrap();
+    let changed = dir.path().join("icons").join("changed.svg");
+    std::fs::write(&changed, b"<svg/>").unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let spellings = |name: &str| {
+        let verbatim = std::fs::canonicalize(dir.path().join("icons").join(name)).unwrap();
+        let plain = PathBuf::from(format!(
+            "{}/icons/{name}",
+            root.to_str().unwrap().trim_start_matches(r"\\?\")
+        ));
+        assert_ne!(verbatim, plain, "two spellings of one file");
+        (verbatim, plain)
+    };
+    let hasher = FileHasher::persistent(&dir.path().join("index.db"));
+    // Only a settled stamp carries a hash to another spelling, as for a memo
+    // row: a file written just now is read under each spelling.
+    let fresh = dir.path().join("icons").join("fresh.svg");
+    std::fs::write(&fresh, b"<svg/>").unwrap();
+    let (fresh_verbatim, fresh_plain) = spellings("fresh.svg");
+    hasher.hash(&fresh_verbatim).unwrap();
+    hasher.hash(&fresh_plain).unwrap();
+    assert_eq!(
+        hasher.stats().cache_misses,
+        2,
+        "an unsettled stamp carries no hash"
+    );
+    // Std cannot set NTFS's change time back, so wait the settling out.
+    std::thread::sleep(std::time::Duration::from_nanos(
+        u64::try_from(HASH_SETTLE_NS).unwrap() + 100_000_000,
+    ));
+    let (verbatim, plain) = spellings("bot.svg");
+    let first = hasher.hash(&verbatim).unwrap();
+    assert_eq!(hasher.hash(&plain).unwrap(), first);
+    assert_eq!(
+        hasher.stats().cache_misses,
+        3,
+        "the second spelling reuses the first read"
+    );
+    // Each spelling keeps a stamp under its own path, which the env-use scan
+    // and the checks after the compile stat again: the first one's would
+    // read as a changed file there.
+    for spelling in [&verbatim, &plain] {
+        let recent = hasher
+            .recent_hashes
+            .borrow()
+            .get(spelling)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            recent.fingerprint,
+            Some(FileFingerprint::from_path(spelling).unwrap())
+        );
+    }
+    hasher
+        .env_dep_use(&plain, "OUT_DIR")
+        .expect("the second spelling scans as unchanged");
+    // Another file is still read.
+    let other = dir.path().join("icons").join("other.svg");
+    std::fs::write(&other, b"<svg/>").unwrap();
+    hasher.hash(&other).unwrap();
+    assert_eq!(hasher.stats().cache_misses, 4);
+    // A file written after its first spelling was read is read again under
+    // the second, which gets the new contents' hash.
+    let (changed_verbatim, changed_plain) = spellings("changed.svg");
+    let before = hasher.hash(&changed_verbatim).unwrap();
+    std::fs::write(&changed, b"<svg></svg>").unwrap();
+    let after = hasher.hash(&changed_plain).unwrap();
+    assert_ne!(after, before, "the second spelling reads the new contents");
+    assert_eq!(hasher.stats().cache_misses, 6);
+}
+
+#[test]
+fn a_second_spelling_carries_a_hash_only_on_the_same_settled_strong_stamp() {
+    let stamp = |path: &str, inode| FileFingerprint {
+        path: path.to_string(),
+        size: 12,
+        mtime_ns: 1,
+        ctime_ns: 1,
+        inode,
+        refs_id: None,
+    };
+    let first = |inode, observed_ns| ObservedFingerprint {
+        fingerprint: stamp(r"C:\a\b.rs", inode),
+        observed_ns,
+    };
+    let settled = first(7, 1 + HASH_SETTLE_NS);
+    let other = stamp("c:/a/b.rs", 7);
+    assert!(may_carry_over(&settled, &other, true));
+    assert!(
+        !may_carry_over(&first(7, HASH_SETTLE_NS), &other, true),
+        "the first read had not settled"
+    );
+    assert!(
+        !may_carry_over(&settled, &stamp(r"C:\a\b.rs", 7), true),
+        "the same spelling is the memo's question"
+    );
+    for moved in [
+        FileFingerprint {
+            size: 13,
+            ..other.clone()
+        },
+        FileFingerprint {
+            mtime_ns: 2,
+            ..other.clone()
+        },
+        FileFingerprint {
+            ctime_ns: 2,
+            ..other.clone()
+        },
+        FileFingerprint {
+            inode: 8,
+            refs_id: None,
+            ..other.clone()
+        },
+    ] {
+        assert!(!may_carry_over(&settled, &moved, true), "{moved:?}");
+    }
+    let anonymous = first(0, 1 + HASH_SETTLE_NS);
+    let anonymous_other = stamp("c:/a/b.rs", 0);
+    assert!(
+        !may_carry_over(&anonymous, &anonymous_other, true),
+        "no file index where one is required"
+    );
+    assert!(may_carry_over(&anonymous, &anonymous_other, false));
+}
+
+#[test]
+fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
+    fn transcript(key: &mut impl KeyFold) {
+        key.update(b"first");
+        key.update_variants(b"raw-1", b"loose-1");
+        key.update(b"both");
+        key.update_variants(b"raw-2", b"loose-2");
+        key.update(b"trailer");
+    }
+    let expected = blake3::hash(b"firstraw-1bothraw-2trailer");
+    let mut plain = blake3::Hasher::new();
+    transcript(&mut plain);
+    assert_eq!(
+        plain.finalize(),
+        expected,
+        "plain hasher must retain both raw inputs"
+    );
+
+    let mut key = GroupedHasher::new("archives");
+    transcript(&mut key);
+    assert_eq!(key.main.finalize(), expected);
+    assert_eq!(
+        key.loose_coff.unwrap().finalize(),
+        blake3::hash(b"firstloose-1bothloose-2trailer")
+    );
+}
+
+#[test]
+fn the_literal_path_key_is_the_one_kept_before_outputs_were_checked() {
+    let mut key = GroupedHasher::new("env_deps");
+    key.update(b"first");
+    key.fold_unproven_path("<OUT>/a", "/w/a");
+    key.update(b"between");
+    key.fold_unproven_path("<OUT>/b", "/w/b");
+    key.update_variants(b"raw", b"loose");
+    key.update(b"last");
+
+    let expected = |label: &[u8], values: [&str; 2], archive: &[u8]| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"first");
+        fold_field(&mut hasher, label, values[0].as_bytes());
+        hasher.update(b"between");
+        fold_field(&mut hasher, label, values[1].as_bytes());
+        hasher.update(archive);
+        hasher.update(b"last");
+        hasher.finalize()
+    };
+    let shared = ["<OUT>/a", "<OUT>/b"];
+    assert_eq!(
+        key.literal_paths.unwrap().finalize(),
+        expected(b"env_dep_val:", ["/w/a", "/w/b"], b"raw")
+    );
+    assert_eq!(
+        key.main.finalize(),
+        expected(b"env_dep_unembedded.v1:", shared, b"raw")
+    );
+    assert_eq!(
+        key.loose_coff.unwrap().finalize(),
+        expected(b"env_dep_unembedded.v1:", shared, b"loose")
+    );
+}
+
+#[test]
+fn alternate_keys_list_every_other_key_an_entry_can_have() {
+    let keys = |loose: Option<&str>, literal: Option<&str>| {
+        KeyOutputs {
+            loose_coff_key: loose.map(String::from),
+            literal_paths_key: literal.map(String::from),
+            ..KeyOutputs::default()
+        }
+        .alternate_keys()
+        .join(",")
+    };
+    assert_eq!(keys(None, None), "");
+    assert_eq!(keys(Some("loose"), None), "loose");
+    assert_eq!(keys(None, Some("literal")), "literal");
+    assert_eq!(keys(Some("loose"), Some("literal")), "loose,literal");
+}
+
+/// One closure can name a file as `src\decode\x.rs` (a module) and as
+/// `src\decode/x.rs` (`include_str!("decode/x.rs")`) on Windows. Both are
+/// one entry of the recent-hash map, so the scan of either must accept its
+/// stamp. A doubled separator is the same case on Unix.
+#[test]
+fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("decode")).unwrap();
+    let module = dir.path().join("decode").join("x.rs");
+    std::fs::write(&module, r#"include!(concat!(env!("OUT_DIR"), "/g.rs"));"#).unwrap();
+    let spelling = if cfg!(windows) {
+        "decode/x.rs"
+    } else {
+        "decode//x.rs"
+    };
+    let included = dir.path().join(spelling);
+    assert_eq!(included, module);
+    assert_ne!(included.as_os_str(), module.as_os_str());
+    let hasher = FileHasher::new();
+    hasher.hash(&included).unwrap();
+    hasher.hash(&module).unwrap();
+    for path in [&included, &module] {
+        assert_eq!(
+            hasher.env_dep_use(path, "OUT_DIR").unwrap(),
+            SourceEnvDepUse::IncludeLocator
+        );
+    }
+    // A changed file is still refused under either spelling.
+    std::fs::write(&module, "pub const CHANGED: u32 = 1;").unwrap();
+    for path in [&included, &module] {
+        assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
+    }
+}
+
+#[test]
+fn a_link_search_kind_splits_only_when_rustc_knows_it() {
+    for kind in ["dependency", "crate", "native", "framework", "all"] {
+        assert_eq!(
+            link_search_kind(&format!("{kind}=/a=b")),
+            (Some(kind), "/a=b")
+        );
+    }
+    assert_eq!(link_search_kind("/a=b"), (None, "/a=b"));
+    assert_eq!(link_search_kind("/plain"), (None, "/plain"));
+}
+
+/// Cargo treats a registry, Git or vendored package as fixed, so only a
+/// package whose manifest someone edits brings its fields to the key.
+#[test]
+fn manifest_fields_key_only_packages_that_can_change() {
+    let fields = |manifest_dir: Option<&str>, vars: &[(&str, &str)]| {
+        let mut vars = vars.to_vec();
+        vars.push(("CARGO_HOME", "/home/me/.cargo"));
+        vars.extend(manifest_dir.map(|dir| ("CARGO_MANIFEST_DIR", dir)));
+        let env =
+            InvocationEnv::from_parts(vars, Some(PathBuf::from("/work")), None, "/tmp".into());
+        let args = ["rustc", "src/lib.rs"].map(String::from);
+        let args = RustcArgs::parse_for(&args, &env).unwrap();
+        package_metadata(&args, &KeyEnv::from_invocation(&env))
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let described = [("CARGO_PKG_DESCRIPTION", "a tool")];
+    for (dir, keyed) in [
+        (Some("/work/app"), true),
+        (Some("/home/me/.cargo/git/checkouts/app-1/2"), false),
+        (
+            Some("/home/me/.cargo/registry/src/index-1/app-1.0.0"),
+            false,
+        ),
+        (Some("/elsewhere/registry/src/index-1/app-1.0.0"), false),
+        (None, false),
+    ] {
+        assert_eq!(!fields(dir, &described).is_empty(), keyed, "{dir:?}");
+    }
+
+    let every: Vec<_> = PACKAGE_METADATA_VARS.map(|name| (name, name)).into();
+    assert_eq!(
+        fields(Some("/work/app"), &every),
+        PACKAGE_METADATA_VARS.map(|name| format!("{name}={name}"))
+    );
+    // Cargo sets a field the manifest leaves out to nothing.
+    assert_eq!(
+        fields(Some("/work/app"), &[("CARGO_PKG_HOMEPAGE", "")]),
+        ["CARGO_PKG_HOMEPAGE="]
+    );
+    assert!(fields(Some("/work/app"), &[("CARGO_PKG_VERSION", "1.0.0")]).is_empty());
+}
+
+#[test]
+fn key_target_cpu_native_follows_the_host_cpu() {
+    // The same `-C target-cpu=native` compiles for different CPUs on
+    // different machines, so their entries must not be shared.
+    let _lock = key_test_lock();
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("lib.rs");
+    std::fs::write(&src, "pub fn f() {}\n").unwrap();
+    let with = |extra: &[&str]| {
+        let mut args = base_args(&src);
+        args.extend(extra.iter().map(|arg| arg.to_string()));
+        args
+    };
+    let key_on = |identity: &str, args: &[String]| {
+        let _host = crate::host_cpu::override_identity(identity);
+        key_with(args, &KeyEnv::default())
+    };
+
+    let native = with(&["-C", "target-cpu=native"]);
+    assert_ne!(key_on("cpu-a", &native), key_on("cpu-b", &native));
+
+    // A named CPU, or `native` overridden by a later flag, compiles the same
+    // code everywhere.
+    for args in [
+        with(&["-C", "target-cpu=x86-64-v3"]),
+        with(&["-C", "target-cpu=native", "-C", "target-cpu=x86-64-v3"]),
+    ] {
+        assert_eq!(key_on("cpu-a", &args), key_on("cpu-b", &args));
+    }
+}
+
+#[test]
+fn relocated_cc_units_share_small_header_hashes_and_guard_the_new_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let first = dir.path().join("first");
+    let next = dir.path().join("next");
+    let names = ["a.h", "b.h"];
+    for tree in [&first, &next] {
+        std::fs::create_dir(tree).unwrap();
+        for name in names {
+            std::fs::write(tree.join(name), "int shared;\n").unwrap();
+        }
+    }
+    let writer = FileHasher::persistent(&db);
+    let inputs = writer
+        .cc_preprocess_fingerprints(
+            &names.map(|name| (name.to_owned(), first.join(name))),
+            "",
+            &no_mapping,
+        )
+        .unwrap();
+    let digest = "a".repeat(64);
+    writer.cc_preprocess_memo_record_if_unchanged("memo", &digest, &inputs, &no_mapping);
+    let resolve = |name: &str| vec![next.join(name)];
+    let reader = FileHasher::persistent(&db);
+    let (_, paths) = reader
+        .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+        .unwrap();
+    assert_eq!(paths, names.map(|name| next.join(name)));
+    reader.flush_memo_as_if_settled();
+    let mut warm = FileHasher::persistent(&db);
+    warm.arm_too_new_guard(i64::MAX, 0);
+    assert_eq!(
+        warm.cc_preprocess_memo_lookup("memo", resolve, &no_mapping),
+        Some((digest, paths))
+    );
+    assert_eq!(warm.stats().cache_hits, 2);
+    assert_eq!(warm.stats().bytes_hashed, 0);
+    assert!(!warm.inputs_changed_since_keyed());
+    // Identical bytes do not make two observations of one path distinct.
+    assert!(
+        warm.cc_preprocess_memo_lookup("memo", |_| vec![next.join("a.h")], &no_mapping)
+            .is_none()
+    );
+    std::fs::write(next.join("b.h"), "int edited_header;\n").unwrap();
+    assert!(warm.inputs_changed_since_keyed());
+    let later = FileHasher::persistent(&db);
+    assert!(
+        later
+            .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+            .is_none()
+    );
+    // A second candidate can still satisfy the name, in the original order.
+    let (_, paths) = later
+        .cc_preprocess_memo_lookup(
+            "memo",
+            |name| vec![next.join(name), first.join(name)],
+            &no_mapping,
+        )
+        .unwrap();
+    assert_eq!(paths, [next.join("a.h"), first.join("b.h")]);
+    let changed_during_mapping = |_: &Path| Some(content_hashes(b"unrelated", b"int shared;\n"));
+    assert!(
+        later
+            .cc_preprocess_memo_lookup("memo", resolve, &changed_during_mapping)
+            .is_none()
+    );
+}
+
+/// A unit generated in the build directory reaches most headers through a
+/// root that shares its sentinel with that directory, so every recorded name
+/// has several candidate paths.
+#[test]
+fn relocated_cc_units_share_header_hashes_when_a_name_has_several_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let first = dir.path().join("first");
+    let next = dir.path().join("next");
+    let names = ["a.h", "b.h"];
+    for tree in [&first, &next] {
+        std::fs::create_dir(tree).unwrap();
+        for name in names {
+            std::fs::write(tree.join(name), "int shared;\n").unwrap();
+        }
+    }
+    let writer = FileHasher::persistent(&db);
+    let inputs = writer
+        .cc_preprocess_fingerprints(
+            &names.map(|name| (name.to_owned(), first.join(name))),
+            "",
+            &no_mapping,
+        )
+        .unwrap();
+    let digest = "a".repeat(64);
+    writer.cc_preprocess_memo_record_if_unchanged("memo", &digest, &inputs, &no_mapping);
+    let generated = next.join("generated");
+    std::fs::create_dir(&generated).unwrap();
+    let resolve = |name: &str| vec![generated.join(name), next.join(name)];
+    let reader = FileHasher::persistent(&db);
+    let (_, paths) = reader
+        .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+        .unwrap();
+    assert_eq!(paths, names.map(|name| next.join(name)));
+    reader.flush_memo_as_if_settled();
+
+    let mut warm = FileHasher::persistent(&db);
+    warm.arm_too_new_guard(i64::MAX, 0);
+    assert_eq!(
+        warm.cc_preprocess_memo_lookup("memo", resolve, &no_mapping),
+        Some((digest.clone(), paths.clone()))
+    );
+    assert_eq!(warm.stats().cache_hits, 2);
+    assert_eq!(warm.stats().bytes_hashed, 0);
+    assert!(!warm.inputs_changed_since_keyed());
+
+    // An earlier candidate with other bytes is read and passed over, with
+    // or without a mapped read of it.
+    std::fs::write(generated.join("a.h"), "int other;\n").unwrap();
+    let shadowed = FileHasher::persistent(&db);
+    assert_eq!(
+        shadowed.cc_preprocess_memo_lookup("memo", resolve, &no_mapping),
+        Some((digest.clone(), paths.clone()))
+    );
+    assert_eq!(shadowed.stats().cache_hits, 2);
+    assert_eq!(
+        FileHasher::persistent(&db).cc_preprocess_memo_lookup("memo", resolve, &|_: &Path| None),
+        Some((digest.clone(), paths.clone()))
+    );
+    // It wins when one read of it maps to the recorded content, and only a
+    // read of the bytes that were hashed counts.
+    let first_wins = [generated.join("a.h"), next.join("b.h")];
+    let maps_to_recorded = |path: &Path| {
+        let bytes = std::fs::read(path).ok()?;
+        Some(content_hashes(&bytes, b"int shared;\n"))
+    };
+    let (_, mapped) = FileHasher::persistent(&db)
+        .cc_preprocess_memo_lookup("memo", resolve, &maps_to_recorded)
+        .unwrap();
+    assert_eq!(mapped, first_wins);
+    let changed_during_mapping = |_: &Path| Some(content_hashes(b"unrelated", b"int shared;\n"));
+    assert_eq!(
+        FileHasher::persistent(&db).cc_preprocess_memo_lookup(
+            "memo",
+            resolve,
+            &changed_during_mapping
+        ),
+        Some((digest.clone(), paths))
+    );
+    // So does one with the recorded bytes, as before the lookup was batched.
+    std::fs::write(generated.join("a.h"), "int shared;\n").unwrap();
+    let (_, paths) = FileHasher::persistent(&db)
+        .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+        .unwrap();
+    assert_eq!(paths, first_wins);
+
+    // Both names reach `a.h`, which is edited between the two stats. The
+    // batch is keyed by path and still has a row for the first stamp; it
+    // must not answer the second.
+    std::fs::remove_file(generated.join("a.h")).unwrap();
+    let edited_between_stats = |name: &str| {
+        if name == "b.h" {
+            std::fs::write(next.join("a.h"), "int edited_header;\n").unwrap();
+        }
+        vec![generated.join(name), next.join("a.h")]
+    };
+    assert!(
+        FileHasher::persistent(&db)
+            .cc_preprocess_memo_lookup("memo", edited_between_stats, &no_mapping)
+            .is_none()
+    );
+}
+
+/// A checkout path that reaches the key unmapped names its field and root.
+/// The same path in a flag the normalizer maps does not.
+#[test]
+fn a_checkout_path_left_in_the_key_names_its_field_and_root() {
+    let checkout = tempfile::TempDir::new().unwrap();
+    let invocation = client_invocation(checkout.path(), &[]);
+    let normalizer = PathNormalizer::from_invocation(None, &invocation);
+    let generated = checkout.path().join("gen").display().to_string();
+    let tainted = |flag: &str, value: &str| {
+        let argv = [
+            "rustc",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "lib",
+            flag,
+            value,
+        ]
+        .map(str::to_string);
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &parsed,
+            &FileHasher::new(),
+            &normalizer,
+            &KeyEnv::default(),
+        );
+        key.unwrap();
+        outputs.path_tainted_fields
+    };
+    assert_eq!(
+        tainted("--cfg", &format!("generated=\"{generated}\"")),
+        std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])])
+    );
+    assert!(tainted("-L", &format!("native={generated}")).is_empty());
+    // A coverage build folds its unremapped roots into `remap` on purpose.
+    assert!(tainted("-C", "instrument-coverage").is_empty());
+}
+
+/// Env values kept literal on purpose are not reported; a `CARGO_CFG_*` value
+/// folded after them is.
+#[test]
+fn env_deps_kept_literal_are_not_reported_as_checkout_paths() {
+    let _lock = key_test_lock();
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let lib = workspace.join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"pub fn dirs() -> [&'static str; 2] {
+    [env!("CARGO_MANIFEST_DIR"), env!("KACHE_TEST_GEN_DIR")]
+}
+"#,
+    )
+    .unwrap();
+    let generated = workspace.join("gen");
+    let env = client_invocation(
+        &workspace,
+        &[
+            ("CARGO_MANIFEST_DIR", Some(workspace.as_os_str())),
+            ("KACHE_TEST_GEN_DIR", Some(generated.as_os_str())),
+            ("CARGO_CFG_KACHE_TEST_GEN", Some(generated.as_os_str())),
+            ("OUT_DIR", None),
+        ],
+    );
+    let parsed = RustcArgs::parse_for(&base_args(&lib), &env).unwrap();
+    let (key, outputs) = compute_cache_key_with_outputs(
+        &parsed,
+        &FileHasher::new().with_invocation_env(&env),
+        &PathNormalizer::from_invocation(Some(&workspace), &env),
+        &KeyEnv::from_invocation(&env),
+    );
+    key.unwrap();
+    assert_eq!(outputs.env_deps.unwrap().len(), 2);
+    assert_eq!(
+        outputs.path_tainted_fields,
+        std::collections::BTreeMap::from([("env_cfg".to_string(), vec!["cwd".to_string()])])
+    );
+}
+
+/// The scan reads what the hasher folds, archive variants included, and
+/// changes neither the key nor the group digests.
+#[test]
+fn the_checkout_path_scan_leaves_every_digest_unchanged() {
+    let digests = |scan: bool| {
+        let mut key = GroupedHasher::new("env_deps");
+        if scan {
+            key.path_taint = Some(crate::path_taint::TaintScan::new(vec![(
+                "/w/a".to_string(),
+                "cwd",
+            )]));
+        }
+        key.pause_path_scan(true);
+        key.fold_unproven_path("<OUT>/a", "/w/a");
+        key.pause_path_scan(false);
+        key.set_group("link");
+        key.update_variants(b"/w/a/raw", b"/w/a/loose");
+        let tainted = key.path_taint.take().map(|scan| scan.into_fields());
+        let loose = key.loose_coff.take().unwrap().finalize();
+        let literal = key.literal_paths.take().unwrap().finalize();
+        (key.finalize_with_fields(), loose, literal, tainted)
+    };
+    let (key, loose, literal, tainted) = digests(true);
+    assert_eq!((key, loose, literal, None), digests(false));
+    assert_eq!(
+        tainted.unwrap(),
+        std::collections::BTreeMap::from([("link".to_string(), vec!["cwd".to_string()])])
+    );
+}
+
+#[test]
+fn the_invocation_start_is_known_once_the_guard_is_armed() {
+    let mut hasher = FileHasher::new();
+    assert_eq!(hasher.invocation_start_ns(), None);
+    hasher.arm_too_new_guard(100, 30);
+    assert_eq!(hasher.invocation_start_ns(), Some(70));
 }

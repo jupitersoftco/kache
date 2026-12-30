@@ -118,9 +118,23 @@ keeps executable caching opt-in. Override the policy with
 `KACHE_CACHE_EXECUTABLES` or `cache.cache_executables`; compiler and artifact
 eligibility checks still apply.
 
-Normal artifact-cached builds strip Cargo's incremental directory argument. Adaptive incremental mode, enabled by default, notices a Cargo unit you are editing (a build of it, then a miss in the same target where only its sources or dependencies changed) and gives it isolated incremental state. A source edit may also change the environment values the unit reads with `env!` and the inputs its build script declares, as with a build script that stamps a digest of the sources; a change to those alone does not count. A `git pull`, a branch switch or a rebase counts as editing too, and so does a change in a local crate the unit depends on. The mode covers every package Cargo builds incrementally, by default the workspace members and path dependencies of a debug build, including a library you edit while running `cargo build -p app`.
+Normal artifact-cached builds strip Cargo's incremental directory argument. Adaptive incremental mode, enabled by default, notices a Cargo unit you are editing (a build of it, then a miss in the same target where its sources or dependencies changed, even if a build script watches the same files) and gives it isolated incremental state. A `git pull`, a branch switch or a rebase counts as editing too, and so does a change in a local crate the unit depends on. The mode covers every package Cargo builds incrementally, by default the workspace members and path dependencies of a debug build, including a library you edit while running `cargo build -p app`.
 
-Kache neither stores nor uploads what it compiles this way. It skips the cache for up to eight builds of the unit. After the eighth, or after 15 minutes without a build of the unit, it checks the cache first: a hit restores the cached result and drops the state, and a miss keeps compiling incrementally. Until then, a revert or branch switch back to the sources that last went through the cache checks the cache first, including when that version adds files; switching to another version the cache holds compiles it incrementally instead of restoring it. The same goes for a unit whose own sources did not change: when the local crates it depends on return to the builds it last went through the cache with, it checks the cache first, so the crates above it can hit too. To decide, Kache hashes those crates' artifacts, at most 512 MiB that its hash index does not already hold; past that it compiles incrementally.
+When Kache discovers the cache key during an initial target-local incremental
+`cargo check`, it can cache the metadata. Linked outputs, worktree-remapped
+builds and later edits stay private. Kache can skip the artifact cache
+for up to eight builds of a unit. It checks the cache sooner if an edit returns
+the unit's source files to their last recorded cached contents. A revert or
+branch switch can then restore the artifact if the rest of the key still matches.
+Kache also checks after the eighth build or 15 minutes of inactivity. A hit
+restores the result and drops the private state. On a miss, Kache can keep
+compiling incrementally.
+
+In this fork, returning to an earlier dependency build can also restore a
+unit whose own sources stayed the same. Kache checks up to 512 MiB of
+dependency artifacts missing from the hash index. Above that limit it
+compiles incrementally. A source edit can also change values read with
+`env!` or the inputs of a build script that stamps its sources.
 
 A compile error keeps the state, so the fix still compiles incrementally, as it does with plain Cargo. Kache discards the state when rustc crashes or reports a problem with its incremental files, and after an interrupted build. Use `KACHE_ADAPTIVE_INCREMENTAL=0` to turn the mode off or `KACHE_PRESERVE_INCREMENTAL=1` to force the incremental path for diagnostics. A CI job that keeps its target directory between runs should turn the mode off; see [CI setup](/docs/remote-cache/ci#ephemeral-and-persistent-runners).
 
@@ -131,10 +145,9 @@ three paths interact.
 
 ## Optional Blaze builds
 
-Blaze routing is an opt-in for local default-profile commands and uses Blaze's
-own compiler/cache. Kache still caches
-eligible dependency work. See [Blaze](/docs/getting-started/blaze) for setup,
-profile/CI exclusions, and how it appears in reports.
+Opt in to use the standalone Blaze compiler for plain local `cargo check` and
+`cargo run`. See [Blaze](/docs/getting-started/blaze) for setup, supported
+arguments, and older Blaze installations.
 
 ## Temporarily disable caching
 

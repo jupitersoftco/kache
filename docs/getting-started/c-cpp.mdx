@@ -1,17 +1,17 @@
 ---
 title: C/C++ caching
-description: Cache supported GCC, Clang, and clang-cl object compilations
+description: Cache supported GCC, Clang, clang-cl, and MSVC object compilations
 ---
 
 Kache caches conservative, single-source C and C++ object compilations. If it cannot prove that an invocation is safe to cache, it runs the real compiler unchanged, or hands the invocation to a configured [fallback wrapper](/docs/getting-started/comparison#use-sccache-as-a-fallback).
 
-MSVC `cl.exe` runs directly without caching, including when the `cc` crate selects it through `RUSTC_WRAPPER`.
+On Windows, use [`kache-cl`](#single-executable-cccxx-launchers) to cache eligible native MSVC object compilations in the local store.
 
 ## Cargo build scripts
 
 `kache init` covers both rustc and the objects a build script compiles through the `cc` crate. Without it, put a shim on `PATH`.
 
-On Unix, `kache init` sets `HOST_CC` and `HOST_CXX` in Cargo's config, and `CC_KNOWN_WRAPPER_CUSTOM=kache`. It adds each key only when Cargo's `[env]` table does not set it already, so an existing `HOST_CC` keeps its value and still decides which compiler build scripts run. On Windows it sets only `CC_KNOWN_WRAPPER_CUSTOM`, so choose clang-cl through `CC` as shown under [Prefix method](#prefix-method). Init never sets `CC` or `CXX`, so `cargo build --target` keeps the cross compiler the `cc` crate would have found.
+On Unix, `kache init` sets `HOST_CC` and `HOST_CXX` in Cargo's config, and `CC_KNOWN_WRAPPER_CUSTOM=kache`. It adds each key only when Cargo's `[env]` table does not set it already, so an existing `HOST_CC` keeps its value and still decides which compiler build scripts run. On Windows it sets only `CC_KNOWN_WRAPPER_CUSTOM`. Set `CC` and `CXX` explicitly to use a [native launcher](#single-executable-cccxx-launchers). Init never sets `CC` or `CXX`, so `cargo build --target` keeps the cross compiler the `cc` crate would have found.
 
 PATH shims also cover C code in Cargo builds when the crate invokes `cc` or `gcc` from `PATH` without `HOST_CC`.
 
@@ -50,6 +50,8 @@ Nix packages include the same symlinks in `${kache}/shims`, also available at `$
 The packaged directories hold no versioned compilers such as `clang-19`. `kache init` links those in `~/.local/lib/kache/shims`.
 
 `kache init --shims` creates `cargo`, `cc`, `c++`, `gcc`, `g++`, `clang`, `clang++`, and `rustdoc`. The `cargo` link runs your real Cargo and holds off Kache's target cleanup until the command exits. The `rustdoc` link serves [documentation caching](/docs/getting-started/rustdoc). Init also links each versioned C and C++ compiler on `PATH`, such as `clang-19`, `clang++-19`, and `gcc-13`. It matches them by name and runs none of them. Keep the real compilers later in `PATH`. When Kache looks for the real compiler it skips any entry that resolves to itself or to a binary named `kache`. It also skips every entry in a directory that holds a `.kache-shims` file. The packages write that file, and `kache init --shims` does when the directory holds only Kache links, so one Kache install on `PATH` never runs another as the compiler. Keep the shim directory for shims only.
+
+On Unix, if the next compiler on `PATH` is a mise shim, mise selects the toolchain. Without an active toolchain, it can fall back to system Clang. Kache passes these calls through because the same mise executable can select different compilers between builds. To cache the compile, point Kache at the actual compiler, for example `CC="kache /usr/bin/clang"`.
 
 After installing another compiler version, run `kache init` (or `kache init --shims`) again to link it. A rerun also removes a versioned link, such as `gcc-14`, once no real compiler of that name is left on `PATH`. Until you rerun it, that name runs Kache, which reports that no real compiler is behind the shim. A rerun removes only Kache links, only in a directory Kache owns, and never the unversioned names.
 
@@ -114,7 +116,17 @@ $env:CXX = "kache-clang-cl"
 
 Each launcher finds the real `clang-cl.exe` or `cl.exe` on `PATH` and forwards the compiler arguments without a shell. Keep the matching `kache-engine.exe` beside the launchers when installing manually. A full path to the launcher works when its installation directory contains spaces, including when a build system substitutes a Windows short path. The launcher's compiler role stays the same if its executable is renamed. The selected real compiler must still be on `PATH`; run `kache-cl` from a Visual Studio Developer Command Prompt or load its environment setup script first.
 
-`kache-clang-cl` uses the existing clang-cl cache support. `kache-cl` runs MSVC directly without caching; it does not add an MSVC cache adapter. These launchers do not change `CC` or `CXX` during `kache init`.
+For native MSVC on Windows, use these settings from a Developer Command Prompt.
+
+```powershell
+$env:CC = "kache-cl"
+$env:CXX = "kache-cl"
+```
+
+`kache-cl` caches eligible native MSVC objects in the local store. `kache init`
+leaves the choice of compiler and launcher to your build.
+
+Native MSVC caching covers a single `/c` compile with an explicit object path and `/Brepro`, which Cargo's `cc` crate supplies. Kache learns the headers from the compiler's `/sourceDependencies` report. `/Z7` keeps debug information in the object and works with this cache. Compiles that use a separate PDB, modules, precompiled headers, response files, or flags in `CL` or `_CL_` go through to MSVC. Native MSVC needs compile-first discovery and a toolset that supports these switches.
 
 ## Cached invocations
 
@@ -127,23 +139,45 @@ cc -E src/foo.c -o build/foo.i
 clang-cl /c foo.c /Fofoo.obj
 ```
 
+A hit restores the dependency file along with the object. For clang-cl that is the file requested with `/clang:-MD /clang:-MF<file>` or `-Xclang -dependency-file`. Kache does not cache a forwarded `-MD` without `-MF`.
+
 The source can be C, C++, Objective-C, Objective-C++, or assembly that goes through the preprocessor (`.S`, `.sx`).
 
-The key includes the content of the source and of every header the compile reads, the compiler identity, modeled code-generation options, and normalized paths. Header changes therefore invalidate the entry.
+The key includes the content of the source and of every header the compile reads, the compiler identity, modeled code-generation options, and normalized paths. Header changes therefore invalidate the entry. For GCC-style invocations,
+Kache can reuse a compile when adjacent `-I` directories change order and the
+change cannot affect header selection.
 
 Kache can learn a GCC or Clang compile's read set without a separate preprocessor run. The first time it sees an invocation it compiles right away and asks the compiler for a dependency file alongside the object. A caller's own `-MD` file serves when present. Kache then fingerprints the files the compile read and keys from their digest. Peers compiling the same unit in other build directories wait for that record instead of compiling too.
 
-With a remote, a fallback wrapper, or a [read-only store](/docs/getting-started/configuration#read-only-store) configured, Kache runs the preprocessor first instead, so it can look up an existing entry before compiling. clang-cl, a caller that asks for `-MMD`, and some out-of-tree build layouts also take the preprocessor path.
+With a remote, a fallback wrapper, or a [read-only store](/docs/getting-started/configuration#read-only-store) configured, Kache runs the preprocessor first instead, so it can look up an existing entry before compiling. clang-cl and a caller that asks for `-MMD` also take the preprocessor path. So does a compile whose working directory, source file or `-I` directory lies outside the checkout, such as a build directory at `/build` beside sources at `/src`. System directories such as `/usr` do not count as outside, and neither does an `-I` directory under the `--sysroot` or `-isysroot` the command names, or under the SDK Apple Clang picks when the command names none.
 
-When a record exists but a file in it changed, Kache runs the preprocessor to rediscover the read set. It derives the same key a compile would, so it still finds an entry stored from an earlier state of the tree. A read set that includes a file the assembler opens on its own is compiled and not cached. So is a compile whose key hashed a file modified while the build ran, or just before it by the margin file times can trail the clock: within the same kernel clock tick on Linux, 1 ms on macOS and Windows, 20 ms on other systems, and 2 seconds on file systems that keep whole seconds, such as HFS+ and FAT. When Kache keys before compiling, a file whose timestamp is in the future when Kache reads it counts as clock skew, not a change. `KACHE_DEFERRED_DISCOVERY=0` or `[cache] deferred_discovery = false` keeps the preprocessor as the discovery on every miss.
+When a record exists but a file in it changed, or a new header could be found in place of one, Kache runs the preprocessor to rediscover the read set. It derives the same key a compile would, so it still finds an entry stored from an earlier state of the tree. A read set that includes a file the assembler opens on its own is compiled and not cached. So is a compile whose key hashed a file modified while the build ran, or just before it by the margin file times can trail the clock: within the same kernel clock tick on Linux, 1 ms on macOS and Windows, 20 ms on other systems, and 2 seconds on file systems that keep whole seconds, such as HFS+ and FAT. When Kache keys before compiling, a file whose timestamp is in the future when Kache reads it counts as clock skew, not a change. `KACHE_DEFERRED_DISCOVERY=0` or `[cache] deferred_discovery = false` keeps the preprocessor as the discovery on every miss.
 
-On a miss Kache compiles with `SOURCE_DATE_EPOCH=0` unless the build exports its own value, so objects that use `__DATE__` or `__TIME__` stay identical between rebuilds and show the Unix epoch date. Set `KACHE_CC_SOURCE_DATE_EPOCH=passthrough` to stop Kache from setting it.
+On a GCC or Clang miss Kache compiles with `SOURCE_DATE_EPOCH=0` unless the build exports its own value, so objects that use `__DATE__` or `__TIME__` stay identical between rebuilds and show the Unix epoch date. The value is part of the key, so builds that export different dates do not share objects. Set `KACHE_CC_SOURCE_DATE_EPOCH=passthrough` to stop Kache from setting it. If the build has no exported value, Kache runs the compiler directly so date and time macros use the wall clock. Native MSVC uses `/Brepro` to fix time macros independently of these settings.
 
-Kache recognizes GCC, Clang, Apple Clang, clang-cl, versioned names such as `gcc-13`, target-prefixed compiler names, and cargo-zigbuild's `zigcc-*` wrappers. It can probe other wrapper names to identify the underlying compiler family.
+Kache recognizes GCC, Clang, Apple Clang, clang-cl, versioned names such as `gcc-13`, target-prefixed compiler names, and cargo-zigbuild's `zigcc-*` wrappers. It can probe other wrapper names to identify the underlying compiler family. On Linux, Kache does not cache the Rust programs, test binaries and dynamic libraries that `zigcc-*` wrappers link for the host's own target; see [Rust key inputs](/docs/how-it-works/cache-key#rust-key-inputs).
 
 ## Preprocessor memos
 
 Kache remembers each unit's source and header inputs so an unchanged build can derive its key without running the compiler. Identical inputs share one database row, including the local file stamp and the raw and prefix-mapped content hashes. A hit checks the stamp first, then raw content, then mapped content.
+
+A new header can take the place of one the memo lists without changing any of those files: beside the file that includes it, in an earlier search directory, or in a directory that `#include_next` goes on to. A hit therefore also checks that each `#include` in the unit still finds its file in the same place. If one may not, Kache runs the preprocessor again, or compiles again with native MSVC. When the headers turn out to be the same, the entry is still found. Of the checkouts that share a memo, 16 can differ in headers the unit does not read; with more, the preprocessor may run again. The same limit applies to checkouts that each link to their own SDK, for units with a macro include (`#include CONFIG`): with more than 16 in turn, every build of such a unit may run the preprocessor.
+
+The check covers the directories Kache knows about: those on the command line and in include-path variables, the SDK, and the directories the compiler reports when Kache asks it. Compiler updates change the key as before.
+
+Some changes are not noticed while the files that were read stay the same:
+
+- A header is added to one of the compiler's built-in directories that Kache does not know about, in front of one that was read.
+- Two paths come to name one file, which can change what `#pragma once` skips, or make the compiler drop a search directory it now sees twice.
+- A precompiled `x.h.gch` or `x.h.pch` appears beside a header given with `-include`.
+- A file that `__has_embed` looks for appears or disappears.
+- With GCC, a link below a search directory leads elsewhere, and only a macro include (`#include CONFIG`) read a header through it. GCC reports a system header by its real path when that is shorter. Kache misses the change when that real directory is below a search directory such as `-I.`, holds the file with the macro include, or belongs to the system or the compiler, such as `/opt`. It also misses it when another include names the same file, even one that is never taken. The same limit applies to a second checkout whose link leads elsewhere.
+- On APFS, a header appears under another Unicode spelling of the name in the `#include`.
+- During a unit's first compile, a directory below a search directory is replaced and another file is written into the new one, or a search directory is replaced and put back.
+
+With GCC, Kache runs the preprocessor on every build of a unit whose macro include read a header it cannot place: one reached through such a link, or, without any link, one in a directory below the unit's own (`"sub/x.h"`) that no search directory covers and no other include names.
+
+A memo from a release without this check is confirmed once. The first build after the upgrade runs the preprocessor for each C/C++ unit, or the compiler for native MSVC. Existing entries stay usable.
 
 A memo names Cargo build directories by role rather than by path: the build script's `OUT_DIR`, the target directory, and the `OUT_DIR` of each crate the unit includes from. Build directories and Cargo commands that give a dependency a different metadata hash, such as `cargo check` and `cargo test`, share one memo per unit.
 
@@ -154,6 +188,8 @@ Upgrading from the JSON memo format discards those memos once; units rediscover 
 ## Portability
 
 GCC and Clang entries can be reused across worktrees when source and build paths normalize cleanly. On a miss Kache adds `-ffile-prefix-map` rules that map the checkout and Cargo's build directories to fixed names such as `/kache/cc-root`, so debug info and `__FILE__` in those objects name the fixed path.
+
+The compiler does not rewrite the value of a `-D`. When it names a path in the checkout, units that ignore the macro are still shared between worktrees, and units that use it are reused only in their own checkout. To tell them apart, a miss on such a command line can run the preprocessor once more.
 
 When the automatic roots do not cover a container mount or out-of-tree layout, set `KACHE_BASE_DIR` for one extra root, or list roots under `[paths] base_dirs` in the config file so everyone on the project uses the same rules:
 
@@ -183,7 +219,7 @@ Kache currently passes through:
 - precompiled headers and modules
 - coverage and split-DWARF builds
 - assembly, including inline `asm` in C, that reads another file with `.incbin` or `.include`
-- assembly that uses macros or repetitions (`.macro`, `.irp`, `.irpc`, `.rept`, `.altmacro`) able to generate those directives
+- assembly that uses macros or repetitions (any body closed by `.endm` or `.endr`, or `.altmacro`), since they can generate those directives
 - inline `asm` whose text is a computed expression rather than a string literal
 - header availability probes with macro header names, quoted probes inside macro bodies, wrappers that transform the argument, or trigraph line continuations
 - flags it has not classified

@@ -31,7 +31,7 @@ kache config unset --project cache.local_only
 kache config set --global cache.local_max_size 50GiB
 ```
 
-`get` and `list` report values written in the selected file, before environment overrides, host settings or defaults. `get` and `unset` fail when the key is absent. `set` accepts known keys with matching TOML types; quote array values for the shell, for example `kache config set paths.base_dirs '["/work", "/sources"]'`. Workspace declarations and entire tables are edited directly in TOML.
+`get` and `list` report values written in the selected file, before environment overrides, inherited user settings, host settings or defaults. `get` and `unset` fail when the key is absent. `set` accepts known keys with matching TOML types; quote array values for the shell, for example `kache config set paths.base_dirs '["/work", "/sources"]'`. Workspace declarations and entire tables are edited directly in TOML.
 
 `--project` uses the nearest existing `.kache.toml`, or creates one in the current directory on `set`. `--global` chooses the user config even when `KACHE_CONFIG` or a project file exists. `--file PATH` selects another file. These selectors are mutually exclusive and follow the subcommand. Without a selector, the commands use the same file selection as the editor. All five subcommands support `--json`.
 
@@ -43,11 +43,13 @@ Or edit TOML directly. Kache chooses the first file in this order:
 2. the nearest `.kache.toml`, walking up from the current directory
 3. `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`
 
-Kache reads only that one file, plus the [host config](#host-config); a `.kache.toml` does not merge with your user config.
+Kache reads only that one file, plus the [host config](#host-config). A `.kache.toml` replaces your user config unless it [inherits it](#inherit-the-user-config).
+
+On Linux and macOS, a `.kache.toml` found this way must be a file that belongs to you, to root, or to the owner of the directory the build runs in, and must not be writable by everyone. A symbolic link to it must belong to one of them too. Otherwise Kache skips it with a warning and keeps looking. This stops a file another account left in a shared parent such as `/tmp` from choosing your store or remote. Set `KACHE_CONFIG` to use such a file anyway.
 
 Each process walks up from its own current directory. Cargo compiles packages under the workspace root from the workspace root, but compiles registry and git dependencies, and runs their build scripts, from each package's source directory under `$CARGO_HOME`, so those compiles do not see your project's `.kache.toml`. A daemon that a build starts resolves its file from the directory of the compile that started it, which can be a dependency's source directory. To apply a setting to every compile and to the daemon, put it in your user config or the host config, or point `KACHE_CONFIG` at the file.
 
-If the chosen file is not valid TOML, or a key has the wrong type, compiler configuration resolution falls back to environment variables and defaults for the whole file, including the host overlay. Run `kache doctor` to check the selected file; the editor and file-editing subcommands refuse invalid TOML instead of saving over it. Byte-size settings (`local_max_size`, `restore_max_size`, `event_log_max_size`, `prefetch_max_bytes`, `auto_recover_min_free_bytes`) accept integer bytes or quoted unit strings. `GB` means 1,000,000,000 bytes; `GiB` means 1,073,741,824. Units are case-insensitive; fractional values such as `"1.5GiB"` also work.
+If the chosen file is not valid TOML, or a key has the wrong type, compiler configuration resolution falls back to environment variables and defaults for the whole file, including the host overlay and an inherited user config. Run `kache doctor` to check the selected file; the editor and file-editing subcommands refuse invalid TOML instead of saving over it. Byte-size settings (`local_max_size`, `restore_max_size`, `build_script_out_dir_max_size`, `event_log_max_size`, `prefetch_max_bytes`, `auto_recover_min_free_bytes`) accept integer bytes or quoted unit strings. `GB` means 1,000,000,000 bytes; `GiB` means 1,073,741,824. Units are case-insensitive; fractional values such as `"1.5GiB"` also work.
 
 The same units work in environment variables and `kache config set`:
 
@@ -77,33 +79,52 @@ The file subcommands above are available in `v2.0.0-rc.2`. On older versions,
 use the interactive editor or edit the selected TOML file.
 See [Release channels](/docs/getting-started/installation#release-channels).
 
-### Unstable mode
-
-Opt into experiments controlled by Kache's unstable mode:
+To allow scheduled builds and merge queue builds to populate the shared cache, put the event list in the runner's config file:
 
 ```toml
 [cache]
-unstable = true
+github_writes = ["schedule", "merge_group"]
 ```
 
-Or set `KACHE_UNSTABLE=1` for a build. The default is `false`.
-The mode includes new experiments when you upgrade Kache; there are no feature
-names to maintain. Once an experiment becomes a default, it also applies with
-unstable mode off.
+A job can replace the list with `KACHE_GITHUB_WRITES`, including an empty string to disable both events. This job-level permission takes precedence even with `cache.ignore_env = true`.
 
-Worktree incremental seeding is enabled independently through
-`cache.seed_incremental`; it does not require unstable mode on supported
-compilers. See [incremental seeds between worktrees](/docs/getting-started/mutation-testing#incremental-seeds-between-worktrees)
-for compiler behavior and donor settings.
+### Unstable mode
 
-Unstable mode does not enable [Blaze](/docs/getting-started/blaze), which needs
-its own opt-in. It does not enable every optional configuration setting. Those
-settings also cover project-specific policies such as remote access and disk
-cleanup. Experiments still check compiler support and input compatibility.
+No feature currently requires `KACHE_UNSTABLE`. You can remove it from your
+build environment and omit `unstable` from `[cache]`. Kache still accepts both
+settings. Leaving them enabled opts into future experiments when you upgrade.
+
+To disable compiler probing and incremental imports between worktrees, set
+`cache.seed_incremental = false`. This also applies when you specify a donor.
+See [incremental seeds between worktrees](/docs/getting-started/mutation-testing#incremental-seeds-between-worktrees).
+[Blaze](/docs/getting-started/blaze) still requires its own opt-in.
+
+### Inherit the user config
+
+A `.kache.toml` that sets `inherit = true` takes every key it leaves unset from your user config:
+
+```toml title=".kache.toml"
+inherit = true
+
+[cache]
+local_max_size = "10GiB"
+```
+
+This project gets its own size limit and keeps your store, remote and other settings. `kache config set --project inherit true` adds the key; when you edit the file yourself, put it above the first table. A key resolves from the environment, then the `.kache.toml`, then the user config, then the host config, then the default.
+
+- Inheriting includes your remote, unless the project declares its own `[cache.remote]` or sets `local_only = true`.
+- `local_only = true` in your user config also applies, even when the project declares a remote.
+- A project that uses your remote cannot loosen your limits on it: `local_only = true` and `remote_readonly = true` hold even if the project sets them to `false`, and it cannot add events to your `github_writes` list. It can tighten them. A project with its own `[cache.remote]` can override all three, but turning off `local_only` then leaves out your planner.
+- `[cache.remote]`, `[cache.planner]` and `[cache.volumes]` are replaced whole. If the project declares one, none of your user config's keys for it apply, so your planner token is never sent to a project's planner.
+- `[workspace]` and `ignore_env` are not inherited. Kache ignores them in the user config with a warning. A project that sets `ignore_env` itself pins the inherited values too. It then also ignores `KACHE_LOCAL_ONLY` and `KACHE_REMOTE_READONLY` from the environment.
+- A list the project sets, such as `exclude`, replaces yours. Crates you exclude can then reach your remote unless the project excludes them too.
+- `inherit` works only in a `.kache.toml` that Kache finds by walking up. In the user config, the host config or a file `KACHE_CONFIG` names, Kache ignores it with a warning.
+- A user config that cannot be read or parsed is ignored with a warning. `kache doctor` reports it under "User config", and lists each inherited key with whatever overrides it.
+- `kache config` shows and edits only the project's own values.
 
 ### Host config
 
-A machine owner can set keys for every build on the machine in `/etc/kache/config.toml`. Kache merges it with the chosen file key by key: a key the chosen file sets wins, and a key it leaves unset comes from the host file. Environment variables still win over both.
+A machine owner can set keys for every build on the machine in `/etc/kache/config.toml`, or on Windows in `%ProgramData%\kache\config.toml`. Kache merges it with the chosen file key by key: a key the chosen file sets wins, and a key it leaves unset comes from the host file. Under a project that [inherits](#inherit-the-user-config), a key set in the user config also wins over the host file. Environment variables still win over all of them.
 
 The host file reaches CI jobs too. kache-action points `KACHE_CONFIG` at a file of its own that only sets `[cache.remote]`, so a host file like this applies to every job on the runner:
 
@@ -118,6 +139,7 @@ local_max_size = "200GiB"
 - The host file cannot set `ignore_env`. Kache ignores it with a warning, so the host file can never turn environment overrides off. Only the chosen file can; see [Pin file-backed settings](#pin-file-backed-settings).
 - A host file that cannot be read or parsed is ignored with a warning. `kache doctor` reports it, and lists each host key with whatever overrides it.
 - `KACHE_HOST_CONFIG` reads another path instead. An empty value turns the host layer off.
+- On Windows, while `%ProgramData%\kache\config.toml` does not exist, Kache falls back to `\etc\kache\config.toml` on the drive of the working directory, and warns once per process to move it.
 - `kache config` edits the chosen file, never the host file.
 
 ## Core settings
@@ -126,11 +148,12 @@ local_max_size = "200GiB"
 | --- | --- | --- | --- |
 | `KACHE_CACHE_DIR` | `cache.local_store` | OS cache directory | Persistent store |
 | `KACHE_TRUST_DOMAIN` | none | unset | Isolate the local store under `<cache dir>/<label>/`; a runtime dir left at its default moves with it. The label is one path component of up to 64 characters from `[A-Za-z0-9._-]`, and not `.` or `..`. Invalid labels are ignored with a warning. Do not set this on public or fork jobs. |
-| `KACHE_RUNTIME_DIR` | `cache.runtime_dir` | local store | Socket, locks, logs, state, and session markers |
+| `KACHE_RUNTIME_DIR` | `cache.runtime_dir` | local store | Socket, locks, logs, state, session markers, and on Windows the daemon's copies of `kache-engine.exe` |
 | `KACHE_READONLY_STORE` | `cache.readonly_store` | unset | Another store on this machine to read after the local one, never written. See [Read-only store](#read-only-store). |
 | none | `cache.volumes` | unset | Volume-local store shards, e.g. `[cache.volumes] "D:" = "D:/kache-store"`. Builds on a mapped volume share inodes there instead of copying across mounts. Unmapped volumes use the main store. GC sweeps each shard with its own budget; see [Volume shards](#volume-shards). |
-| `KACHE_SOCKET_PATH` | none | `<runtime_dir>/daemon.sock` | Absolute daemon endpoint override |
+| `KACHE_SOCKET_PATH` | none | inferred from the runtime directory | Absolute daemon endpoint in a private directory |
 | `KACHE_MAX_SIZE` | `cache.local_max_size` | 5% of the cache disk, rounded to the nearest GiB, floored at 5GiB and capped at 100GiB; 50GiB when the disk size cannot be read | Registered blob bytes allowed before GC. An explicit size always wins. `none` is not allowed. |
+| `KACHE_MAX_SHARE` | `cache.local_max_share` | unset | Percent of the cache volume the store may use when no `local_max_size` is set, from `1` to `90` (`10` or `"10%"`). Keeps the 5 GiB floor but not the 100 GiB cap. Each `[cache.volumes]` shard takes the same share of its own volume. |
 | `KACHE_AUTO_GC` | `cache.auto_gc` | `true` | Spawn throttled background GC under size pressure |
 | `KACHE_GC_MAX_AGE_HOURS` | `cache.gc_max_age_hours` | `0` | Automatic age retention; `0` disables it |
 | `KACHE_GC_EVICT_SHARED` | `cache.gc_evict_shared` | `false` | Restore namespace-first GC for entries retained by build outputs |
@@ -145,6 +168,8 @@ local_max_size = "200GiB"
 | `KACHE_AUTO_RECOVER_TARGETS` | `cache.auto_recover_targets` | `false` | Below the free-space floor, also remove idle target directories when the machine is quiet. `kache init` offers to turn it on. See [Target directory cleanup](#target-directory-cleanup). |
 | `KACHE_TARGET_LIVENESS` | `cache.target_liveness` | `false` | Record successful Cargo build/check commands for exact-scope unit cleanup; see [Recorded-command cleanup](#recorded-command-cleanup). |
 | `KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS` | `cache.auto_clean_unused_units_days` | `30` | Let the daemon remove, from target directories still in use, build units no build has used for this many days; `0` disables it. See [Unused build units](#unused-build-units). |
+| `KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES` | `cache.auto_clean_superseded_executables` | `0` | Keep this many builds of each test binary, program, example and bench in target directories still in use, and let the daemon remove older ones; `0` disables it. See [Superseded executables](#superseded-executables). |
+| `KACHE_AUTO_CLEAN_OUTDATED_UNITS` | `cache.auto_clean_outdated_units` | `true` | Let the daemon remove, from a workspace's own target directory, the units of dependency versions its `Cargo.lock` no longer lists, and every unit built on them. See [Outdated dependency units](#outdated-dependency-units). |
 | `KACHE_SEED_NEW_TARGETS` | `cache.seed_new_targets` | `true` | Copy another checkout's registry build units into a target directory Cargo has not built yet. See [New checkouts](#new-checkouts). |
 | `KACHE_MIN_STORE_COMPILE_MS` | `cache.min_store_compile_ms` | `0` | Do not store results whose compile took less than this many milliseconds; `0` stores all eligible results. Ignored for a result that publishes to a writable remote, because the upload reads the local entry |
 | `KACHE_COMPRESSION_LEVEL` | `cache.compression_level` | `3` | Zstd level, clamped to 1 through 22 |
@@ -155,10 +180,15 @@ local_max_size = "200GiB"
 | `KACHE_DISABLED` | none | `false` | Pass all compiler work through when set to `1` or `true` |
 | `KACHE_BLAZE` | `cache.blaze` | `false` | Route eligible local Cargo commands through an installed Blaze client. See [Optional Blaze builds](#optional-blaze-builds). |
 | `KACHE_LOCAL_ONLY` | `cache.local_only` | `false` | Ignore all remote and planner configuration while keeping local caching |
-| `KACHE_REMOTE_READONLY` | `cache.remote_readonly` | `false` | Allow remote reads but suppress remote writes. On GitHub Actions and GitLab CI, every job except a push to a protected branch is also forced read-only, and `=0` does not turn that off. A pull request job with `pull_request_prefix` set writes under that prefix instead, unless this setting is on or the remote is OCI. See [Who may write](/docs/remote-cache/ci#who-may-write). |
+| `KACHE_REMOTE_READONLY` | `cache.remote_readonly` | `false` | Allow remote reads but suppress remote writes. `=0` still respects the [CI write policy](/docs/remote-cache/ci#who-may-write). |
+| `KACHE_GITHUB_WRITES` | `cache.github_writes` | `[]` | Additional GitHub Actions events allowed to write the shared cache. Use a TOML array or a comma-separated environment value. See [CI write policy](/docs/remote-cache/ci#who-may-write) for branch and config-file requirements. |
+| `KACHE_GITHUB_SCHEDULE_WRITES` | none | `false` | Compatibility setting. Kache uses this flag for schedules when both forms of the event list are absent. |
 | `KACHE_DAEMON_EXECUTION_CONCURRENCY` | `cache.daemon_execution_concurrency` | automatic | Concurrent daemon pipeline requests: four per available CPU, at least 32. A positive integer overrides that default; `0` selects automatic sizing. On Unix, the daemon can lower the count to fit its open-file limit and logs the reduction. RPC and blocking-thread capacity grow with this setting. It does not change compiler scheduler permits. Restart the daemon after changing it; an installed service reads its own environment and config. |
-| `KACHE_SCHEDULER` | `cache.scheduler` | `true` | Pace real compiler processes across concurrent builds after a miss. Hits and passthroughs never wait. `0` or `false` turns it off. With the [test runner](#test-runner), it paces test binaries too. |
+| `KACHE_SCHEDULER` | `cache.scheduler` | `true` | Pace real compiler processes across concurrent builds after a miss. Hits never wait. A passthrough waits only when it runs a compile that takes a slot, such as the native runtime warmup. `0` or `false` turns it off. With the [test runner](#test-runner), it paces test binaries too. |
 | `KACHE_SCHEDULER_MEMORY_PRESSURE` | `cache.scheduler_memory_pressure` | `true` | Reduce ordinary compiler concurrency under memory pressure. See [Limits](/docs/how-it-works/limits) for the shared ceiling and recovery admission. |
+| `KACHE_SCHEDULER_WAIT_TIMEOUT_SECS` | `cache.scheduler_wait_timeout_secs` | `1800` | Seconds a compiler invocation may wait for the scheduler, and a test binary for slots, before it runs without them. `0` waits without a limit; read [Waiting without a limit](/docs/how-it-works/limits#waiting-without-a-limit) first. |
+| `KACHE_SCHEDULER_RECOVERY` | `cache.scheduler_recovery` | `true` | After a 30-second capacity wait, let one compile at a time run with up to two extra slots. `0` or `false` disables extra slots. The timeout still applies. It does not change the memory-pressure ceiling or how a waiting foreground compile passes background work. See [Limits](/docs/how-it-works/limits). |
+| `KACHE_SCHEDULER_TEST_MEMORY_PRESSURE` | `cache.scheduler_test_memory_pressure` | `false` | Experimental. Apply the memory-pressure ceiling to [test runner](#test-runner) admission. Needs `cache.scheduler_memory_pressure`. [Unstable mode](#unstable-mode) turns it on unless it is set. See [Limits](/docs/how-it-works/limits). |
 
 On macOS the default store is `~/Library/Caches/kache`; on Linux it is `$XDG_CACHE_HOME/kache` or `~/.cache/kache`; on Windows it is under `%LOCALAPPDATA%`.
 
@@ -173,23 +203,23 @@ to activate the Cargo shim, then opt in from the project:
 
 ```sh
 kache config set --project cache.blaze true
-cargo build
+cargo check
 ```
 
-The shim checks for `blaze-engine` (or legacy `ra-jit`) on each eligible command,
-so installing Blaze later needs no new `init`. Routing supports Linux and Apple
-silicon macOS. Local
-`build`, `run`, `test` and `check` commands can use Blaze. CI, release builds,
-explicit profiles, `+toolchain` invocations and leading global options use Cargo.
+Standalone `blaze` handles plain `cargo check` and `cargo run`. The older
+`blaze-engine` and `ra-jit` interfaces also handle default-profile builds and
+tests. CI, release builds, explicit profiles, `+toolchain` invocations, and
+leading global options use Cargo.
 
 Missing or unstartable Blaze falls back to Cargo. Once Blaze starts, its build
 errors are returned without retrying through Cargo. Blaze manages its own compiler
 and cache; eligible dependency compilations can still use Kache. Workspace results
 handled by Blaze appear as passthroughs, separately from Kache hits and misses.
 
-Use `KACHE_BLAZE=1 cargo build` to opt in for one command with the current config.
+Use `KACHE_BLAZE=1 cargo check` to opt in for one command with the current config.
 Creating a `.kache.toml` selects that file instead of the user config, following
-the [config file precedence](#config-file).
+the [config file precedence](#config-file). Add `inherit = true` to it to
+[keep your user settings](#inherit-the-user-config).
 
 ## Test runner
 
@@ -232,16 +262,18 @@ Cargo rejects two `cfg` runners that both match a target, so if the project alre
 What a scheduled test binary does:
 
 - It takes slots from the top of the pool. A quarter of the pool, at least one slot, is kept for compiles, so tests never lock a build out.
-- With no thread count set, it takes every free test slot, at least one, and runs with `RUST_TEST_THREADS` set to the number it holds. The reserve stays free even when nothing else runs, so a lone `cargo test` gets fewer threads than without the runner: 12 on 16 CPUs, 3 on 4, 1 on 2. With `--test-threads` or `RUST_TEST_THREADS`, it takes that many slots and the setting is left alone. Under nextest's process-per-test mode, each test takes one slot.
+- With no thread count set, it takes every free test slot, at least one, and runs with `RUST_TEST_THREADS` set to that initial count. The reserve stays free even when nothing else runs, so a lone `cargo test` gets fewer threads than without the runner: 12 on 16 CPUs, 3 on 4, 1 on 2. With `--test-threads` or `RUST_TEST_THREADS`, it takes that many slots and the setting is left alone. Under nextest's process-per-test mode, each test takes one slot.
+- On Linux and macOS, the default runner can return spare slots after five seconds of low CPU use. It keeps enough slots for the recorded memory usage. The original thread count stays in effect if the binary gets busy again. Explicit thread counts and nextest reservations keep their slots until the process exits.
 - On Unix, Kache records the binary's peak memory. A binary that used more than 512 MiB takes at least one slot per 512 MiB on its next run. Under nextest's process-per-test mode it records each test's peak instead, so a heavy test does not raise the others.
-- It waits up to 30 minutes for slots, then runs without them. Under nextest the wait is 2 minutes, because nextest counts it toward the test's timeouts.
+- After 10 seconds waiting for slots, the runner reports which test binaries hold them and how many slots compiles hold. It waits for slots up to `cache.scheduler_wait_timeout_secs` (30 minutes by default), then runs without them. Under nextest it waits at most 2 minutes, because nextest counts the wait toward the test's timeouts. With `0` it waits until it gets slots, under nextest too.
 - Builds and test binaries started inside a test count against that test's slots and do not wait for slots of their own. A nested `cargo build` can therefore run more compiles at once than its test holds slots.
 - While tests hold slots, a compile that has waited asks for no more slots than the tests leave free, and never fewer than the reserve. A test that waits on a build therefore cannot block that build.
+- With `cache.scheduler_test_memory_pressure = true`, the runner can wait longer under pressure. If no thread count is set, it can start with a lower `RUST_TEST_THREADS` and keep that count for the whole run. See [Limits](/docs/how-it-works/limits) for how minimum requests are handled.
 - Exit codes, signals, stdin and Ctrl-C behave as if the binary ran directly. The runner writes nothing to stdout.
 
 The runner starts these directly, without waiting for slots: binaries Cargo does not name with a hash (`cargo run`, doctests), test listing (`--list`, which nextest uses), benchmarks (`--bench`), and every run when `KACHE_SCHEDULER=0` or `[cache] scheduler = false`.
 
-A nested build finds its test's slots through `KACHE_TEST_LEASE`. A build that runs with a cleared environment cannot see it, so it waits for slots of its own, up to the same limit.
+A nested build finds its test's slots through `KACHE_TEST_LEASE`. A build that runs with a cleared environment cannot see it, so it waits for slots of its own, up to the same `cache.scheduler_wait_timeout_secs` limit.
 
 ## GC and shared build outputs
 
@@ -249,7 +281,7 @@ A nested build finds its test's slots through `KACHE_TEST_LEASE`. A build that r
 
 By default, GC keeps an entry when removing its last store name would reclaim zero bytes. This preserves a usable cache hit. It also means the registered store size can remain above `local_max_size` until the target output is removed. `kache gc` reports these entries as unreclaimable, with the bytes they hold, and separates store bytes removed from disk bytes reclaimed.
 
-A size-driven sweep leaves those held bytes out of its budget. Before it removes anything, it finds the entries whose last blob a build output still holds, and it evicts until the rest of the store is back under the target. A store whose registered size is mostly held by target directories is therefore not evicted further: removing other entries would lose cache hits without bringing the held bytes down.
+A size-driven sweep leaves bytes held by target directories out of its budget by default. An entry can contain both held and private blobs. For example, a target might still hold its `.rmeta` after Cargo replaced its `.rlib`. GC can evict that entry to reclaim the private blob. The target keeps its existing output, and a later build that needs the evicted entry must restore it from another cache or compile it again.
 
 Automatic eviction has one trigger: a sweep starts when the store is above 110% of `local_max_size` and evicts down to 90%. Three things can ask for one: a build that has just stored an entry (checked at most every 5 minutes), the daemon after an upload, and the daemon's 6-hour sweep. `kache gc` evicts from 100%.
 
@@ -257,7 +289,7 @@ While a daemon is running, it does the sweeping. A build that finds the store ov
 
 Every automatic sweep records the store size it ended at, whichever of the three started it. When an automatic sweep leaves the store over budget, the next automatic sweep waits 10 minutes. Each further sweep that ends over budget doubles the wait, up to 2 hours. The wait ends early when the store grows by more than 10% of `local_max_size`, and resets once a sweep brings the store back under budget. The wait applies to all three, so one sweep that cannot free enough holds the others back too. The 6-hour sweep still expires entries by `cache.gc_max_age_hours` and removes duplicates during a wait; only its size eviction is skipped. The state lives in `auto-gc-backoff.json` in the cache dir. `kache gc` ignores it.
 
-`auto-gc-backoff.json` also keeps the bytes the last sweep found held by target directories. By default, for 6 hours the trigger compares the store size minus those bytes with 110% of `local_max_size`, so a store over budget only on held bytes starts no sweep. Deleting a worktree frees what it held without changing the store size; after 6 hours the trigger uses the full size again, and the next sweep measures anew.
+`auto-gc-backoff.json` also keeps the bytes the last sweep found held by target directories. By default, for 6 hours the trigger compares the store size minus those bytes with 110% of `local_max_size`, so a store over budget only on held bytes starts no sweep. Deleting a worktree frees what it held without changing the store size; after 6 hours the trigger uses the full size again, and the next sweep measures anew. An automatic sweep whose fresh measurement finds the store minus held bytes not over `local_max_size` evicts nothing and records the new figure. `kache gc` still evicts down to 90%.
 
 Automatic sweeps also keep entries downloaded from the remote in the last 6 hours, whether a build has used them yet or not. A CI job that downloads entries from the remote and then runs several cargo commands keeps them for the whole job; without this, an upload between two commands could evict what the next command needs. If those entries alone keep the store over budget, the sweep stops and backs off as described above. `kache gc` does not keep them.
 
@@ -288,7 +320,7 @@ To count bytes retained by build outputs toward the size budget, enable this opt
 count_held_in_max_size = true
 ```
 
-The equivalent environment setting is `KACHE_COUNT_HELD_IN_MAX_SIZE=1`. The automatic trigger then compares the whole store with 110% of `local_max_size`. A size sweep tries to reach 90% by evicting other eligible entries. Keep `gc_evict_shared = false` to retain the entries backed by build outputs.
+The equivalent environment setting is `KACHE_COUNT_HELD_IN_MAX_SIZE=1`. The automatic trigger then compares the whole store with 110% of `local_max_size`. A size sweep tries to reach 90% by evicting other eligible entries. With `gc_evict_shared = false`, GC still keeps an entry when every blob it could release is held by a build output.
 
 This is a budget target. Retained outputs and other protected entries can keep the store above it. If retained bytes alone exceed the target, the sweep can remove every other eligible entry and still remain over budget. Removing those build outputs releases the retained blocks. Counting them can increase future misses because the sweep removes other cache entries to make room for them.
 
@@ -300,6 +332,8 @@ Each shard has its own budget. An explicit `local_max_size` or `KACHE_MAX_SIZE` 
 
 A shard keeps its own `gc.lock`, `auto-gc-backoff.json`, `gc_stats.json` and `savings.json` in its store dir, so its trigger, backoff and held bytes do not mix with the main store's. `kache gc` prints one line per shard after the main store's.
 
+When another GC holds a store’s lock, the daemon’s six-hour sweep continues with the other stores. It retries the busy store every ten minutes, up to six times. A volume shard must still have an index when the retry runs.
+
 GC skips a shard whose store dir has no `index.db`: a missing directory, an unmounted volume, or a shard no build has written to yet. It never creates a shard directory. A shard that fails to open or sweep is logged, and GC carries on with the others and the main store.
 
 `kache stats` and `kache stats --full` include every configured store. Entry counts count each cache key once; stored bytes count every copy across stores. JSON includes per-store paths, sizes, budgets and errors. The `stats --json` filesystem `disk` and index measurements still describe the main store; use `stores` for shard measurements.
@@ -309,6 +343,10 @@ GC skips a shard whose store dir has no `index.db`: a missing directory, an unmo
 `kache gc --json`, `kache gc --stale-schema` and emptying the cache with `kache clean --cache` still cover only the main store. Automatic prefetch still imports into the main store.
 
 ### Read-only store
+
+On Unix, a daemon sharing its cache with other local readers puts its socket in a private `ipc/` directory. The cache root keeps its group permissions and ACLs. Readers need read and search access to the store. If other users can write to the store or a parent directory, Kache places the socket and its locks in a private directory for that user and store. If Kache cannot find a private location, set `cache.runtime_dir` to a short, user-owned directory.
+
+A private cache that already hosted an older daemon keeps its existing socket after upgrade. Stop an older daemon before upgrading a shared cache. If that version already changed the store's permissions, restore your group mode and ACL once after stopping it.
 
 Set `readonly_store` to read another store on the same machine after your own. Mount that store read-only, for example by giving a CI container the build host's store through a `:ro` volume:
 
@@ -322,11 +360,13 @@ The equivalent environment setting is `KACHE_READONLY_STORE=/kache-host`. The va
 - Rust and C/C++ lookups ask the local store first (a volume shard, then the main store), then the read-only store. NVCC currently uses its own local and remote stores.
 - A hit there is restored as a private copy (a reflink where the filesystem supports it), never a hardlink into that store.
 - Kache skips index writes, hit stamps and maintenance there. A damaged or legacy entry is a miss. A rejected hit compiles and caches in your own writable store.
-- Its owner must keep the WAL side files available. A WAL-mode index without `index.db-wal` and `index.db-shm` is skipped with a warning. A read-only mount is required to prevent SQLite from creating side files if the owner removes them during an open. The connection alone cannot enforce that protection on a writable mount.
+- Kache writers keep `index.db-wal` and `index.db-shm` when they close, so jobs can keep reading the store after the writer exits. If an older writer removed the files, reopen the store with an updated writer before mounting it read-only. Kache skips a WAL-mode index when either file is missing. A read-only mount prevents SQLite from recreating the side files if they disappear during an open.
 - With a read-only store set, a unit with no record in the local store is keyed before it compiles, so it can still hit there.
 - `kache stats` and `kache report` count its hits as local hits and also report them on their own as `readonly_hits`, so you can see how much of the local hit count the shared store served. Hits logged by older versions of kache are not marked.
 
 The read-only path is used as configured. `KACHE_TRUST_DOMAIN` isolates your writable store and runtime, but does not change this path. Mount a store that the job is allowed to read for its trust domain.
+
+Compiler probe results live in `probes/` under the writable store, including its trust domain when configured.
 
 The local store is not designed for sharing across machines. To share between machines, use a [remote](#remote-settings).
 
@@ -405,6 +445,8 @@ Builds through Kache record the target directories they use; `kache clean --dry-
 
 It applies the same checks as `kache clean --yes`. A directory is removed only while it is still the Cargo target directory that was recorded, never when it holds a `Cargo.toml` or `.git`, and never while a running Cargo command or test holds it. The daemon renames it aside and checks once more before deleting it, so a build that starts at that moment gets a new directory and does not wait for the deletion. A workspace counts as deleted only when looking it up finds nothing; a permission or network error does not count. The daemon log names each directory it removes and why.
 
+Before renaming a target, Kache records its location and filesystem identity in the cache. If deletion stops halfway, the next idle sweep or `kache clean --yes` can finish it. Use `kache clean --dry-run` to list pending removals. Kache leaves directories from older versions alone when there is no record.
+
 Put Kache's `cargo` shim before the real Cargo on `PATH` to keep targets through `cargo test`, `cargo nextest`, and `cargo run`. The shim runs the real Cargo with the original arguments. The test runner also protects the target while a test binary runs. Cleanup skips targets while any such command is active. A command that starts while `kache clean` or the daemon's unit pruning is deleting files waits until that finishes, and says so on stderr.
 
 On Linux and macOS, cleanup also checks programs started directly from a target, such as `./target/debug/app`. Linux checks this user's executables, mapped libraries and open files; macOS checks executables. Automatic cleanup and manual target removal keep those directories, including during free-space recovery. The scan is a snapshot and can miss processes it cannot inspect or programs started afterwards; Cargo and Kache locks still provide the coordinated protection above. If the process table is unavailable or the scan exceeds two seconds, the pass keeps targets.
@@ -437,22 +479,25 @@ The cleanup follows the configuration of the daemon that serves the cache direct
 
 The first build in a new checkout or worktree starts with an empty target directory. Kache fills it before Cargo decides what to build, so Cargo skips the dependencies another checkout already built instead of restoring each one from the cache.
 
+Through the Cargo shim or proxy, commands such as `cargo metadata`, `cargo tree` and `cargo fetch` skip seeding and leave the first probe for the build unless you set `CARGO_CACHE_RUSTC_INFO`. With only `RUSTC_WRAPPER`, Kache cannot tell which Cargo command sent the probe and may seed during those commands.
+
 Cargo's first call through `RUSTC_WRAPPER` for a target directory it has never built is a probe of the compiler, made before it checks any unit. When it sees that probe, the wrapper asks the daemon to copy the matching units from the most recently used target directory built by the same `rustc`, and waits up to 3 seconds. Cargo then builds whatever was not copied. The daemon log names the checkout the units came from.
 
 What is copied:
 
 - Units of registry and git packages in the new checkout's `Cargo.lock`. Workspace members and path dependencies are never copied: Cargo trusts their sources' modification times, so a copy from a checkout with different sources could pass as fresh.
+- Kache skips units it can identify as belonging to a version missing from `Cargo.lock`, along with units built on them. It reads registry versions from source paths in the compiler's dep-info. If Kache can't tell a unit's version, it still copies the unit unless it depends on a skipped version or fails another check.
 - A unit's library and metadata artifacts must match blobs already in the local cache. Kache leaves other units for Cargo to build through the wrapper, so seeded dependencies do not change the cache keys of their dependents.
 - The host `debug` profile, the one `cargo build`, `check`, `test` and `clippy` use. Both Cargo layouts are handled, the per-unit directories of Cargo 1.100 and later and the shared `deps/` layout before it.
 - Files are cloned where the filesystem supports it and copied otherwise, with their modification times. Each unit's fingerprint is put in place last.
 - A relative symlink inside a unit's directory (`build/<pkg>/<hash>/`, or `build/<pkg>-<hash>/` and `.fingerprint/<pkg>-<hash>/` in the shared layout) is copied as a link when its target climbs no higher than that directory with leading `..` and then only descends. Files in the shared `deps/` directory are copied one at a time, and a symlink that is itself the copied file is not kept, so a link there such as `libfoo.so -> libfoo.so.1` keeps its unit from being copied.
 - A build script's `OUT_DIR` that a hermetic run (`KACHE_BUILD_SCRIPT_HERMETIC=1`) left as a link to its shared directory in this cache is linked to the same directory, which then counts as in use by the new target. A unit holding any other symlink is not copied.
 
-Kache follows `build.target-dir`, `build.build-dir`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR`. File paths follow Cargo's config precedence and relative-path rules. Build-directory templates support `{workspace-root}` and `{cargo-cache-home}`. Check targets named `check` and editor targets named `rust-analyzer` use a donor with the same directory name.
+Kache follows `build.target-dir`, `build.build-dir`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, and `CARGO_BUILD_BUILD_DIR`. File paths follow Cargo's config precedence and relative-path rules. Build-directory templates support `{workspace-root}`, `{cargo-cache-home}` and `{workspace-path-hash}`. Cargo does not specify how it computes the hash, so Kache runs `cargo metadata --no-deps` to get that directory, which needs Cargo 1.91 or newer. Check targets named `check` and editor targets named `rust-analyzer` use a donor with the same directory name.
 
 The Cargo shim and `kache cargo -- …` also pass `--target-dir` to the wrapper. They skip seeding for invocations with `--config`, `--manifest-path`, `-C`, or `-Z`. A compiler wrapper used without the Cargo shim cannot see those command-line options; use Cargo's configuration or environment variables to select a seedable directory.
 
-A unit whose build script or output files name the donor checkout, other than its own `OUT_DIR`, is not copied. A Windows path also counts when written with forward slashes, as CMake writes it in `CMakeCache.txt`, or with doubled backslashes, as JSON and string literals write it, and its drive letter matches in either case. A build script whose output files add up to more than 256 MiB, or are not all read before the deadline, is not copied either. Nothing is copied while a build holds either profile's lock or when no daemon is running. Config includes, unknown build-directory templates, and unreadable or invalid configuration are left unseeded. Set `cache.seed_new_targets = false` or `KACHE_SEED_NEW_TARGETS=0` to turn seeding off.
+A unit whose build script or output files name the donor checkout, other than its own `OUT_DIR`, is not copied. A Windows path also counts when written with forward slashes, as CMake writes it in `CMakeCache.txt`, with the mix of both that Cargo records for a `build.build-dir` written with `/`, or with doubled backslashes, as JSON and string literals write it, and its drive letter matches in either case. A path that uses the Windows 8.3 name (`CHECKO~1`) of any directory above or in the donor counts too. If Windows does not report those names, no build script's output is copied from that donor. A build script whose output files add up to more than 256 MiB, or are not all read before the deadline, is not copied either. Nothing is copied while a build holds either profile's lock or when no daemon is running. Config includes, unknown build-directory templates, and unreadable or invalid configuration are left unseeded. Set `cache.seed_new_targets = false` or `KACHE_SEED_NEW_TARGETS=0` to turn seeding off.
 
 When the cache already holds a checkout's dependencies, seeding copies the same units it would otherwise restore one compiler call at a time.
 
@@ -467,6 +512,38 @@ Cargo units are kept on a filesystem where reads never change an access time (`n
 The same pass reclaims idle graphs under `incremental.kache-auto`, including graphs left after Cargo removed their fingerprints. On local filesystems, managed graphs use their recorded use and directory modification time rather than access times. A running compiler's unit lock protects its graph. Cleanup retains the small lock files so future compilers keep using the same locks.
 
 Terminal width, color and diagnostic format share one incremental directory. Cached diagnostics still use separate cache keys.
+
+### Outdated dependency units
+
+A dependency update leaves the old version's units in the target directory, and the units of every crate built on it, your workspace crates included. Cargo uses them again only if the old `Cargo.lock` comes back. The same hourly check removes them from each tracked target directory that stays, without waiting for [unused-unit cleanup](#unused-build-units).
+
+A unit is outdated when it was compiled from a registry package version that `Cargo.lock` no longer lists, or when it was built on an outdated unit. Kache reads the version from the registry source path in the unit's compiler dep-info, and what a unit was built on from the dependency hashes in its Cargo fingerprint. Units of path and git packages are judged only by what they were built on.
+
+Nothing is removed:
+
+- unless the target directory is the `target/` folder beside the workspace's `Cargo.lock`. A directory several workspaces share, through `CARGO_TARGET_DIR` or `build.target-dir`, can hold units another lockfile still uses.
+- while the directory holds units of a package `Cargo.lock` does not name, such as a crate with its own lockfile built into it, or a workspace member you deleted. Unused-unit cleanup removes those in time.
+- until a build has succeeded since `Cargo.lock` last changed, so checking out another branch for a moment removes nothing, or while `Cargo.lock` changes during the check.
+- from a target directory that builds the standard library with `-Zbuild-std`, or one on a network filesystem.
+- from a target directory where a profile's `build`, `deps`, `examples` or `.fingerprint` is a symbolic link. Other projects may build into the directory it points to. Unused-unit and superseded-executable cleanup skip these target directories too.
+- while a command through Kache uses the target directory, or from any profile while a build holds one of them.
+
+Switching to a branch with an older lockfile, building, and switching back removes the units only the other lockfile uses. The next build on the first branch restores them from the cache, or compiles what the cache no longer holds. Give a long-lived branch its own worktree to keep both. `kache clean --units --dry-run` lists outdated units now, and `kache clean --units --yes` removes them. Set `cache.auto_clean_outdated_units = false` or `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0` to turn this off.
+
+### Superseded executables
+
+Frequent `cargo test` runs fill `target/debug/deps` with old test binaries. A change of features, a dependency update or a new toolchain gives a test binary a new unit hash, and Cargo keeps the old build beside it. Agents that test after every edit can collect gigabytes of these within a day, long before unused-unit cleanup would notice them.
+
+Set how many builds of each executable to keep, and the same hourly check removes the older ones from every tracked target directory that stays:
+
+```toml
+[cache]
+auto_clean_superseded_executables = 2
+```
+
+Builds of one executable are those of the same package and target in the same profile, such as the unit tests of one library or one integration test. They are ranked by when Cargo last built them. Keep at least `2` when you alternate commands that build a target with different features, such as `cargo test -p app` and `cargo test --workspace`; with `1`, each command would remove the other's build. Only test binaries, programs, examples and benches count. Libraries, build scripts and `cargo check` output are left to unused-unit cleanup.
+
+Nothing is removed while a command through kache uses the target directory, from a profile a build holds, or from a directory Cargo did not tag as its own. A build that is removed and needed again is restored from the cache or built again.
 
 ### Recorded-command cleanup
 
@@ -491,6 +568,8 @@ The receipt uses successful stable Cargo `build`/`check` JSON output, including 
 
 Recording and validation scan workspace inputs, build-script package inputs and fingerprint/output inventories only when this mode is enabled. Source walks stop at 32,768 entries or 128 MiB; oversized inputs and split build directories retain their units.
 
+The workspace walk leaves out `.git`, the target directory and every directory listed in [`guard_exclude`](#tool-output-in-the-workspace). A symlink or a file over 16 MiB anywhere else in the workspace leaves the target without a receipt. A workspace with a pnpm `node_modules` at its root gets receipts once that directory is listed there.
+
 Missing, changed or incomplete evidence keeps the units. Unsupported layouts, symlinks and held build locks also prevent removal. Other profiles and unknown units are kept. Run the supported Cargo command again to refresh a receipt after changing sources, manifests, configuration or the toolchain. Existing private Cargo files alone are not a complete build graph.
 
 `kache clean --artifacts` is an alias for `--units`. A path selects an intact tracked target directory or its workspace; without a path, the command previews or cleans all live tracked targets. `--json` previews unless paired with `--yes`, and `--dry-run` always removes nothing. `kache targets --json` includes each target's unit-cleanup plan.
@@ -502,19 +581,23 @@ Missing, changed or incomplete evidence keeps the units. Unsupported layouts, sy
 | `KACHE_CACHE_EXECUTABLES` | `cache.cache_executables` | Linux/macOS: `true`; Windows: `false` | Cache eligible Rust bins and test executables |
 | `KACHE_CACHE_CC_LINKS` | `cache.cache_cc_links` | `false` | Opt into caching eligible C/C++ links with explicit file inputs and their sidecars. Links using named libraries (`-l`, `--library`) or response files pass through. |
 | `KACHE_TRUST_CODEGEN_BACKENDS` | `cache.trust_codegen_backends` | `false` | Cache rustc compiles that load a codegen backend dylib (`-Zcodegen-backend=<path>`), keyed by the dylib's contents. The backend must be passed as a path, and libraries it loads at run time are not part of the key. Off because a backend can write files rustc does not report, and a cache hit would not restore them. |
-| `KACHE_CLEAN_INCREMENTAL` | `cache.clean_incremental` | `true` | Remove tracked incremental directories during cleanup |
-| `KACHE_ADAPTIVE_INCREMENTAL` | `cache.adaptive_incremental` | `true` | Give isolated incremental state to a workspace member or path dependency whose sources or dependencies changed since its last build in the same target, whether or not the command selects it. A pull or a branch switch counts. Kache skips the cache for up to eight builds of such a unit, each within 15 minutes of the last, and neither stores nor uploads them. A compile error keeps the state. In the environment, exactly `0` or `false` (any case) turns it off for that process, even when `cache.ignore_env` is set; any other non-blank value turns it on, and a blank value counts as unset. See [Executables and incremental builds](/docs/getting-started/quick-start#executables-and-incremental-builds). |
+| `KACHE_CLEAN_INCREMENTAL` | `cache.clean_incremental` | `true` | Remove tracked incremental directories during cleanup. Kache's own compiles do not use Cargo's `<profile>/incremental`, so what is there comes from builds without Kache. Cleanup removes it only while it can take Cargo's locks on the profile, so a build without Kache running in the same target keeps its directory; one outside a Cargo profile is left alone. |
+| `KACHE_ADAPTIVE_INCREMENTAL` | `cache.adaptive_incremental` | `true` | Give isolated incremental state to a workspace member or path dependency whose sources or dependencies changed, even when a build script watches the edited files, since its last build in the same target, whether or not the command selects it. A pull or a branch switch counts. Kache can skip the cache for up to eight builds of such a unit, each within 15 minutes of the last. It checks sooner if the sources or dependencies return to their last recorded cached contents. An initial target-local `cargo check` can cache metadata when key discovery runs during compilation. Later edits keep their outputs private. A compile error keeps the state. In the environment, exactly `0` or `false` (any case) turns it off for that process, even when `cache.ignore_env` is set. Other non-blank values turn it on and a blank value counts as unset. See [Executables and incremental builds](/docs/getting-started/quick-start#executables-and-incremental-builds). |
 | `KACHE_ADAPTIVE_INCREMENTAL_PROFILES` | `cache.adaptive_incremental_profiles` | every profile | Limit adaptive incremental to the listed Cargo profiles, named by their output directory: `debug` for `dev` and `test`, `release`, or a custom profile's own name such as `iteration`, also under `target/<triple>/`. A unit in any other profile is not adaptive-managed and follows the usual cache rules. An empty list in the file leaves no profile in scope. The variable takes a comma-separated list; a blank value counts as unset and leaves the file's list in force. Crates in `cache.incremental_crates` are not limited by it. |
-| `KACHE_SEED_INCREMENTAL` | `cache.seed_incremental` | `true` | Import compatible local incremental state between worktrees on rustc 1.98 or later. Private compilations use an unstable cwd-remapping flag; stable and beta children receive restricted bootstrap permission. Set `0` or `false` to opt out. See [incremental seeds between worktrees](/docs/getting-started/mutation-testing#incremental-seeds-between-worktrees). |
+| `KACHE_SEED_INCREMENTAL` | `cache.seed_incremental` | `true` | Probe for compatible incremental state between worktrees. Automatic donor discovery requires rustc 1.98 or later. Private compilations use an unstable cwd-remapping flag; stable and beta children receive restricted bootstrap permission. Set `0` or `false` to opt out. See [incremental seeds between worktrees](/docs/getting-started/mutation-testing#incremental-seeds-between-worktrees). |
+| `KACHE_INCREMENTAL_SEED_MAX_SIZE` | `cache.incremental_seed_max_size` | `1GiB` | Largest incremental state one seed import copies. A larger session is not imported and the compile starts without a seed. Must be greater than zero. Large crates built with optimizations can hold more than 1 GiB in one finalized session. |
 | `KACHE_PRESERVE_INCREMENTAL` | `cache.preserve_incremental` | `false` | Force eligible Cargo units onto isolated incremental state |
 | `KACHE_INCREMENTAL_CRATES` | `cache.incremental_crates` | `[]` | Force listed rustc crate names onto that incremental path, whether or not the command selects them |
-| `KACHE_UNSTABLE` | `cache.unstable` | `false` | Enable all current and future Kache experiments before they become defaults. Use `1` or `true` in the environment, or a TOML boolean. See [Unstable mode](#unstable-mode). |
+| `KACHE_UNSTABLE` | `cache.unstable` | `false` | Opt into future experiments. No feature currently requires this setting. Use `1` or `true` in the environment, or a TOML boolean. See [Unstable mode](#unstable-mode). |
 | `KACHE_INCREMENTAL_SEED_FROM` | `cache.incremental_seed_from` | none | Optional canonical donor Cargo profile for incremental seeds, such as `/work/previous/target/debug`. Overrides automatic donor selection when seeding is enabled. |
 | `KACHE_MODIFIED_INPUT_GUARD` | `cache.modified_input_guard` | `false` | Do not store a Rust result when a keyed input changed at or after build start, or just before it by the margin file times can trail the clock. A compile that ran before its key, as in [misses without a record](/docs/how-it-works/cache-key#misses-without-a-record), is not stored when a source it read changed then; this option extends the check to the other inputs a key hashes and to keys taken before the compile. A keyed input whose size, write time or inode differs after the compile from what the key read also leaves the result unstored, which catches a save between the key and the compiler's read. A rewrite that keeps all three is missed: a second save within one tick of a coarse file clock, or on Windows, which has no inode, a replacement with the same size and write time. C/C++ and CUDA compiles always apply this check to the files their key hashes. When the key comes before such a compile, a timestamp that is in the future when Kache reads the file counts as clock skew, not a change. |
 | `KACHE_INPUT_PREDICTIONS` | `cache.input_predictions` | `true` | Remember each crate's source closure and derive the next key from it, skipping the dep-info pre-pass when every recorded input still checks out |
 | `KACHE_VERIFY_INPUT_PREDICTIONS` | none | off | `sampled` or `always`: also run the dep-info pre-pass for a validated prediction and count disagreements in the report. The pre-pass result is the one used |
+| `KACHE_BUILD_SCRIPT_IMAGE` | `cache.build_script_image` | unset | Share eligible build-script runs through sync between trusted workers on the same immutable image. Set its `sha256:` digest. See [Sync](/docs/remote-cache/sync#share-build-script-runs-within-an-image). |
 | `KACHE_BUILD_SCRIPT_HERMETIC` | `cache.build_script_hermetic` | `false` | On Unix, run cached build scripts with `OUT_DIR` in a shared directory named by their inputs, so a run is shared across target directories. See [Build scripts](/docs/how-it-works/build-scripts). |
-| `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME` | `cache.build_script_omit_cargo_source_dir_mtime` | `false` | Omit directory timestamps for declared inputs resolved inside this Cargo home's `registry/src` or `git/checkouts`. Enable only when scripts do not read those timestamps; Kache cannot detect that read. File contents/times and symlink referent times remain keyed. Applies to normal and hermetic runs. See [Build scripts](/docs/how-it-works/build-scripts). |
+| `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME` | `cache.build_script_omit_cargo_source_dir_mtime` | `true` | Omit directory timestamps for declared inputs resolved inside this Cargo home's `registry/src` or `git/checkouts`, so a fresh Cargo home reuses build-script runs. Set `0` or `false` when a script reads those timestamps; Kache cannot detect that read. File contents/times and symlink referent times remain keyed. Applies to normal and hermetic runs. See [Build scripts](/docs/how-it-works/build-scripts). |
+| `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME` | `cache.build_script_omit_checkout_mtime` | `false` | Key a build script's declared inputs in the checkout, and its implicit package input, by content only, so a fresh clone reuses the run. A script that embeds a file's time or the build time, or runs `git rev-parse HEAD` without declaring a `.git` path, replays its first output. Applies to normal and hermetic runs. See [Build scripts](/docs/how-it-works/build-scripts). |
+| `KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE` | `cache.build_script_out_dir_max_size` | `5GiB` | Largest build-script output kache stores: the files in `OUT_DIR` plus the target files the script names. A larger run is not cached and runs again. Must be greater than zero. A run this large uploads to a remote only when `cache.remote_upload_memory_bytes` covers its compressed size. |
 | `KACHE_BUILD_SCRIPT_CACHE` | none | `true` on Linux and macOS | Cache build-script runs: restore `OUT_DIR` and the script's output instead of running it when its binary, Cargo environment and declared `rerun-if-*` inputs match a recorded run. See [Build scripts](/docs/how-it-works/build-scripts). |
 | `KACHE_FALLBACK` | `cache.fallback` | none | Wrapper used for ordinary Kache passthroughs |
 | none | `cache.exclude` | `[]` | Source-path globs that bypass Kache |
@@ -571,21 +654,39 @@ conditions failed next to the `env_dep:` line.
 
 A crate that includes generated code through another crate's macro, such as
 `tonic::include_proto!` or `lalrpop_mod!`, never spells `env!("OUT_DIR")`
-itself, so the check finds no proof and the absolute path stays in the key.
-That crate then rebuilds in every checkout. Assert it per crate, using rustc's
-crate name (underscores):
+itself. Kache then looks for the path in what rustc wrote. If no output holds
+it, other checkouts can reuse the result. If one does, only a build at the same
+path can. Code that compares or measures the path without storing it is not
+detected. Add the variable to `key_env_vars` if a macro you use does that.
+
+The outputs cannot be checked when rustc writes only LLVM bitcode, as it does
+for the dependencies of an `lto = true` build, or when the crate is a `dylib`.
+The absolute path then stays in the key. If you know the crate only uses the
+path to find the file, say so with a `crate:VAR` entry. For example,
+`wgsl-parse` 0.4.0 loads its generated parsers with `lalrpop_mod!`. Use rustc's
+crate name with underscores.
 
 ```toml
 [cache]
-path_only_env_vars = ["my_proto_crate:OUT_DIR"]
+path_only_env_vars = ["wgsl_parse:OUT_DIR"]
 ```
 
+Changing the contents of an included parser still changes the cache key.
 A `crate:VAR` entry skips the source checks for that crate and variable only,
 so use it when you have read the crate and know it never bakes the value into
 its artifacts. `CARGO_MANIFEST_DIR` is never accepted, in either form: rustc
 embeds it in crate metadata, and every crate's sources live under it, so the
 checks above would pass for a value that does change the artifact. Kache warns
 when a list names it and ignores the entry.
+
+For workspace and path packages, a scoped entry also applies to the package
+unit's key when its build script declares the variable with
+`cargo:rerun-if-env-changed`. For example, `app:DATA_DIR` lets identical
+checkouts share `app` when the script declares the files read from `DATA_DIR`
+with `cargo:rerun-if-changed`. Check that neither the crate nor its macros bake
+the literal path into the artifact. Kache normalizes a known path or the source
+of an unquoted MSVC `/pathmap:source=destination` option. Changing the
+destination or other flags still changes the key.
 
 Build scripts can also share runs when a linker wrapper lives in each
 checkout. Set `KACHE_BASE_DIR` to the checkout root and opt the tool variable
@@ -650,6 +751,8 @@ propagate_to_dependents = true
 
 Workspace rules are accepted only from the `.kache.toml` beside the active Cargo workspace manifest. After adding a declaration to a target Cargo already considers fresh, rebuild that package once.
 
+These declarations cover sqlx offline mode. In online mode, sqlx query macros check each query against a live database, and Kache cannot key a database schema. A crate that depends on `sqlx` or `sqlx_macros`, under any name, therefore compiles uncached when `DATABASE_URL` is non-empty and `SQLX_OFFLINE` is not `true` or `1` in the environment. Kache also looks for `DATABASE_URL` in `.env` files above the crate and the working directory, and for a `database-url-var` set in `sqlx.toml`. Set `SQLX_OFFLINE=true` in the environment to keep these crates cached; a `SQLX_OFFLINE` in a `.env` file does not count, because sqlx releases differ in which `.env` files they read. A crate that reaches the macros only through another crate's re-export is not detected; list it in `cache.bypass_crates`.
+
 ## Tool output in the workspace
 
 Kache reuses a workspace crate's recorded inputs only while the workspace holds what the recording build saw (see [Rust key inputs](/docs/how-it-works/cache-key#rust-key-inputs)). Tools that write into the tree, such as pnpm installing `node_modules`, leave files that differ between checkouts. A new worktree then runs dependency discovery for every workspace crate, even when each crate then restores from the cache.
@@ -661,7 +764,20 @@ Use it only for directories that nothing reads while Rust compiles: no proc macr
 guard_exclude = ["node_modules"]
 ```
 
-Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
+Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. [Recorded-command cleanup](#recorded-command-cleanup) leaves the same directories out of its workspace walk. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
+
+## Large workspaces
+
+By default, Kache checks up to 20,000 files and directories before reusing a workspace crate's recorded inputs. It counts the workspace and the crate's build-script output directory (`OUT_DIR`) together. It skips the target directory, `.git` and directories listed in `guard_exclude`.
+
+Above that limit, Kache runs rustc through macro expansion to discover inputs again. If the workspace still exceeds the limit after you exclude unused tool output, you can raise it in the workspace root's `.kache.toml`.
+
+```toml title=".kache.toml"
+[workspace]
+guard_max_entries = 50000
+```
+
+Use a positive integer. Invalid values leave the limit at 20,000. A larger limit can slow down builds because Kache may check each entry once per crate. Compare warm build times before and after changing it.
 
 ## Remote settings
 
@@ -673,10 +789,12 @@ Each entry is a directory name, left out at any depth below the workspace root a
 | `KACHE_S3_REGION` | `cache.remote.region` | `us-east-1` | Region |
 | `KACHE_S3_PREFIX` | `cache.remote.prefix` | `artifacts` | Object prefix |
 | `KACHE_S3_PROFILE` | `cache.remote.profile` | credential-chain default | AWS profile |
+| none | `cache.remote.anonymous` | `false` | Read a public S3 bucket unsigned, without credentials or uploads. See [Read a public bucket](/docs/remote-cache/s3-setup#read-a-public-bucket). |
 | `KACHE_S3_USER_AGENT` | `cache.remote.user_agent` | none | Custom HTTP User-Agent |
 | none | `cache.remote.path` | none | Filesystem remote root |
 | none | `cache.remote.atomic_write_dir` | `<path>/.kache-tmp` | Same-filesystem staging directory |
-| `KACHE_PULL_REQUEST_PREFIX` | `cache.remote.pull_request_prefix` | none | In a pull request job (a GitHub `pull_request` event or a GitLab merge request pipeline), read this prefix after `prefix` and write only here. It must differ from `prefix`, and neither may contain the other. OCI remotes stay read-only. See [A prefix for pull requests](/docs/remote-cache/ci#a-prefix-for-pull-requests). |
+| `KACHE_PULL_REQUEST_PREFIX` | `cache.remote.pull_request_prefix` | none | In a pull request job (a GitHub `pull_request` event or a GitLab merge request pipeline), read this prefix after `prefix` and write only here. In a shared bucket it must differ from `prefix`, and neither may contain the other. OCI remotes stay read-only. See [A prefix for pull requests](/docs/remote-cache/ci#a-prefix-for-pull-requests). |
+| `KACHE_PULL_REQUEST_BUCKET` | `cache.remote.pull_request_bucket` | none | Separate S3 bucket for the pull request prefix. See [CI permissions](/docs/remote-cache/ci#a-prefix-for-pull-requests) for credentials. |
 | `KACHE_S3_CONCURRENCY` | `cache.s3_concurrency` | `16` | Concurrent operations for all remote backends |
 | `KACHE_S3_POOL_IDLE_SECS` | `cache.s3_pool_idle_secs` | `300` | S3 connection pool idle time |
 | `KACHE_REMOTE_RESTORE_TIMEOUT_SECS` | `cache.remote_restore_timeout_secs` | `300` | Daemon operation deadline; `0` disables this operation limit |
@@ -698,6 +816,8 @@ The wrapper and daemon use the shortest of their demand budgets, the client's re
 Demand timeouts accept integers from `1` through `4294967295` seconds. Zero does not disable the wait. `config set` rejects invalid values before saving. Invalid environment values warn and fall back to a valid file value or three seconds. Zero or out-of-range file values warn and use three seconds. Malformed TOML or a value of the wrong type follows the usual unusable-file handling; commands report the file error and use defaults.
 
 Background uploads retry transient failures up to `remote_upload_max_attempts` times, including the first attempt. Waiting for the write circuit breaker to recover does not spend an attempt. When the limit is reached, Kache warns and abandons the automatic upload. It retires the upload intent so the entry can be evicted; the local cached result remains available until GC removes it. Cancellation during shutdown preserves the intent for replay when the daemon restarts.
+
+When several jobs share a local store, eviction keeps entries queued for upload in every scope, including the global queue and queues for pull request prefixes.
 
 `remote_upload_memory_bytes` reserves memory before compression and keeps it reserved until the last upload-body reference is dropped. Create-only writes and fallback writes share the same allocation. The default `1GiB` budget is shared across uploads and covers compressed pack buffers. Other daemon allocations use additional memory. Packs that exceed the budget stay local; increase the setting to upload them. Both TOML and `config set` accept units such as `512MiB` or `1GiB`:
 
@@ -740,6 +860,7 @@ See [Remote cache](/docs/remote-cache/overview) for setup guides and credential 
 | --- | --- | --- | --- |
 | `KACHE_PREFETCH_ENABLED` | `cache.prefetch_enabled` | `true` | Enable speculative manifest and planner prefetch |
 | `KACHE_REMOTE_KEY_LISTING` | `cache.remote_key_listing` | `false` for S3, GCS, and OCI; `true` for a filesystem remote | List the remote's keys, for the fallback planner's key index and packed-prefetch catalogs; on S3 this needs `s3:ListBucket` |
+| none | `cache.prefetch_catalog_head` | `false` | Fetch a publisher's pack catalog pointer by exact key. See [Read published prefetch packs with GET access](/docs/remote-cache/s3-setup#read-published-prefetch-packs-with-get-access). |
 | `KACHE_REMOTE_KEY_CACHE_REFRESH_SECS` | `cache.remote_key_cache_refresh_secs` | `60` | Refresh the remote key index while listing is on; `0` means initial load only |
 | `KACHE_PREFETCH_MAX_KEYS` | `cache.prefetch_max_keys` | `2000` | Entries allowed per plan; `0` is unlimited |
 | `KACHE_PREFETCH_MAX_BYTES` | `cache.prefetch_max_bytes` | `2GiB` | Compressed bytes allowed per plan; `0` is unlimited. In-flight downloads may finish. In TOML the value is a quoted size, such as `"4GiB"` or `"0"` |
@@ -825,6 +946,7 @@ Every GC driver (the daemon's sweep and its eviction after an upload, the auto-G
 | `KACHE_OUT_DIR_ALIAS_ROOT` | `cache.out_dir_alias_root` | `<cache>/out-dirs` | Absolute path to a shared alias root, independent of the local store. Use the same path on each fleet host to keep proc-macro bytes and dependent keys stable across stores. Kache creates it if missing; it must be owned by the build user, forbid writes by other users, and sit outside the checkout and target directories. An unsafe root disables aliasing. |
 | `KACHE_DEFERRED_DURABILITY` | `cache.deferred_durability` | `true` | Store a miss or a downloaded entry without an fsync and let a background worker flush it a moment later; a hit on an entry not yet flushed verifies its bytes first. Set to `0` to flush every entry inside the compile or download that stored it. |
 | `KACHE_SHARED_HARDLINK_RESTORES` | `cache.shared_hardlink_restores` | `false` | Let every target directory hardlink the same store blob on filesystems without reflink. Only for single-use target directories (a CI job's tree): the restore-time mtime stamp on a shared inode re-dates the artifact in every other tree that links it. |
+| `KACHE_KEEP_INDEX_RESIDENT` | none | on (Linux) | Every 30 seconds the daemon reads pages of `index.db` and its WAL that left the page cache back in, up to 1 GiB a pass, and reads one byte of each page still cached so it stays there. A hit then reads the index from memory instead of from a disk busy with build writes. It runs only while available memory is at least 8 times the index and at least 16 GiB, and waits longer between passes, up to 8 minutes, while what it read back keeps leaving. Set to `0` to turn it off. |
 | `KACHE_PROGRESS` | none | off | `hits` or `verbose` compiler progress |
 | `KACHE_LOG` | none | CLI: `kache=warn`; wrapper: off | Stderr tracing filter |
 | `KACHE_LOG_FILE` | none | CLI/daemon: `kache=info`; wrapper: off | File tracing filter and wrapper opt-in. The file is `~/Library/Logs/kache/kache.log` on macOS and `kache.log` in the default store directory elsewhere, even when `KACHE_CACHE_DIR` or `cache.local_store` moves the store. A process that starts while it is over 5 MiB truncates it |
@@ -845,7 +967,7 @@ diagnostic thread.
 
 ## Pin file-backed settings
 
-Set `cache.ignore_env` in a controlled project config to ignore environment overrides for settings that also exist in TOML:
+Set `cache.ignore_env` in a controlled project config to pin file-backed settings. The CI job still controls its GitHub write permissions through `KACHE_GITHUB_WRITES`.
 
 ```toml
 [cache]
@@ -854,7 +976,7 @@ ignore_env = true
 
 It does not suppress `KACHE_DISABLED`, `KACHE_CONFIG`, `KACHE_HOST_CONFIG`, `KACHE_SOCKET_PATH`, `KACHE_TRUST_DOMAIN`, S3 and OCI credentials, logging, progress, or other environment-only controls. It does suppress `KACHE_PLANNER_TOKEN`, which has a TOML key. Kache warns when it ignores a set variable. `KACHE_ADAPTIVE_INCREMENTAL=0` (or `false`) still applies: turning adaptive incremental off can neither shift a cache key nor enable anything, so a build that locks it off for one process, such as a push gate or a run meant to store, gets that whatever the file says. `KACHE_ADAPTIVE_INCREMENTAL=1` is ignored like the rest. The opt-out turns off only adaptive incremental: `cache.preserve_incremental` and `cache.incremental_crates` still force their units onto private incremental state, so a run that must store keeps both unset.
 
-The daemon reads configuration at startup and watches the active config file and the host config. When either changes, the daemon drains and exits, and the next start loads the new settings. Other settings come from the environment the daemon started with. A daemon started by a build, `kache daemon start` or `kache daemon restart` drops the variables that select the remote (`KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_REGION`, `KACHE_S3_PREFIX`, `KACHE_S3_PROFILE`, `KACHE_S3_USER_AGENT` and `KACHE_LOCAL_ONLY`), so set those in the config file, or run `kache daemon run` from that environment. An installed service uses its service definition, not your current shell. See [Updates and config changes](/docs/daemon/lifecycle#updates-and-config-changes).
+The daemon reads configuration at startup and watches the active config file, the host config and a user config the project inherits. When any of them changes, the daemon waits until no request is running, then drains and exits, and the next start loads the new settings. Other settings come from the environment the daemon started with. A daemon started by a build, `kache daemon start` or `kache daemon restart` drops the variables that select the remote (`KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_REGION`, `KACHE_S3_PREFIX`, `KACHE_S3_PROFILE`, `KACHE_S3_USER_AGENT` and `KACHE_LOCAL_ONLY`), so set those in the config file, or run `kache daemon run` from that environment. An installed service uses its service definition, not your current shell. See [Updates and config changes](/docs/daemon/lifecycle#updates-and-config-changes).
 
 ### Shared empty OUT_DIRs across stores
 

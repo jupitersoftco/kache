@@ -14,21 +14,39 @@ kache daemon run         # foreground process
 kache daemon log         # follow logs
 ```
 
+On Windows, if another process already owns daemon startup, a compiler wrapper
+can run that invocation locally. The next invocation tries the daemon again.
+An explicit `kache daemon start` still waits for readiness.
+
 Use `KACHE_LOG=kache=debug kache daemon run` for foreground debugging. Stop the background daemon first with `kache daemon stop`: while another daemon serves this cache, `kache daemon run` exits at once.
 
 When an installed service manages this cache, `start`, `restart` and automatic starts start the service instead of spawning a process. On macOS, Kache loads the job with `launchctl bootstrap` if launchd no longer has it.
 
 On Linux, Kache recognizes the user manager's home as the service's default working directory. Configuration paths relative to that directory are resolved from the manager's home.
 
-An installed service uses its manager's environment, which can differ from a build's XDG and `KACHE_*` settings. If Kache cannot verify which instance a service would start, it starts the requested instance directly. This includes unrecognized systemd units or drop-ins, commands wrapped by another executable, a manager inspection that exceeds its startup budget, and nondefault `XDG_CONFIG_HOME` or `KACHE_HOST_CONFIG` paths on macOS or Windows.
+A `kache.service` you write yourself, for example from configuration management, can also manage the cache. It may set `Environment=` assignments such as `KACHE_CONFIG`, a restart policy, start and stop timeouts, and resource limits such as `MemoryMax=` or `Slice=`. Kache applies the unit's assignments over the manager's environment to find the socket the service's daemon uses. When a build would use the same socket, Kache starts the service, and the daemon runs with the unit's configuration whatever config the build names.
 
-The service restarts the daemon only when it fails. After `kache daemon stop`, an idle timeout or a config change, the daemon exits cleanly and stays stopped until something starts it through the service, such as the next cache-enabled compiler invocation, `kache stats`, `kache monitor` or `kache daemon start`. V2 uses the daemon for local compiler pipelines too; a remote is not required to start it.
+An installed service uses its manager's environment, which can differ from a build's XDG and `KACHE_*` settings. If Kache cannot verify which instance a service would start, it starts the requested instance directly. This includes systemd units with other settings, drop-ins, `EnvironmentFile=` or `UnsetEnvironment=`, an `Environment=` value that holds a line break or tab, commands wrapped by another executable, a manager inspection that exceeds its startup budget, and a nondefault `XDG_CONFIG_HOME` on macOS or Windows.
 
-Every daemon, and every other `kache` command, appends info-level lines to a diagnostic log: `~/Library/Logs/kache/kache.log` on macOS, and `kache.log` in the default cache directory elsewhere (`~/.cache/kache/kache.log` on Linux, `%LOCALAPPDATA%\kache\kache.log` on Windows). The log stays there when `cache.local_store` or `KACHE_CACHE_DIR` moves the store. `KACHE_LOG_FILE` changes its filter. A daemon that Kache starts without the service also writes its stderr to `<runtime_dir>/daemon.log`: warnings, errors and the reason a start failed.
+On macOS and Windows, Kache checks whether the login service would use the
+same daemon socket with the default host file and with your `KACHE_HOST_CONFIG`
+override. The default is `/etc/kache/config.toml` on macOS and
+[`%ProgramData%\kache\config.toml`](/docs/getting-started/configuration#config-file)
+on Windows. An empty override disables the host file for the build.
+
+If both paths lead to the requested socket, Kache can use the login service.
+The daemon still reads the service’s configuration. If the sockets differ or
+the override is relative or malformed, Kache starts the daemon directly.
+
+On macOS, launchd restarts the daemon after it drains for a configuration change. The daemon exits with a nonzero status to request that restart. An explicit `kache daemon stop` or an idle timeout still stops the daemon until the next build or a command such as `kache daemon start` starts it again.
+
+Every daemon, and every other `kache` command, appends info-level lines to a diagnostic log: `~/Library/Logs/kache/kache.log` on macOS, and `kache.log` in the default cache directory elsewhere (`~/.cache/kache/kache.log` on Linux, `%LOCALAPPDATA%\kache\kache.log` on Windows). The log stays there when `cache.local_store` or `KACHE_CACHE_DIR` moves the store. `KACHE_LOG_FILE` changes its filter. A daemon that Kache starts without the service also writes its stderr beside its socket. For a new Unix cache the file is `d.log` in the chosen socket directory. A separate runtime directory uses `<runtime_dir>/daemon.log`.
 
 `kache daemon log` follows the diagnostic log on macOS and Windows. Until that file exists, it follows the service's `~/Library/Logs/kache/err.log` on macOS and `<runtime_dir>/daemon.log` on Windows. On Linux it follows the `kache.service` journal only, which is empty for a daemon started without the service.
 
 On Unix, a daemon that a build starts runs in its own session, so Ctrl-C in the build's terminal does not stop it. On Windows, a daemon started under Cargo stays in Cargo's job object and stops when the build is interrupted. Install the service to avoid that.
+
+On Windows the daemon asks the system to disable execution-speed throttling at startup. This can reduce the time builds spend waiting for cache operations under load and may increase power use. If Windows declines the request, the daemon logs a warning and continues with the existing power policy.
 
 ## Install a login service
 
@@ -60,7 +78,9 @@ Legacy clients and daemons can omit release metadata. A missing or invalid versi
 
 `kache doctor` reads daemon stats without requesting a drain. Use `kache doctor --fix` to replace a daemon from an older release. Use `kache daemon restart` to load a local rebuild with the same version, or to replace a daemon whose release cannot be determined.
 
-The daemon checks its config file, and the host config when there is one, every 15 seconds. When either changes, it drains and exits, and the next start loads the new settings. Run `kache daemon restart` to apply a change at once. `kache daemon start`, `kache daemon restart` and automatic starts drop the settings that select the remote from the environment (`KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_REGION`, `KACHE_S3_PREFIX`, `KACHE_S3_PROFILE`, `KACHE_S3_USER_AGENT`, `KACHE_LOCAL_ONLY`), so set these in the config file. To try remote variables from a shell, run `kache daemon run` in the foreground.
+The daemon checks its config file, the host config when there is one, and the user config when a project inherits it, every 15 seconds. When any of them changes, it waits until no request is running, so compiles that are running finish. Then it drains and exits, and the next start loads the new settings. A daemon that is busy every time it checks keeps the old settings until it restarts. Run `kache daemon restart` to apply a change at once; the restart gives compiles the daemon is running 12 seconds to finish. `kache daemon start`, `kache daemon restart` and automatic starts drop the settings that select the remote from the environment (`KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_REGION`, `KACHE_S3_PREFIX`, `KACHE_S3_PROFILE`, `KACHE_S3_USER_AGENT`, `KACHE_LOCAL_ONLY`), so set these in the config file. To try remote variables from a shell, run `kache daemon run` in the foreground.
+
+On macOS and Linux, the daemon also checks every 5 seconds that its socket, control socket, run lock and cache directory are the ones it started with. If one is deleted or replaced, the daemon waits until no request is running and exits with an error. An installed service then starts a new daemon; without one, the next build does. The new daemon creates the cache directory again. `kache purge` and `kache clean` keep the cache directory, so they do not stop the daemon.
 
 `KACHE_REMOTE_READONLY` remains inherited so a daemon started by a read-only build cannot publish remote data. The CI variables that make pull request and other untrusted jobs read-only are inherited too. That restriction lasts for the daemon's lifetime. To enable uploads after clearing the flag, run `kache daemon restart` from the writable environment. Other environment is also fixed when the process starts. An installed service uses its stored environment; update that environment before restarting it.
 
@@ -135,6 +155,8 @@ A later disconnect fails the invocation rather than starting a second compiler.
 See [Architecture](/docs/how-it-works/architecture) for admission and process
 restriction checks.
 
+A compiler invocation that starts a daemon waits up to 8 seconds for it, after up to 35 seconds for an earlier daemon process to exit. When that wait ends with no daemon, the following invocations do not start one: they compile on the fallback path at once. The next start is tried 30 seconds later, and the pause doubles after each further failure, up to 10 minutes. One invocation makes each later try, and the rest of a parallel build does not wait for it. A daemon that becomes ready ends the pause, and so does a newer kache. `kache daemon start` always tries, whatever the pause.
+
 The monitor falls back to direct store and event-log reads. When the daemon stays offline, run `kache daemon status`: it shows where the daemon logs and where a failed start left its error.
 
-If `kache daemon start` launches a daemon itself and that daemon exits before it is ready, the command prints what the daemon wrote to `<runtime_dir>/daemon.log`, up to 2 KiB, and exits with status 1. If no daemon is ready within 8 seconds, it prints `daemon did not start within timeout` and exits with status 1. Later, `kache daemon status` says where the reason is: the file `<runtime_dir>/daemon.log` for `daemon start` and automatic starts, the file `~/Library/Logs/kache/err.log` under launchd, or the command `journalctl --user -u kache.service` under systemd. The Windows task keeps no startup output, so run `kache daemon run` to see the error.
+If `kache daemon start` launches a daemon itself and that daemon exits before it is ready, the command prints what the daemon wrote to the log beside its socket, up to 2 KiB, and exits with status 1. If no daemon is ready within 8 seconds, it prints `daemon did not start within timeout` and exits with status 1. Later, `kache daemon status` says where the reason is: the log beside the socket for `daemon start` and automatic starts, the file `~/Library/Logs/kache/err.log` under launchd, or the command `journalctl --user -u kache.service` under systemd. The Windows task keeps no startup output, so run `kache daemon run` to see the error.

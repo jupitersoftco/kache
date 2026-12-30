@@ -13,13 +13,13 @@ use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Only the env plumbing is shared; this file drives the Cargo-built binary,
 // so the bootstrap helpers in `common` stay unused here.
 #[allow(dead_code)]
 mod common;
-use common::hermetic_command;
+use common::{hermetic_command, kill_group, lock_slots};
 
 fn kache_binary() -> &'static str {
     env!("CARGO_BIN_EXE_kache")
@@ -35,6 +35,16 @@ case "$PROBE_MODE" in
   echo) exec cat ;;
   env) printf 'lease=%s threads=%s\n' "${KACHE_TEST_LEASE-unset}" "${RUST_TEST_THREADS-unset}" ;;
   started) : > "$PROBE_DIR/started" ;;
+  resume)
+    printf '%s\n' "$RUST_TEST_THREADS" > "$PROBE_DIR/ready"
+    i=0
+    while [ ! -e "$PROBE_DIR/go" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done
+    [ -e "$PROBE_DIR/go" ] || exit 3
+    # Resume a CPU phase under the original grant's libtest thread setting.
+    i=0
+    while [ "$i" -lt 10000 ]; do i=$((i + 1)); done
+    printf '%s\n' "$RUST_TEST_THREADS" > "$PROBE_DIR/finished"
+    ;;
   term)
     trap 'exit 0' TERM
     : > "$PROBE_DIR/ready"
@@ -189,11 +199,6 @@ fn collect(mut child: Child, status: ExitStatus) -> Output {
     }
 }
 
-fn kill_group(child: &Child) {
-    // SAFETY: signals the process group the runner leads.
-    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-}
-
 fn run(mut command: Command) -> Output {
     let child = command
         .stdin(Stdio::null())
@@ -270,24 +275,6 @@ fn pool() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
-/// Lock every permit slot file in `range` that is free, as a compile would.
-fn lock_slots(cache: &Path, range: std::ops::Range<u32>) -> Vec<fs::File> {
-    let permits = cache.join("scheduler/permits");
-    fs::create_dir_all(&permits).unwrap();
-    range
-        .filter_map(|index| {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(permits.join(index.to_string()))
-                .unwrap();
-            file.try_lock().ok().map(|()| file)
-        })
-        .collect()
-}
-
 #[test]
 fn exit_codes_pass_through_scheduled_and_plain() {
     let fixture = Fixture::new();
@@ -341,7 +328,10 @@ fn an_unscheduled_test_holds_target_protection_until_exit() {
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(fixture.cache().join("target-use.lock"))
+        .open(common::target_use_lock(
+            &fixture.cache(),
+            fixture.probe().parent().unwrap(),
+        ))
         .unwrap();
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
     kill_group(&child);
@@ -356,13 +346,16 @@ fn a_test_waiting_for_target_cleanup_says_so_unless_cargo_is_quiet() {
     for quiet in [false, true] {
         let fixture = Fixture::new();
         fs::create_dir_all(fixture.cache()).unwrap();
-        // Held the way `kache clean` and the daemon hold it while they delete.
+        // Held the way `kache clean` and the daemon hold it while they delete
+        // the target the test binary runs from.
+        let lock = common::target_use_lock(&fixture.cache(), fixture.probe().parent().unwrap());
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
         let cleanup = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(fixture.cache().join("target-use.lock"))
+            .open(lock)
             .unwrap();
         cleanup.lock().unwrap();
         let started = fixture.path().join("started");
@@ -638,6 +631,53 @@ fn only_a_scheduled_test_sees_the_lease() {
 }
 
 #[test]
+fn a_stored_pressure_ceiling_narrows_an_elastic_lease_only_when_opted_in() {
+    let pool = pool();
+    let threads = pool - (pool / 4).max(1);
+    if threads < 2 {
+        eprintln!("skipped: fewer than two test slots");
+        return;
+    }
+    let fixture = Fixture::new();
+    // A ceiling of one slot, lowered just now. Every live reading keeps it
+    // at one: a calm one only starts the 10 s calm run, an unknown one
+    // leaves it, and warning or critical never raise it.
+    let threads_with = |experiment: Option<&str>, check: &str| {
+        let root = fixture.cache().join("scheduler");
+        fs::create_dir_all(&root).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        fs::write(root.join("pressure"), format!("1 {now} -")).unwrap();
+        let mut command = fixture.runner(&fixture.probe(), "env");
+        command.env("KACHE_SCHEDULER_MEMORY_PRESSURE", check);
+        if let Some(value) = experiment {
+            command.env("KACHE_SCHEDULER_TEST_MEMORY_PRESSURE", value);
+        }
+        let output = run(command);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let off = threads_with(None, "1");
+    assert!(
+        off.ends_with(&format!(" threads={threads}\n")),
+        "off by default: {off}"
+    );
+    let on = threads_with(Some("1"), "1");
+    assert!(
+        on.ends_with(" threads=1\n"),
+        "the ceiling leaves the floor: {on}"
+    );
+    let unchecked = threads_with(Some("1"), "0");
+    assert!(
+        unchecked.ends_with(&format!(" threads={threads}\n")),
+        "with the check off the runner ignores the ceiling: {unchecked}"
+    );
+}
+
+#[test]
 fn termination_reaches_the_test_and_interrupts_do_not_kill_the_runner() {
     let fixture = Fixture::new();
     let mut child = fixture
@@ -667,6 +707,59 @@ fn termination_reaches_the_test_and_interrupts_do_not_kill_the_runner() {
         Some(0),
         "the test trapped the forwarded SIGTERM and exited 0: {output:?}"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_paused_elastic_test_admits_a_peer_then_resumes_with_its_original_threads() {
+    if pool() < 3 {
+        return; // The test needs two test slots and the compile reserve.
+    }
+    let fixture = Fixture::new();
+    let mut first = fixture.runner(&fixture.probe(), "resume").spawn().unwrap();
+    let ready = fixture.path().join("ready");
+    wait_for_file(&ready, &mut first);
+    let peer = fixture
+        .runner(&fixture.probe(), "started")
+        .env("RUST_TEST_THREADS", "1")
+        .spawn()
+        .unwrap();
+    assert!(finish(peer, Duration::from_secs(20)).status.success());
+    assert!(fixture.path().join("started").exists());
+    assert!(first.try_wait().unwrap().is_none());
+    let threads = fs::read_to_string(ready).unwrap();
+    assert!(threads.trim().parse::<u32>().unwrap() > 1);
+    fs::write(fixture.path().join("go"), b"").unwrap();
+    assert!(finish(first, Duration::from_secs(10)).status.success());
+    assert_eq!(
+        fs::read_to_string(fixture.path().join("finished")).unwrap(),
+        threads
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_paused_fixed_test_keeps_every_promised_slot() {
+    let pool = pool();
+    let slots = pool - (pool / 4).max(1);
+    if slots < 2 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut first = fixture
+        .runner(&fixture.probe(), "resume")
+        .env("RUST_TEST_THREADS", slots.to_string())
+        .spawn()
+        .unwrap();
+    wait_for_file(&fixture.path().join("ready"), &mut first);
+    let initially_free = lock_slots(&fixture.cache(), 0..pool);
+    assert_eq!(initially_free.len() as u32, pool - slots);
+    // Cover a full five-sample window while the child is idle.
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(lock_slots(&fixture.cache(), 0..pool).is_empty());
+    fs::write(fixture.path().join("go"), b"").unwrap();
+    assert!(finish(first, Duration::from_secs(10)).status.success());
+    assert_eq!(lock_slots(&fixture.cache(), 0..pool).len() as u32, slots);
 }
 
 /// The regression the runner exists for: with every slot busy, a test
@@ -707,6 +800,38 @@ fn a_test_waits_for_a_free_slot() {
     let output = finish(child, Duration::from_secs(60));
     assert!(output.status.success(), "{output:?}");
     assert!(started.exists(), "the test ran once a slot was free");
+}
+
+#[test]
+fn a_queued_runner_whose_parent_dies_leaves_without_running_the_test() {
+    let pool = pool();
+    if pool < 2 {
+        eprintln!("skipped: a pool of one has no test slots");
+        return;
+    }
+    let fixture = Fixture::new();
+    // The first launch of a freshly built binary can take seconds. Launch it
+    // once, unscheduled as in a_test_waits_for_a_free_slot.
+    let mut warm = fixture.runner(&fixture.probe(), "exit7");
+    warm.env("KACHE_SCHEDULER", "0");
+    assert_eq!(run(warm).status.code(), Some(7));
+
+    let held = lock_slots(&fixture.cache(), 0..pool + 8);
+    assert_eq!(held.len() as u32, pool + 8);
+    let mut shell = common::behind_a_shell(&fixture.runner(&fixture.probe(), "started"));
+    common::wait_until_queued(&shell, &fixture.cache(), "the runner never queued");
+
+    common::wait_for_orphan_exit(&mut shell, "the orphaned runner kept waiting");
+    assert!(
+        !fixture.path().join("started").exists(),
+        "an orphaned runner ran its test"
+    );
+    assert_eq!(
+        common::queue_tickets(&fixture.cache()),
+        0,
+        "the runner left its ticket behind"
+    );
+    drop(held);
 }
 
 /// A test that runs `kache test-runner` and a cached compile inside itself

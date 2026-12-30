@@ -572,7 +572,7 @@ impl AppState {
     /// which are live and sort them every tick (a build goes from running to
     /// done by sitting idle), then reconcile the panels with the build that
     /// ends up selected.
-    fn refresh_sessions(&mut self, now: chrono::DateTime<chrono::Utc>) {
+    fn refresh_sessions(&mut self, now: jiff::Timestamp) {
         let live_roots: std::collections::HashSet<String> = self
             .in_flight_view()
             .into_iter()
@@ -746,8 +746,10 @@ pub fn run_monitor(config: &Config, since: Option<SinceWindow>) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let history = since.unwrap_or(MONITOR_HISTORY);
-    let (tailer, initial_events) =
-        load_history(config.event_log_path(), history.cutoff(chrono::Utc::now()));
+    let (tailer, initial_events) = load_history(
+        config.event_log_path(),
+        history.cutoff(jiff::Timestamp::now()),
+    );
 
     let rustc_version_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     {
@@ -830,7 +832,7 @@ pub fn run_monitor(config: &Config, since: Option<SinceWindow>) -> Result<()> {
 
         // Sessions depend on the clock (a build goes from running to done by
         // sitting idle), so they are regrouped every tick, paused or not.
-        state.refresh_sessions(chrono::Utc::now());
+        state.refresh_sessions(jiff::Timestamp::now());
 
         // Check for completed background rustc_version
         if let Ok(mut slot) = state.rustc_version_slot.lock()
@@ -1543,8 +1545,8 @@ fn draw_now_selection(frame: &mut Frame, state: &AppState, area: Rect) {
                     session.state.label(),
                     session
                         .started
-                        .with_timezone(&chrono::Local)
-                        .format("%H:%M"),
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%H:%M"),
                     shorten_home(std::path::Path::new(&session.root)),
                 ),
                 area.width.saturating_sub(2) as usize,
@@ -1562,8 +1564,8 @@ fn draw_now_selection(frame: &mut Frame, state: &AppState, area: Rect) {
                 session.state.label(),
                 session
                     .started
-                    .with_timezone(&chrono::Local)
-                    .format("%H:%M:%S"),
+                    .to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%H:%M:%S"),
             )),
             totals,
             Line::from(format!(
@@ -1741,8 +1743,8 @@ fn draw_now_builds(frame: &mut Frame, state: &mut AppState, area: Rect) {
                     Cell::from(
                         session
                             .started
-                            .with_timezone(&chrono::Local)
-                            .format("%H:%M:%S")
+                            .to_zoned(jiff::tz::TimeZone::system())
+                            .strftime("%H:%M:%S")
                             .to_string(),
                     )
                     .style(Style::default().fg(Color::DarkGray)),
@@ -1984,8 +1986,8 @@ fn draw_live_build(frame: &mut Frame, state: &mut AppState, area: Rect) {
             session.state.label(),
             session
                 .started
-                .with_timezone(&chrono::Local)
-                .format("%H:%M:%S"),
+                .to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%H:%M:%S"),
         ),
         None => format!(" Live Build{scrolled} "),
     };
@@ -2120,7 +2122,7 @@ const MONITOR_HISTORY: SinceWindow = SinceWindow::whole_hours(1);
 /// dropped: a compile still running beats again within one cadence.
 fn load_history(
     path: std::path::PathBuf,
-    cutoff: chrono::DateTime<chrono::Utc>,
+    cutoff: jiff::Timestamp,
 ) -> (EventTailer, Vec<BuildEvent>) {
     let mut tailer = EventTailer::from_start(path);
     let events = tailer
@@ -2144,18 +2146,19 @@ const SPARK_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// every event being one step regardless of when it happened.
 fn lookup_series(
     events: &[BuildEvent],
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     window: Duration,
     columns: usize,
-) -> (Vec<u64>, Vec<u64>) {
+) -> (Vec<u64>, Vec<u64>, u64) {
+    let mut passthroughs = 0;
     let mut hits = vec![0u64; columns];
     let mut misses = vec![0u64; columns];
     if columns == 0 {
-        return (hits, misses);
+        return (hits, misses, passthroughs);
     }
     let window_ms = window.as_millis().max(1);
     for event in events {
-        let age_ms = now.signed_duration_since(event.ts).num_milliseconds();
+        let age_ms = now.duration_since(event.ts).as_millis();
         if age_ms < 0 {
             continue;
         }
@@ -2164,15 +2167,16 @@ fn lookup_series(
             continue;
         }
         let index = columns - 1 - (age_ms * columns as u128 / window_ms) as usize;
-        match event.result {
+        match crate::events::cache_outcome(event) {
             EventResult::LocalHit | EventResult::PrefetchHit | EventResult::RemoteHit => {
                 hits[index] += 1;
             }
             EventResult::Miss | EventResult::Dup => misses[index] += 1,
-            EventResult::Passthrough | EventResult::Skipped | EventResult::Error => {}
+            EventResult::Passthrough => passthroughs += 1,
+            EventResult::Skipped | EventResult::Error => {}
         }
     }
-    (hits, misses)
+    (hits, misses, passthroughs)
 }
 
 /// A compact window label: `5m`, `2h`, `7d`.
@@ -2200,9 +2204,9 @@ fn draw_sparkline(frame: &mut Frame, state: &AppState, area: Rect) {
 
     let label_width = 8u16;
     let columns = inner.width.saturating_sub(label_width) as usize;
-    let (hits, misses) = lookup_series(
+    let (hits, misses, passthroughs) = lookup_series(
         &state.events,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         state.spark_window,
         columns,
     );
@@ -2254,7 +2258,11 @@ fn draw_sparkline(frame: &mut Frame, state: &AppState, area: Rect) {
     ])
     .split(rows[2]);
     let idle = if total_hits + total_misses == 0 {
-        format!("  ·  no lookups in the last {window}")
+        if passthroughs > 0 {
+            format!("  ·  no lookups · passthroughs: {passthroughs}")
+        } else {
+            format!("  ·  no lookups in the last {window}")
+        }
     } else {
         String::new()
     };
@@ -3012,6 +3020,18 @@ fn cause_row(
     }
 }
 
+fn recording_hint(missing: usize, recorded: bool, enabled: bool) -> Option<String> {
+    match (missing, recorded, enabled) {
+        (0, _, _) | (_, true, _) => None,
+        (_, false, true) => Some(format!(
+            "  Rustc misses without dependency digests: {missing}. explain_miss is on for future builds."
+        )),
+        (_, false, false) => Some(format!(
+            "  Rustc misses without dependency digests: {missing}. Set [cache] explain_miss = true to record them."
+        )),
+    }
+}
+
 /// The Why body, as lines. Pure so it can be asserted on in tests without
 /// a terminal. `width` is the inner width the lines are laid out for.
 fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
@@ -3125,7 +3145,7 @@ fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
     for group in &analysis.causes {
         let color = if group.cause.is_failure() {
             Color::Red
-        } else if matches!(group.cause, Cause::Unexplained) {
+        } else if group.cause.is_unexplained() {
             Color::DarkGray
         } else {
             Color::Yellow
@@ -3170,27 +3190,14 @@ fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
             muted,
         ));
     }
-    if let Some(group) = analysis
-        .causes
-        .iter()
-        .find(|group| matches!(group.cause, Cause::Unexplained))
-        && !analysis.cascade_recorded
-    {
-        lines.push(Line::styled(
-            if explain_miss {
-                "  no dependency digests on this build's misses; the next build records them (explain_miss is on)".to_string()
-            } else {
-                "  explain_miss is off: set [cache] explain_miss = true to name the crate that changed".to_string()
-            },
-            muted,
-        ));
-        if !explain_miss {
-            lines.push(Line::styled(
-                format!("  the {} cannot name the crate that changed", group.count),
-                muted,
-            ));
-        }
-    }
+    lines.extend(
+        recording_hint(
+            analysis.unrecorded_rustc,
+            analysis.cascade_recorded,
+            explain_miss,
+        )
+        .map(|hint| Line::styled(hint, muted)),
+    );
     if let Some(group) = analysis
         .causes
         .iter()
@@ -3306,7 +3313,10 @@ fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
                 Span::styled(
                     format!(
                         "  {}  ",
-                        event.ts.with_timezone(&chrono::Local).format("%H:%M:%S")
+                        event
+                            .ts
+                            .to_zoned(jiff::tz::TimeZone::system())
+                            .strftime("%H:%M:%S")
                     ),
                     muted,
                 ),

@@ -5,7 +5,7 @@ use tempfile::TempDir;
 mod common;
 use common::{
     build_kache, cc_published_crate_name, hermetic_command, isolated_config_path, kache_binary,
-    settle_writes,
+    selected_cc_compiler, settle_writes,
 };
 
 fn run_kache_cc(project: &Path, cache_dir: &Path, args: &[&str]) {
@@ -31,35 +31,6 @@ fn run_kache_cc_from(cwd: &Path, cache_dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-}
-
-fn selected_cc_compiler() -> String {
-    #[cfg(not(windows))]
-    {
-        "cc".to_owned()
-    }
-    #[cfg(windows)]
-    {
-        for name in ["cc.exe", "clang.exe"] {
-            for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-                let path = dir.join(name);
-                if !path.is_file() {
-                    continue;
-                }
-                let Ok(probe) = std::process::Command::new(&path)
-                    .args(["-x", "c", "-E", "-"])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                else {
-                    continue;
-                };
-                if probe.status.success() {
-                    return path.to_string_lossy().into_owned();
-                }
-            }
-        }
-        panic!("these C integration tests require a gcc/clang-style C compiler on PATH");
-    }
 }
 
 #[test]
@@ -151,6 +122,7 @@ fn run_cargo_build_with_kache(project: &Path, cache_dir: &Path, target_dir: &Pat
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -170,6 +142,7 @@ fn run_cargo_test_with_kache(project: &Path, cache_dir: &Path, target_dir: &Path
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -236,7 +209,12 @@ fn test_rust_restored_outputs_allow_build_without_wrapper() {
     assert!(!blobs.is_empty());
 
     // Keep the restored artifacts while forcing Cargo to invoke rustc again.
-    fs::remove_dir_all(target.join("debug/.fingerprint")).unwrap();
+    let fingerprints: Vec<_> =
+        common::cargo_fingerprints(&target.join("debug"), "permission_probe").collect();
+    assert!(!fingerprints.is_empty());
+    for fingerprint in fingerprints {
+        fs::remove_dir_all(fingerprint).unwrap();
+    }
     let unwrapped = hermetic_command(
         "cargo",
         cache.path(),
@@ -252,6 +230,7 @@ fn test_rust_restored_outputs_allow_build_without_wrapper() {
     .current_dir(project.path())
     .env("RUSTC_WRAPPER", "")
     .env("CARGO_TARGET_DIR", &target)
+    .env("CARGO_BUILD_BUILD_DIR", &target)
     .env("CARGO_INCREMENTAL", "0")
     .env("CARGO_TERM_COLOR", "never")
     .output()
@@ -604,9 +583,11 @@ fn test_disabled_passthrough() {
     )
     .args(["build"])
     .current_dir(&test_project)
+    .env(common::CARGO_SEARCH_ROOT, env!("CARGO_MANIFEST_DIR"))
     .env("RUSTC_WRAPPER", kache_binary())
     .env("KACHE_DISABLED", "1")
     .env("CARGO_TARGET_DIR", target_dir.path())
+    .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
     .status()
     .expect("failed to run cargo build with kache disabled");
 
@@ -633,9 +614,11 @@ fn test_wrapper_hello_world() {
     )
     .args(["build"])
     .current_dir(&test_project)
+    .env(common::CARGO_SEARCH_ROOT, env!("CARGO_MANIFEST_DIR"))
     .env("RUSTC_WRAPPER", kache_binary())
     .env("KACHE_EVENT_ROOT", &test_project)
     .env("CARGO_TARGET_DIR", target_dir.path())
+    .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
     .env("KACHE_LOG", "kache=debug")
     .status()
     .expect("failed to run cargo build with kache");
@@ -663,10 +646,12 @@ fn test_wrapper_hello_world() {
     }
 
     // Clean and rebuild (should be cache hits)
-    let _ = std::process::Command::new("cargo")
+    let _ = common::plain_cargo()
         .args(["clean"])
         .current_dir(&test_project)
+        .env(common::CARGO_SEARCH_ROOT, env!("CARGO_MANIFEST_DIR"))
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .status();
 
     let status = hermetic_command(
@@ -676,9 +661,11 @@ fn test_wrapper_hello_world() {
     )
     .args(["build"])
     .current_dir(&test_project)
+    .env(common::CARGO_SEARCH_ROOT, env!("CARGO_MANIFEST_DIR"))
     .env("RUSTC_WRAPPER", kache_binary())
     .env("KACHE_EVENT_ROOT", &test_project)
     .env("CARGO_TARGET_DIR", target_dir.path())
+    .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
     .env("KACHE_LOG", "kache=debug")
     .status()
     .expect("failed to run second cargo build with kache");
@@ -769,9 +756,11 @@ fn test_rust_compile_with_failed_strip_is_not_stored() {
         )
         .args(["build"])
         .current_dir(&test_project)
+        .env(common::CARGO_SEARCH_ROOT, env!("CARGO_MANIFEST_DIR"))
         .env("RUSTC", &fake_rustc)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_MIN_STORE_COMPILE_MS", "0")
         .output()
@@ -3311,8 +3300,10 @@ native_runtime_warmup = false
     let output = hermetic_command("cargo", cache_dir.path(), Some(&config_path))
         .args(["build"])
         .current_dir(&test_project)
+        .env(common::CARGO_SEARCH_ROOT, env!("CARGO_MANIFEST_DIR"))
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -3411,6 +3402,7 @@ native_runtime_warmup = false
         .current_dir(test_project.path())
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -3754,4 +3746,93 @@ fn test_cc_direct_key_binds_a_root_spelling_object_to_its_checkout() {
     run_kache_cc(elsewhere.path(), cache_dir.path(), &args);
     let report = kache_report(cache_dir.path());
     assert_last_cc_event(&report, "local_hit", 0);
+}
+
+/// sqlx query macros in online mode read a live database schema that no
+/// compile input records, so a crate that depends on sqlx compiles uncached.
+/// Offline mode keeps caching.
+#[test]
+fn test_sqlx_online_mode_compiles_uncached() {
+    build_kache();
+    let project = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache_dir.path());
+    let root = project.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"sqlx\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, body) in [
+        ("sqlx", "", "pub fn query() -> u8 { 1 }\n"),
+        (
+            "app",
+            "sqlx = { path = \"../sqlx\" }\n",
+            "pub fn run() -> u8 { sqlx::query() }\n",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        std::fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let build = |target: &Path, offline: &str| {
+        let output = hermetic_command(
+            "cargo",
+            cache_dir.path(),
+            Some(&isolated_config_path(cache_dir.path())),
+        )
+        .args(["build", "--lib", "-p", "app"])
+        .current_dir(root)
+        .env("RUSTC_WRAPPER", kache_binary())
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("DATABASE_URL", "postgres://kache-test/db")
+        .env("SQLX_OFFLINE", offline)
+        .output()
+        .expect("failed to run cargo build with kache");
+        assert!(
+            output.status.success(),
+            "cargo build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let sqlx_bypasses = || {
+        kache_report(cache_dir.path())["bypass"]["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                entry["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("sqlx query macros"))
+            })
+            .map(|entry| entry["count"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+
+    let online = TempDir::new().unwrap();
+    build(online.path(), "false");
+    // Only `app` uses sqlx; the `sqlx` crate itself stays cacheable.
+    assert_eq!(sqlx_bypasses(), 1);
+
+    let offline = TempDir::new().unwrap();
+    build(offline.path(), "true");
+    assert_eq!(sqlx_bypasses(), 1);
+    // Offline, `app` was stored: a fresh target restores both crates.
+    let hits = || {
+        kache_report(cache_dir.path())["summary"]["local_hits"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = hits();
+    let again = TempDir::new().unwrap();
+    build(again.path(), "true");
+    assert_eq!(hits() - before, 2);
 }

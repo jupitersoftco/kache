@@ -1,6 +1,7 @@
 //! Portable file operations and allocation measurements.
 //!
 //! Clone and copy helpers keep native filesystem calls behind one API.
+//! The atomic module replaces files and can flush them for durability.
 //! Measurements distinguish logical length, allocated bytes and private
 //! extents. Unknown private allocation stays `None`; directory totals carry
 //! a confidence level and account for hardlinks through an inode ledger.
@@ -9,6 +10,7 @@
 use std::io;
 use std::path::Path;
 
+pub mod atomic;
 pub mod paths;
 #[cfg(feature = "testing")]
 pub mod process_state_test;
@@ -536,6 +538,23 @@ pub fn measure_file(path: &Path) -> io::Result<FileSizing> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         fallback::FallbackProbe.measure_file(path)
+    }
+}
+
+/// [`measure_file`] for a caller that has just read `metadata` for the same
+/// path, saving a lookup where the platform probe would read it again.
+pub fn measure_file_with_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> io::Result<FileSizing> {
+    #[cfg(target_os = "macos")]
+    {
+        apfs::measure_file_with_metadata(path, metadata)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = metadata;
+        measure_file(path)
     }
 }
 

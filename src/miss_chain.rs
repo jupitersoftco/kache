@@ -76,6 +76,7 @@
 //! Everything here is a pure function over already-read events: no store, no
 //! filesystem, no clock. `cli` renders the result.
 
+use crate::cache_key::EXTERN_DIGEST_SEPARATOR;
 use crate::events::{BuildEvent, EventResult};
 use std::collections::{BTreeMap, HashSet};
 
@@ -285,6 +286,60 @@ pub fn compare_checkout(events: &[BuildEvent], miss_index: usize) -> Option<Chec
         dependencies,
         same_key,
         verdict,
+    })
+}
+
+/// A compile whose unit was built before under another Cargo file-name hash.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenamedUnit {
+    /// The build tree that built it under the other name, or `None` for the
+    /// compile's own.
+    pub baseline_root: Option<String>,
+    /// Own key input groups that differ besides `args`, which holds the name.
+    pub other_groups: Vec<String>,
+}
+
+/// Find an earlier build of the unit compiled at `miss_index` under another
+/// Cargo file-name hash: in its own tree, else in another one.
+///
+/// Cargo hashes the rustflags and the `cargo rustc` arguments into
+/// `-C extra-filename`, together with the file-name hashes of the
+/// dependencies, and leaves them out of `-C metadata`. Equal metadata under
+/// another file name therefore means that one of those differs, for this crate
+/// or one below it. It does not say which, or why. The other tree can be an
+/// unrelated project that uses the same registry crate. The file name is part
+/// of the key.
+///
+/// `None` when an earlier build of the exact unit is there to compare with.
+pub fn renamed_unit(events: &[BuildEvent], miss_index: usize) -> Option<RenamedUnit> {
+    let compiled = events.get(miss_index)?;
+    unit_of(compiled)?;
+    if compiled.root.is_empty() || compiled.unit_metadata.is_empty() {
+        return None;
+    }
+    let exact = top_baseline(events, miss_index);
+    if matches!(exact, Some((_, false))) {
+        return None;
+    }
+    let last = |own_tree: bool| {
+        events[..miss_index].iter().rev().find(|event| {
+            event.unit_metadata == compiled.unit_metadata
+                && event.crate_name == compiled.crate_name
+                && !event.root.is_empty()
+                && (event.root == compiled.root) == own_tree
+                && is_keyed(event)
+        })
+    };
+    let other = match last(true) {
+        Some(own) => own,
+        None if exact.is_none() => last(false)?,
+        None => return None,
+    };
+    let mut other_groups = own_groups(&other.key_fields, &compiled.key_fields);
+    other_groups.retain(|group| group != "args");
+    Some(RenamedUnit {
+        baseline_root: (other.root != compiled.root).then(|| other.root.clone()),
+        other_groups,
     })
 }
 
@@ -615,7 +670,7 @@ fn diff_externs(
     let mut out = Vec::new();
     for (name, to) in after {
         match before.get(name) {
-            Some(from) if from == to => {}
+            Some(from) if same_extern_digest(from, to) => {}
             from => out.push(ChangedDep {
                 name: name.clone(),
                 from: from.cloned(),
@@ -637,6 +692,17 @@ fn diff_externs(
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Whether two recorded digests of one dependency agree. Releases before both
+/// digests of a dependency passed twice were kept recorded only the last, so
+/// a lone digest is compared with the last one of a pair.
+fn same_extern_digest(before: &str, after: &str) -> bool {
+    let pair_ends_with = |pair: &str, lone: &str| {
+        pair.rsplit_once(EXTERN_DIGEST_SEPARATOR)
+            .is_some_and(|(_, last)| last == lone)
+    };
+    before == after || pair_ends_with(before, after) || pair_ends_with(after, before)
 }
 
 /// Explain a crate's own divergence, dependencies aside.
@@ -695,15 +761,8 @@ fn classify_at(
 /// Key input groups that differ, `externs` excluded: dependency movement is
 /// the walk's business, not the crate's own.
 fn own_groups(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<String> {
-    let mut out: Vec<String> = after
-        .iter()
-        .filter(|(group, digest)| before.get(*group) != Some(digest))
-        .map(|(group, _)| group.clone())
-        .collect();
-    out.extend(before.keys().filter(|g| !after.contains_key(*g)).cloned());
+    let mut out = crate::tui_sessions::differing_groups(before, after);
     out.retain(|g| g != "externs");
-    out.sort();
-    out.dedup();
     out
 }
 
@@ -897,10 +956,9 @@ fn same_root(event: &BuildEvent, root: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, TimeZone, Utc};
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn ts(secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn event(
@@ -918,6 +976,91 @@ mod tests {
             .collect();
         e.key_externs_recorded = true;
         e
+    }
+
+    /// Two builds with different rustflags give one unit two file-name hashes
+    /// and one metadata hash.
+    #[test]
+    fn a_unit_another_checkout_named_differently_is_found_by_metadata() {
+        let built = |root: &str, unit: &str, metadata: &str, args: &str, sources: &str| {
+            let mut e = event("app", EventResult::Miss, 1, &[]);
+            e.root = root.to_string();
+            e.unit_id = unit.to_string();
+            e.unit_metadata = metadata.to_string();
+            e.key_fields = [("args", args), ("sources", sources)]
+                .map(|(group, digest)| (group.to_string(), digest.to_string()))
+                .into();
+            e
+        };
+        let first = built("/first", "u1", "m", "a1", "s1");
+        let second = built("/second", "u2", "m", "a2", "s1");
+        let renamed = |groups: &[&str]| {
+            Some(RenamedUnit {
+                baseline_root: Some("/first".to_string()),
+                other_groups: groups.iter().map(|group| group.to_string()).collect(),
+            })
+        };
+        let find = |earlier: &BuildEvent, now: &BuildEvent| {
+            renamed_unit(&[earlier.clone(), now.clone()], 1)
+        };
+        assert_eq!(find(&first, &second), renamed(&[]));
+        assert_eq!(
+            find(&first, &built("/second", "u2", "m", "a2", "s2")),
+            renamed(&["sources"]),
+            "an edit is named beside it"
+        );
+        // The same name in both, or another metadata hash, is another case.
+        assert_eq!(find(&first, &built("/second", "u1", "m", "a1", "s2")), None);
+        assert_eq!(find(&first, &built("/second", "u2", "n", "a2", "s1")), None);
+        // Older events have no metadata, and an unknown tree is no checkout.
+        assert_eq!(
+            find(
+                &built("/first", "u1", "", "a1", "s1"),
+                &built("/second", "u2", "", "a2", "s1")
+            ),
+            None
+        );
+        assert_eq!(find(&built("", "u1", "m", "a1", "s1"), &second), None);
+        assert_eq!(find(&first, &built("", "u2", "m", "a2", "s1")), None);
+        let mut unnamed = first.clone();
+        unnamed.unit_id.clear();
+        unnamed.crate_name = "app".to_string();
+        unnamed.key_externs_recorded = false;
+        assert_eq!(find(&unnamed, &second), None, "nothing to compare");
+        let mut other_crate = first.clone();
+        other_crate.crate_name = "lib".to_string();
+        assert_eq!(find(&other_crate, &second), None);
+        // This tree's own earlier build comes before another tree's, even one
+        // of the exact unit.
+        let own = Some(RenamedUnit {
+            baseline_root: None,
+            other_groups: vec![],
+        });
+        let mine = built("/second", "u3", "m", "a3", "s1");
+        let events = [mine.clone(), first, second.clone()];
+        assert_eq!(renamed_unit(&events, 2), own);
+        let exact = built("/first", "u2", "m", "a2", "s1");
+        assert_eq!(renamed_unit(&[mine, exact.clone(), second.clone()], 2), own);
+        assert_eq!(find(&exact, &second), None);
+        assert_eq!(renamed_unit(&events, 9), None);
+    }
+
+    /// A dependency passed as `.rlib` and `.rmeta` changed when either did. A
+    /// lone digest from an older release stands for the last of the two.
+    #[test]
+    fn either_digest_of_a_dependency_passed_twice_counts() {
+        let changed = |before: &str, after: &str| {
+            let map = |digest: &str| BTreeMap::from([("dep".to_string(), digest.to_string())]);
+            !diff_externs(&map(before), &map(after), &BTreeMap::new()).is_empty()
+        };
+        assert!(!changed("aa+bb", "aa+bb"));
+        assert!(changed("aa+bb", "cc+bb"), "the first one changed");
+        assert!(changed("aa+bb", "aa+cc"), "the last one changed");
+        assert!(!changed("bb", "aa+bb"));
+        assert!(!changed("aa+bb", "bb"));
+        assert!(changed("aa", "aa+bb"));
+        assert!(changed("aa+bb", "aa"));
+        assert!(changed("aa", "bb"));
     }
 
     #[test]

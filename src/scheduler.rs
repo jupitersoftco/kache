@@ -2,8 +2,9 @@
 //!
 //! After a local and remote miss, the wrapper joins a flight for the
 //! invocation's cache key, then takes a memory-weighted permit, then the
-//! per-key [`crate::store::Store::claim_build`] lock. Hits and passthroughs
-//! never consult this module.
+//! per-key [`crate::store::Store::claim_build`] lock. Hits never consult
+//! this module; a passthrough does only when it runs a compile that takes a
+//! slot, such as the native runtime warmup.
 //!
 //! Lease files live under `<cache>/scheduler/`. Each admitted compile holds
 //! an OS file lock; the kernel releases it if the wrapper dies — the same
@@ -15,14 +16,16 @@
 //! `std::thread::available_parallelism()`, with a floor of 1. Unmeasured
 //! compiles occupy [`UNMEASURED_COMPILE_WEIGHT`] slots; unmeasured
 //! invocations that run the system linker occupy [`UNMEASURED_LINK_WEIGHT`]. After a real compile, Unix
-//! wrappers record the child's peak RSS by crate name; later invocations of
-//! that crate occupy `ceil(rss / 512 MiB)` slots, clamped to the pool.
+//! and Windows wrappers record the child's peak memory, for rustc by unit (see [`weight_key`]); later
+//! invocations of that unit occupy `ceil(memory / slot)` slots, clamped to the pool, where a slot is the
+//! machine's memory divided by the pool and at least 512 MiB.
 //!
 //! Under memory pressure (see [`pressure`]) ordinary admission keeps the
 //! slots compiles hold within a shared ceiling that falls while pressure
 //! lasts and grows back once it has cleared. After a capacity wait reaches
-//! its limit, recovery admits at most one extra compile and two extra
-//! weighted slots. Linux cgroup-v2 limits are logged for diagnostics.
+//! its limit, and while `[cache] scheduler_recovery` is on (the default),
+//! recovery admits at most one extra compile and two extra weighted slots.
+//! Linux cgroup-v2 limits are logged for diagnostics.
 //!
 //! Waiters take free slots in [`queue`] order: by arrival, foreground builds
 //! ahead of background ones (see [`priority`]), and a large request is passed
@@ -30,7 +33,8 @@
 //! authority for capacity; the queue only orders who may lock them next.
 //!
 //! If the scheduler directory cannot be used or the shared coordination
-//! allowance is spent, compilation continues without a permit.
+//! allowance (`[cache] scheduler_wait_timeout_secs`, where `0` waits without
+//! a limit) is spent, compilation continues without a permit.
 //! [`Config::scheduler`] / `KACHE_SCHEDULER=0` turns the module off.
 //!
 //! Test binaries run through `kache test-runner` take slots too, but only
@@ -39,7 +43,9 @@
 //! `scheduler/tests/` and passes the path of its lowest one to its children
 //! in [`TEST_LEASE_ENV`]. A compile or test runner started under that marker
 //! is covered by the test's slots and takes none of its own; see
-//! [`lease_covers`].
+//! [`lease_covers`]. With the experimental `[cache] scheduler_test_memory_pressure`
+//! on, a test lease under memory pressure also keeps the slots held within
+//! the shared ceiling ([`test_excess`], [`test_ask`], [`test_keep`]).
 
 mod budget;
 mod permit_wait;
@@ -94,13 +100,35 @@ pub const RSS_BYTES_PER_SLOT: u64 = 512 * 1024 * 1024;
 /// children. Its value is the marker's absolute path.
 pub use kache_config::TEST_LEASE_ENV;
 
-pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(1800);
+/// The coordination allowance outside a scope, and the default of
+/// `[cache] scheduler_wait_timeout_secs`.
+pub(crate) const WAIT_TIMEOUT: Duration =
+    Duration::from_secs(crate::config::DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS);
+/// How long a test waits for slots before it names who holds them.
+const TEST_WAIT_NOTICE: Duration = Duration::from_secs(10);
 /// How long a test lease waits for its marker, never longer than its wait
 /// for slots.
 const MARKER_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one attempt at a test marker waits under a lease that waits
+/// `wait_timeout`. A busy marker is a compile counting markers, which lets
+/// go at once, so a lease with no wait limit (`Duration::MAX`) retries it,
+/// cancellably, instead of running unleased.
+fn marker_wait(wait_timeout: Duration) -> Duration {
+    if wait_timeout == Duration::MAX {
+        Duration::MAX
+    } else {
+        MARKER_WAIT.min(wait_timeout)
+    }
+}
 /// How soon a discovery flight or an empty permit scan retries. A permit
 /// scan that found a held slot sleeps in [`permit_wait`] instead.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How long a peer on another tree waits for a discovery flight's holder
+/// ([`join_discovery_flight_of_tree`]) before it keys without the flight:
+/// long enough for a small unit's holder to compile and store, so a peer
+/// with the same key restores its entry rather than compiling it too.
+const OTHER_TREE_GRACE: Duration = Duration::from_secs(2);
 
 /// What [`join_discovery_flight`] found: the flight, and whether another
 /// process held it first. Only after a wait can the previous holder have
@@ -113,6 +141,8 @@ pub(crate) struct DiscoveryFlight {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static COMPILE_WAIT_OBSERVER: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
     static DISCOVERY_WAIT_OBSERVER: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -129,68 +159,189 @@ pub(crate) fn observe_next_discovery_wait_for_test(notify: std::sync::mpsc::Send
 /// a cache-key lock. The holder keeps this guard through prediction publish.
 /// Errors and timeout leave the ordinary key/compile path available.
 pub(crate) fn join_discovery_flight(cache_dir: &Path, identity: &str) -> DiscoveryFlight {
+    join_discovery_flight_of_tree(cache_dir, identity, None)
+}
+
+/// [`join_discovery_flight`] for a unit under a tree guard, `tree` its
+/// digest. The holder notes its tree beside the flight. What it publishes is
+/// usable only under that digest, so a peer on another tree (a checkout of
+/// another branch) gains nothing from the holder's whole compile: after
+/// [`OTHER_TREE_GRACE`] (counted from its own first look) it keys without
+/// the flight, as a peer whose wait ran out does, and compiles beside the
+/// holder. A peer on the holder's tree, or one that cannot read the note
+/// yet, waits as before. A peer with the holder's own key restores the
+/// holder's entry only once it is stored: a holder that compiles before
+/// keying holds no compile flight to meet it at, so a peer that keys first
+/// compiles the unit too.
+///
+/// Such an early end is recorded as [`SchedulerOutcome::TimeoutFallback`],
+/// as a wait that ran out is (the phase trace tells them apart), and does
+/// not count as a wait: the holder still holds the flight and has published
+/// nothing, and what it will publish is another tree's, so there is nothing
+/// to look for again.
+pub(crate) fn join_discovery_flight_of_tree(
+    cache_dir: &Path,
+    identity: &str,
+    tree: Option<&str>,
+) -> DiscoveryFlight {
     let _trace = crate::phase_trace::phase("discovery_flight_wait");
     let path = cache_dir
         .join("scheduler/discovery")
         .join(blake3::hash(identity.as_bytes()).to_hex().as_str());
     let started = Instant::now();
-    let wait = BudgetWait::start(WAIT_TIMEOUT);
-    let result = match acquire_discovery(&path, wait.timeout, POLL_INTERVAL) {
-        Ok((lock, waited)) => DiscoveryFlight { lock, waited },
-        Err(error) => {
-            tracing::debug!("discovery flight unavailable: {error:#}");
-            DiscoveryFlight {
-                lock: None,
-                waited: false,
+    let wait = BudgetWait::coordination();
+    let (result, outcome) =
+        match acquire_discovery(&path, tree, wait.timeout, OTHER_TREE_GRACE, POLL_INTERVAL) {
+            Ok(Discovery::Held(mut lock, waited)) => {
+                lock.mark_note(tree);
+                let outcome = if waited {
+                    SchedulerOutcome::PeerCompleted
+                } else {
+                    SchedulerOutcome::Admitted
+                };
+                let flight = DiscoveryFlight {
+                    lock: Some(lock),
+                    waited,
+                };
+                (flight, outcome)
             }
-        }
-    };
-    let outcome = if result.lock.is_some() {
-        if result.waited {
-            SchedulerOutcome::PeerCompleted
-        } else {
-            SchedulerOutcome::Admitted
-        }
-    } else if result.waited {
-        SchedulerOutcome::TimeoutFallback
-    } else {
-        unavailable_outcome()
-    };
+            Ok(Discovery::Busy) => {
+                let flight = DiscoveryFlight {
+                    lock: None,
+                    waited: true,
+                };
+                (flight, SchedulerOutcome::TimeoutFallback)
+            }
+            Ok(Discovery::OtherTree) => {
+                crate::phase_trace::decision("discovery_flight", "other_tree");
+                let flight = DiscoveryFlight {
+                    lock: None,
+                    waited: false,
+                };
+                (flight, SchedulerOutcome::TimeoutFallback)
+            }
+            Err(error) => {
+                tracing::debug!("discovery flight unavailable: {error:#}");
+                let flight = DiscoveryFlight {
+                    lock: None,
+                    waited: false,
+                };
+                (flight, unavailable_outcome())
+            }
+        };
     record_decision(SchedulerPhase::Discovery, outcome, started.elapsed());
     result
 }
 
-/// Take the flight at `path`, waiting up to `timeout` for its holder. The
-/// flag says whether a wait happened: a flight taken at once had no holder,
-/// so nothing can have been published since the caller last looked.
+/// What [`acquire_discovery`] found.
+enum Discovery {
+    /// The flight, and whether a wait came first: a flight taken at once
+    /// had no holder, so nothing can have been published since the caller
+    /// last looked.
+    Held(StoreLock, bool),
+    /// Still held when the wait ran out.
+    Busy,
+    /// Held past the grace by a holder that noted another tree.
+    OtherTree,
+}
+
+/// Whether a holder's note (a digest, then the roots it walked, one per
+/// line) names another tree than `mine`: another digest, and no root in
+/// common. Two builds of one checkout into different target directories
+/// each see the other's target directory, so their digests differ; the
+/// waiter still shares the holder's key and restores its entry. A
+/// workspace unit without a tree guard notes an empty digest, and only its
+/// roots tell its tree.
+pub(crate) fn is_another_tree(holder: &str, mine: &str) -> bool {
+    let mut holder = holder.lines();
+    let mut mine = mine.lines();
+    let digest = mine.next();
+    if holder.next() == digest && digest.is_some_and(|digest| !digest.is_empty()) {
+        return false;
+    }
+    let roots: Vec<&str> = mine.collect();
+    !holder.any(|root| roots.contains(&root))
+}
+
+/// Take the flight at `path`, waiting up to `timeout` for its holder, or
+/// only up to `grace` when the holder noted a tree other than `tree`. Past
+/// the grace, each poll reads the note again (a few bytes, at most every
+/// `poll`): a holder that has not written it yet, or the next holder, may.
 fn acquire_discovery(
     path: &Path,
+    tree: Option<&str>,
     timeout: Duration,
+    grace: Duration,
     poll: Duration,
-) -> Result<(Option<StoreLock>, bool)> {
+) -> Result<Discovery> {
     if let Some(lock) = acquire_within(path, Duration::ZERO, Duration::ZERO)? {
-        return Ok((Some(lock), false));
+        return Ok(Discovery::Held(lock, false));
     }
+    tracing::debug!("waiting for in-flight dependency discovery");
     #[cfg(test)]
     DISCOVERY_WAIT_OBSERVER.with(|observer| {
         if let Some(notify) = observer.borrow_mut().take() {
             let _ = notify.send(());
         }
     });
-    Ok((acquire_within(path, timeout, poll)?, true))
+    let other_tree = |waited: Duration| {
+        waited >= grace
+            && tree.is_some_and(|tree| {
+                StoreLock::held_note(path).is_some_and(|holder| is_another_tree(&holder, tree))
+            })
+    };
+    Ok(
+        match acquire_within_unless(path, timeout, poll, other_tree)? {
+            Acquired::Held(lock) => Discovery::Held(lock, true),
+            Acquired::TimedOut => Discovery::Busy,
+            Acquired::Stopped => Discovery::OtherTree,
+        },
+    )
+}
+
+/// How [`acquire_within_unless`] ended.
+enum Acquired {
+    Held(StoreLock),
+    /// Still busy when the time ran out.
+    TimedOut,
+    /// Still busy when the caller's stop said to give up.
+    Stopped,
 }
 
 /// Lock `path`, retrying until `timeout`. `None` when it stayed busy.
 fn acquire_within(path: &Path, timeout: Duration, poll: Duration) -> Result<Option<StoreLock>> {
+    Ok(
+        match acquire_within_unless(path, timeout, poll, |_| false)? {
+            Acquired::Held(lock) => Some(lock),
+            Acquired::TimedOut | Acquired::Stopped => None,
+        },
+    )
+}
+
+/// [`acquire_within`] that also gives up when `stop`, asked after each busy
+/// attempt with how long the wait has run, says so.
+fn acquire_within_unless(
+    path: &Path,
+    timeout: Duration,
+    poll: Duration,
+    mut stop: impl FnMut(Duration) -> bool,
+) -> Result<Acquired> {
     let start = std::time::Instant::now();
     let mut attempt = 0;
     loop {
         crate::invocation::process::check()?;
         if let Some(lock) = StoreLock::try_acquire(path)? {
-            return Ok(Some(lock));
+            return Ok(Acquired::Held(lock));
         }
-        if start.elapsed() >= timeout {
-            return Ok(None);
+        let waited = start.elapsed();
+        if waited >= timeout {
+            return Ok(Acquired::TimedOut);
+        }
+        // Progress: a wait that goes on has time left. A broken deadline
+        // check fails here instead of polling forever.
+        debug_assert!(waited < timeout, "a wait past its timeout kept polling");
+        if stop(waited) {
+            return Ok(Acquired::Stopped);
         }
         // Back off from 1 ms up to `poll`: a waiter learns of the owner's
         // release within milliseconds instead of half a poll interval.
@@ -344,19 +495,40 @@ impl MissGuard {
         self._permit.is_none() && self._flight.is_none()
     }
 
-    /// Record the waited-for compiler child's peak RSS under `crate_name`.
+    /// Record the waited-for compiler child's peak memory under `weight_key`,
+    /// and as its crate's latest sample when the key names a unit.
     ///
-    /// No-op when the scheduler did not admit this compile, on non-Unix, or
-    /// when the child never ran.
-    pub fn record_compile_rss(&self, crate_name: &str) {
+    /// No-op when the scheduler did not admit this compile, on platforms
+    /// without a memory sample, or when the child never ran.
+    pub fn record_compile_rss(&self, weight_key: &str) {
         let Some(dir) = self.weights_dir.as_ref() else {
             return;
         };
         let Some(rss) = peak_child_rss_bytes() else {
             return;
         };
-        let _ = write_weight(dir, crate_name, rss);
+        let _ = write_weight(dir, weight_key, rss);
+        if let Some((crate_name, _)) = weight_key.split_once(UNIT_SEPARATOR) {
+            let _ = write_weight(dir, crate_name, rss);
+        }
     }
+}
+
+/// Ends the crate name in a [`weight_key`]. No crate or file name holds it.
+const UNIT_SEPARATOR: char = '\n';
+
+/// The key a rustc unit's peak memory is recorded under: its crate name, then
+/// what about the unit changes how much it takes. One crate's library, test
+/// harness, `check` and Clippy run can differ by gigabytes, and under one name
+/// each would be weighed by whichever finished last.
+pub(crate) fn weight_key(crate_name: &str, args: &crate::args::RustcArgs) -> String {
+    format!(
+        "{crate_name}{UNIT_SEPARATOR}{} test={} link={} clippy={}",
+        args.crate_types.join(","),
+        args.is_test,
+        args.emits_link(),
+        args.is_clippy_chain(),
+    )
 }
 
 /// Consult the scheduler after a local+remote miss.
@@ -369,7 +541,7 @@ pub fn begin_miss(
     cache_dir: &Path,
     enabled: bool,
     identity: &FlightIdentity,
-    crate_name: &str,
+    weight_key: &str,
     is_link: bool,
     lease: Option<&Path>,
 ) -> BeginMiss {
@@ -388,7 +560,7 @@ pub fn begin_miss(
             return BeginMiss::Compile(MissGuard::empty());
         }
     };
-    scheduler.begin_miss(identity, crate_name, is_link, lease)
+    scheduler.begin_miss(identity, weight_key, is_link, lease)
 }
 
 /// A permit for a compile that runs before it has a key: the compile-first C
@@ -400,7 +572,7 @@ pub fn begin_miss(
 pub fn begin_keyless_compile(
     cache_dir: &Path,
     enabled: bool,
-    crate_name: &str,
+    weight_key: &str,
     is_link: bool,
     lease: Option<&Path>,
 ) -> MissGuard {
@@ -408,7 +580,7 @@ pub fn begin_keyless_compile(
         return MissGuard::empty();
     }
     match Scheduler::open(cache_dir) {
-        Ok(scheduler) => scheduler.keyless_compile(crate_name, is_link, lease),
+        Ok(scheduler) => scheduler.keyless_compile(weight_key, is_link, lease),
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); compiling without a permit");
             record_decision(
@@ -429,7 +601,12 @@ enum FlightJoin {
 
 impl Scheduler {
     fn open(cache_dir: &Path) -> Result<Self> {
-        Self::open_with(cache_dir, default_pool_size(), WAIT_TIMEOUT, POLL_INTERVAL)
+        Self::open_with(
+            cache_dir,
+            default_pool_size(),
+            budget::limit(),
+            POLL_INTERVAL,
+        )
     }
 
     fn open_with(
@@ -476,7 +653,7 @@ impl Scheduler {
     fn begin_miss(
         &self,
         identity: &FlightIdentity,
-        crate_name: &str,
+        weight_key: &str,
         is_link: bool,
         lease: Option<&Path>,
     ) -> BeginMiss {
@@ -490,18 +667,18 @@ impl Scheduler {
                     );
                     None
                 } else {
-                    self.acquire_permit(self.weight_for(crate_name, is_link))
+                    self.acquire_permit(self.weight_for(weight_key, is_link))
                 };
                 BeginMiss::Compile(MissGuard::compiling(permit, flight, self.weights_dir()))
             }
             FlightJoin::Waited => BeginMiss::Recheck,
             FlightJoin::FailOpen => {
-                BeginMiss::Compile(self.keyless_compile(crate_name, is_link, lease))
+                BeginMiss::Compile(self.keyless_compile(weight_key, is_link, lease))
             }
         }
     }
 
-    fn keyless_compile(&self, crate_name: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
+    fn keyless_compile(&self, weight_key: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
         let permit = if lease_covers(lease, &self.root) {
             record_decision(
                 SchedulerPhase::Capacity,
@@ -510,7 +687,7 @@ impl Scheduler {
             );
             None
         } else {
-            self.acquire_permit(self.weight_for(crate_name, is_link))
+            self.acquire_permit(self.weight_for(weight_key, is_link))
         };
         MissGuard {
             _permit: permit,
@@ -528,6 +705,10 @@ impl Scheduler {
             Ok(None) => {
                 tracing::debug!(crate_name = %identity.crate_name, "waiting for in-flight compile");
                 let waited = Instant::now();
+                #[cfg(test)]
+                if let Some(notify) = COMPILE_WAIT_OBSERVER.take() {
+                    let _ = notify.send(());
+                }
                 let _trace_wait = crate::phase_trace::phase("flight_wait");
                 let wait = BudgetWait::start(self.wait_timeout);
                 let outcome = wait_for_lock(&path, wait.timeout, self.poll_interval);
@@ -550,8 +731,15 @@ impl Scheduler {
         joined
     }
 
-    fn weight_for(&self, crate_name: &str, is_link: bool) -> u32 {
-        match read_weight(&self.weights_dir(), crate_name) {
+    /// Slots for the unit `weight_key` names: from its own sample, else from
+    /// its crate's latest, else the unmeasured weight.
+    fn weight_for(&self, weight_key: &str, is_link: bool) -> u32 {
+        let dir = self.weights_dir();
+        let measured = read_weight(&dir, weight_key).or_else(|| {
+            let (crate_name, _) = weight_key.split_once(UNIT_SEPARATOR)?;
+            read_weight(&dir, crate_name)
+        });
+        match measured {
             Some(rss) => weight_from_rss(rss, self.pool_size),
             None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
             None => UNMEASURED_COMPILE_WEIGHT.min(self.pool_size),
@@ -575,7 +763,7 @@ impl Scheduler {
             |waited, saved_for_tests| self.observed_need(&request, weight, waited, saved_for_tests),
             &mut ticket,
         );
-        let recover = wait.scoped();
+        let recover = wait.may_overcommit();
         drop(wait);
         let permit = match slots {
             Some(slots) => Some(self.keep(slots, weight)),
@@ -602,7 +790,7 @@ impl Scheduler {
         request: &Request,
         ticket: &mut Option<queue::Ticket>,
     ) -> Option<Permit> {
-        let wait = BudgetWait::start(WAIT_TIMEOUT);
+        let wait = BudgetWait::coordination();
         let started = std::time::Instant::now();
         loop {
             if crate::invocation::process::check().is_err() {
@@ -662,7 +850,8 @@ impl Scheduler {
         if let Collect::Ready(slots) = self.admit(request, ordinary, ticket, allowance)? {
             return Ok(Some(self.keep(slots, weight)));
         }
-        let Some(gate) = StoreLock::try_acquire(&permits_dir(&self.root).join("recovery-0"))?
+        let Some(gate) =
+            StoreLock::try_acquire_unmarked(&permits_dir(&self.root).join("recovery-0"))?
         else {
             return Ok(None);
         };
@@ -686,8 +875,9 @@ impl Scheduler {
         };
         let mut recovery = vec![gate];
         for index in 1..extra {
-            let Some(lock) =
-                StoreLock::try_acquire(&permits_dir(&self.root).join(format!("recovery-{index}")))?
+            let Some(lock) = StoreLock::try_acquire_unmarked(
+                &permits_dir(&self.root).join(format!("recovery-{index}")),
+            )?
             else {
                 return Ok(None);
             };
@@ -720,6 +910,9 @@ impl Scheduler {
         saved_for_tests: u32,
     ) -> u32 {
         let (ceiling, level) = pressure::ceiling_observed(&self.root, self.pool_size);
+        request
+            .recovering
+            .set(level == Some(pressure::Level::Calm) && ceiling < self.pool_size);
         let mut evidence = request.evidence.borrow_mut();
         evidence.pool_slots = Some(self.pool_size);
         evidence.pressure_ceiling = Some(
@@ -755,18 +948,45 @@ impl Scheduler {
         )
     }
 
-    /// A permit holding the lowest `weight` of `slots`. The rest were the
-    /// free slots the pressure ceiling asks for, which are released at once.
-    fn keep(&self, mut slots: Vec<(u32, StoreLock)>, weight: u32) -> Permit {
-        let keep = weight.max(1) as usize;
+    /// Free slots a test of `want` waits for. With the experiment off this is
+    /// [`test_need`] and nothing is read; with it on, it also asks for the
+    /// [`test_excess`] under the memory pressure ceiling, which is left in
+    /// `excess` for [`test_keep`].
+    fn observed_test_need(&self, want: u32, excess: &std::cell::Cell<u32>) -> u32 {
+        if !pressure::tests_follow_pressure() {
+            return test_need(want, self.pool_size);
+        }
+        let ceiling = pressure::ceiling(&self.root, self.pool_size);
+        excess.set(test_excess(self.pool_size, ceiling, || self.idle_reserve()));
+        test_ask(want, self.pool_size, excess.get())
+    }
+
+    /// The compile reserve slots no one holds. A slot that cannot be probed
+    /// counts as held, so a test errs toward the larger ask.
+    fn idle_reserve(&self) -> u32 {
+        (0..reserve_for(self.pool_size))
+            .filter(|index| slot_is_held(&self.permit_path(*index)) == Some(false))
+            .count() as u32
+    }
+
+    /// Keeps the lowest `keep` (at least one) of `slots` and releases the
+    /// rest, waking waiters only when it released any.
+    fn release_beyond(&self, mut slots: Vec<(u32, StoreLock)>, keep: u32) -> Vec<(u32, StoreLock)> {
+        let keep = keep.max(1) as usize;
         if slots.len() > keep {
             slots.truncate(keep);
             // A test may be waiting for exactly these slots.
             permit_wait::notify(&self.root);
         }
+        slots
+    }
+
+    /// A permit holding the lowest `weight` of `slots`. The rest were the
+    /// free slots the pressure ceiling asks for, which are released at once.
+    fn keep(&self, slots: Vec<(u32, StoreLock)>, weight: u32) -> Permit {
         Permit {
             root: self.root.clone(),
-            _slots: slots,
+            _slots: self.release_beyond(slots, weight),
             _recovery: Vec::new(),
         }
     }
@@ -803,19 +1023,39 @@ impl Scheduler {
     ) -> Option<Vec<(u32, StoreLock)>> {
         let start = std::time::Instant::now();
         let mut waited = false;
+        let mut noticed = false;
         loop {
             if crate::invocation::process::check().is_err() {
                 request.evidence.borrow_mut().outcome = SchedulerOutcome::Cancelled;
                 return None;
             }
             // A need of zero would never be met.
-            let asking = need(waited, request.saved_for_tests.get()).max(1);
+            let slots_needed = |saved| need(waited, saved).max(1);
+            let saved = request.saved_for_tests.get();
+            let asking = slots_needed(saved);
+            if let Some(notice) =
+                self.test_wait_notice(request.kind, start.elapsed(), asking, &mut noticed)
+            {
+                eprintln!("kache test-runner: {notice}");
+            }
             match self.collect_permits(request, asking, ticket, start) {
                 WaitStep::Ready(slots) => return Some(slots),
                 WaitStep::Stop => return None,
                 WaitStep::Busy(busy) if !busy.is_empty() => {
                     let armed = permit_wait::arm(&self.root, &busy);
                     let seen = permit_wait::snapshot(&self.root);
+                    // A full-pool request is already the most restrictive
+                    // choice. Avoid publishing the same critical pressure
+                    // again unless recovery or a test reservation needs a recheck.
+                    let saved_now = request.saved_for_tests.get();
+                    let asking = if asking == self.pool_size
+                        && !request.recovering.get()
+                        && saved_now == saved
+                    {
+                        asking
+                    } else {
+                        slots_needed(saved_now)
+                    };
                     match self.collect_permits(request, asking, ticket, start) {
                         WaitStep::Ready(slots) => return Some(slots),
                         WaitStep::Stop => return None,
@@ -840,11 +1080,40 @@ impl Scheduler {
         }
     }
 
+    fn test_wait_notice(
+        &self,
+        kind: queue::Kind,
+        waited: Duration,
+        need: u32,
+        noticed: &mut bool,
+    ) -> Option<String> {
+        if kind != queue::Kind::Test || *noticed || waited < TEST_WAIT_NOTICE {
+            return None;
+        }
+        *noticed = true;
+        let busy = (0..self.pool_size)
+            .filter(|&index| slot_is_held(&self.permit_path(index)) == Some(true))
+            .count() as u32;
+        Some(test_wait_notice(
+            waited,
+            need,
+            &test_holders(&self.root),
+            busy.saturating_sub(tests_held(&self.root)),
+            kache_store::markers::now_epoch_secs(),
+        ))
+    }
+
     /// Take slots above the compile reserve for a test binary.
     ///
     /// Blocks up to the wait timeout for the fixed count or the elastic
     /// floor, then an elastic want also takes every other free test slot
     /// without waiting. `None` means run without a lease.
+    ///
+    /// With the experiment on, under memory pressure each scan also asks for
+    /// the slots above the shared ceiling that the idle compile reserve does
+    /// not cover (see [`test_excess`]), and the lease hands them back before
+    /// it locks markers (see [`test_keep`]). The queue ticket carries that
+    /// larger ask, as a compile's carries [`pressure::ask`].
     fn acquire_test_lease(&self, want: TestWant) -> Option<TestLease> {
         let (floor, elastic) = match want {
             TestWant::Fixed(slots) => (slots, false),
@@ -855,15 +1124,28 @@ impl Scheduler {
             tracing::debug!("no test slots above the compile reserve; running without a lease");
             return None;
         }
-        let slots = self.wait_for_permit(queue::Kind::Test, |_, _| need, elastic)?;
+        let excess = std::cell::Cell::new(0);
+        let mut slots = self.wait_for_permit(
+            queue::Kind::Test,
+            |_, _| self.observed_test_need(floor, &excess),
+            elastic,
+        )?;
+        // A slot can become free between the floor scan and the spare scan.
+        slots.sort_unstable_by_key(|(index, _)| *index);
+        // The closure ran before the scan that admitted the lease, so `excess`
+        // is that scan's.
+        let keep = test_keep(need, slots.len() as u32, excess.get());
+        let slots = self.release_beyond(slots, keep);
         // One marker per slot, so a compile can count the slots tests hold.
         let markers = slots
             .iter()
             .map(|(index, _)| self.lock_marker(*index))
             .collect::<Option<Vec<_>>>()?;
-        let lowest = slots.iter().map(|(index, _)| *index).min()?;
+        let (lowest, _) = slots.first()?;
         let path = tests_dir(&self.root).join(lowest.to_string());
         Some(TestLease {
+            root: self.root.clone(),
+            holder: None,
             _markers: markers,
             marker_path: std::path::absolute(&path).unwrap_or(path),
             _slots: slots,
@@ -875,12 +1157,12 @@ impl Scheduler {
     /// go at once.
     fn lock_marker(&self, index: u32) -> Option<StoreLock> {
         let path = tests_dir(&self.root).join(index.to_string());
-        let wait = MARKER_WAIT.min(self.wait_timeout);
+        let wait = marker_wait(self.wait_timeout);
         let marker = acquire_within(&path, wait, self.poll_interval)
             .ok()
             .flatten();
         if marker.is_none() {
-            tracing::debug!("test lease marker busy; running without a lease");
+            tracing::debug!("test lease marker not acquired; running without a lease");
         }
         marker
     }
@@ -890,7 +1172,7 @@ impl Scheduler {
     fn take_free_slots(&self, range: Range<u32>) -> Vec<(u32, StoreLock)> {
         range
             .filter_map(
-                |index| match StoreLock::try_acquire(&self.permit_path(index)) {
+                |index| match StoreLock::try_acquire_unmarked(&self.permit_path(index)) {
                     Ok(Some(lock)) => Some((index, lock)),
                     Ok(None) | Err(_) => None,
                 },
@@ -909,6 +1191,32 @@ pub(crate) fn reserve_for(pool: u32) -> u32 {
 /// Zero when the pool has nothing above the reserve.
 pub(crate) fn test_need(want: u32, pool: u32) -> u32 {
     want.min(pool.saturating_sub(reserve_for(pool)))
+}
+
+/// The free slots a test must leave beyond its own so the slots held stay
+/// within the memory pressure ceiling: those above the ceiling, less the idle
+/// compile reserve slots, which count as free as they do for a compile (see
+/// [`pressure::ask`]). `idle_reserve` is called only when the ceiling is
+/// below the pool.
+pub(crate) fn test_excess(pool: u32, ceiling: u32, idle_reserve: impl FnOnce() -> u32) -> u32 {
+    let above = pool.saturating_sub(ceiling);
+    if above == 0 {
+        0
+    } else {
+        above.saturating_sub(idle_reserve())
+    }
+}
+
+/// The free test slots a test of `want` waits for: its own and the
+/// [`test_excess`], clamped like [`test_need`].
+pub(crate) fn test_ask(want: u32, pool: u32, excess: u32) -> u32 {
+    test_need(want.saturating_add(excess), pool)
+}
+
+/// The slots a lease that took `taken` keeps: it hands back the excess, never
+/// going below `need`.
+pub(crate) fn test_keep(need: u32, taken: u32, excess: u32) -> u32 {
+    taken.saturating_sub(excess).max(need)
 }
 
 /// Slots a compile of `weight` asks for.
@@ -946,10 +1254,14 @@ pub enum TestWant {
 
 /// Slots held by a running test binary.
 ///
-/// `_markers` holds one marker per slot. Its children find the lowest one
-/// through [`TEST_LEASE_ENV`]. They are declared first so they are released
-/// before the slots: whoever takes a slot next can always lock its marker.
+/// `_markers` holds one marker per slot, in the order of `_slots`. Its
+/// children find the lowest one through [`TEST_LEASE_ENV`]. `shrink_to`
+/// and `Drop` release the markers before the slots, so whoever takes a
+/// slot next can always lock its marker.
 pub struct TestLease {
+    root: PathBuf,
+    /// The record that names this lease to a test that waits for slots.
+    holder: Option<(PathBuf, String)>,
     _markers: Vec<StoreLock>,
     marker_path: PathBuf,
     _slots: Vec<(u32, StoreLock)>,
@@ -965,10 +1277,172 @@ impl TestLease {
     pub fn held(&self) -> u32 {
         self._slots.len() as u32
     }
+
+    /// Release every slot but the lowest `keep` (at least one: the slot
+    /// whose marker the binary's children were given), and wake the
+    /// requests waiting for them. The number released.
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+    pub fn shrink_to(&mut self, keep: u32) -> u32 {
+        let keep = keep.max(1) as usize;
+        if self._slots.len() <= keep {
+            return 0;
+        }
+        let count = (self._slots.len() - keep) as u32;
+        // Every released marker must be unlocked before the next slot owner
+        // tries to acquire it. The child's inherited marker is first.
+        self._markers.truncate(keep);
+        self._slots.truncate(keep);
+        if let Some((path, what)) = &self.holder {
+            let _ = fs::write(path, holder_text(self._slots.len() as u32, what));
+        }
+        permit_wait::notify(&self.root);
+        count
+    }
+
+    /// Name this lease `what` to a test that waits for slots, until it is
+    /// dropped. The record is named by this process and its start, as
+    /// target leases are (see [`crate::target_use`]).
+    pub fn name_holder(&mut self, what: &str) {
+        let dir = test_holders_dir(&self.root);
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let process = crate::process_identity::ProcessIdentity::current();
+        let since = kache_store::markers::now_epoch_secs();
+        let name = match process.start() {
+            Some(start) => format!("{}-{start}", process.pid()),
+            None => process.pid().to_string(),
+        };
+        let what = format!("{since}\t{}", what.replace(['\n', '\r', '\t'], " "));
+        let path = dir.join(name);
+        if fs::write(&path, holder_text(self.held(), &what)).is_ok() {
+            self.holder = Some((path, what));
+        }
+    }
+}
+
+impl Drop for TestLease {
+    fn drop(&mut self) {
+        if let Some((path, _)) = self.holder.take() {
+            let _ = fs::remove_file(path);
+        }
+        // Unlock before publishing, so a waiter that wakes can take the
+        // slots. Markers first; see the struct doc.
+        self._markers.clear();
+        self._slots.clear();
+        permit_wait::notify(&self.root);
+    }
+}
+
+fn test_holders_dir(root: &Path) -> PathBuf {
+    root.join("test-holders")
+}
+
+/// A holder record: `<slots>\t<since>\t<what>`.
+fn holder_text(slots: u32, since_what: &str) -> String {
+    format!("{slots}\t{since_what}")
+}
+
+/// A running test lease, as its record names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TestHolder {
+    pub(crate) pid: u32,
+    pub(crate) slots: u32,
+    pub(crate) since: u64,
+    pub(crate) what: String,
+}
+
+fn parse_test_holder(
+    name: &str,
+    text: &str,
+) -> Option<(crate::process_identity::ProcessIdentity, TestHolder)> {
+    use crate::process_identity::ProcessIdentity;
+    let (pid, start) = match name.split_once('-') {
+        Some((pid, start)) => (pid.parse().ok()?, Some(start.parse().ok()?)),
+        None => (name.parse().ok()?, None),
+    };
+    let process = match start {
+        Some(start) => ProcessIdentity::started_at(pid, start),
+        None => ProcessIdentity::unrecorded(pid),
+    };
+    let mut fields = text.splitn(3, '\t');
+    let slots = fields.next()?.parse().ok()?;
+    let since = fields.next()?.parse().ok()?;
+    let what = fields.next()?.to_owned();
+    Some((
+        process,
+        TestHolder {
+            pid,
+            slots,
+            since,
+            what,
+        },
+    ))
+}
+
+/// The test leases that name themselves, oldest first. A record whose
+/// process is gone is removed.
+pub(crate) fn test_holders(root: &Path) -> Vec<TestHolder> {
+    let Ok(entries) = fs::read_dir(test_holders_dir(root)) else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((process, holder)) = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| parse_test_holder(&name, &text))
+        else {
+            continue;
+        };
+        if process.is_running() {
+            holders.push(holder);
+        } else {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    holders.sort_by_key(|holder| (holder.since, holder.pid));
+    holders
+}
+
+/// What a test that has waited `waited` for `need` slots prints: who holds
+/// the test slots, for how long, and how many slots compiles hold.
+pub(crate) fn test_wait_notice(
+    waited: Duration,
+    need: u32,
+    holders: &[TestHolder],
+    compiles: u32,
+    now: u64,
+) -> String {
+    let named: Vec<String> = holders
+        .iter()
+        .map(|holder| {
+            let running = now.saturating_sub(holder.since);
+            format!(
+                "{} (pid {}, {} slot{}, running {})",
+                holder.what,
+                holder.pid,
+                holder.slots,
+                if holder.slots == 1 { "" } else { "s" },
+                crate::heartbeat::format_secs(running)
+            )
+        })
+        .collect();
+    let tests = if named.is_empty() {
+        "no test names itself".to_owned()
+    } else {
+        format!("tests hold them: {}", named.join(", "))
+    };
+    format!(
+        "waited {} for {need} test slot{}; {tests}; compiles hold {compiles}",
+        crate::heartbeat::format_secs(waited.as_secs()),
+        if need == 1 { "" } else { "s" },
+    )
 }
 
 /// Take test slots for a test binary from a pool of `pool` slots, waiting at
-/// most `wait`. The runner passes [`default_pool_size`].
+/// most `wait`, or until granted when it is `None`. The runner passes
+/// [`default_pool_size`].
 ///
 /// `None` means run without a lease: the scheduler directory is unusable,
 /// the pool has no slots above the reserve, the wait timed out, or a
@@ -977,9 +1451,14 @@ pub fn acquire_test_lease(
     cache_dir: &Path,
     pool: u32,
     want: TestWant,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Option<TestLease> {
-    match Scheduler::open_with(cache_dir, pool, wait, POLL_INTERVAL) {
+    match Scheduler::open_with(
+        cache_dir,
+        pool,
+        wait.unwrap_or(Duration::MAX),
+        POLL_INTERVAL,
+    ) {
         Ok(scheduler) => scheduler.acquire_test_lease(want),
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); running without a lease");
@@ -1094,6 +1573,9 @@ struct Request {
     kind: queue::Kind,
     spare: bool,
     rank: u64,
+    priority: Priority,
+    /// The latest compile admission scan saw calm pressure and a reduced ceiling.
+    recovering: std::cell::Cell<bool>,
     /// What the last scan found the queue saving for a waiting test.
     saved_for_tests: std::cell::Cell<u32>,
     evidence: std::cell::RefCell<SchedulerDecision>,
@@ -1107,6 +1589,8 @@ impl Request {
             kind,
             spare,
             rank: queue::rank(SystemTime::now(), priority),
+            priority,
+            recovering: std::cell::Cell::new(false),
             saved_for_tests: std::cell::Cell::new(0),
             evidence: std::cell::RefCell::new(SchedulerDecision {
                 phase: SchedulerPhase::Capacity,
@@ -1115,6 +1599,12 @@ impl Request {
             }),
             queued_at: std::cell::Cell::new(None),
         }
+    }
+
+    fn can_advance(&self, waited: Duration) -> bool {
+        self.recovering.get()
+            && self.priority == Priority::Foreground
+            && waited >= Duration::from_secs(2)
     }
 
     fn available(&self, free: u32) {
@@ -1219,14 +1709,27 @@ impl Scheduler {
         ticket: &mut Option<queue::Ticket>,
     ) -> Result<Collect> {
         let now = SystemTime::now();
+        let mut queued = queue::list(&self.root)?;
         let me = match ticket {
             Some(ticket) => {
-                ticket.refresh(need, now)?;
+                let waited = request
+                    .queued_at
+                    .get()
+                    .map(|at| at.elapsed())
+                    .unwrap_or_default();
+                let rank = if request.can_advance(waited) {
+                    ticket.recovery_rank(request.rank, &queued, queue::pass_budget(self.pool_size))
+                } else {
+                    request.rank
+                };
+                if ticket.refresh(rank, need, now)? {
+                    // The planner inserts the refreshed entry in rank order.
+                    queued.retain(|entry| entry.id != ticket.entry().id);
+                }
                 ticket.entry().clone()
             }
-            None => queue::Entry::new(request.rank, request.kind, need),
+            None => queue::Entry::new(request.rank, request.kind, need, request.priority),
         };
-        let queued = queue::list(&self.root)?;
         let collect = if queued.iter().all(|entry| entry.id == me.id) {
             self.collect_unordered(request, need)?
         } else {
@@ -1281,7 +1784,7 @@ impl Scheduler {
         let mut free = Vec::new();
         let mut busy = Vec::new();
         for index in 0..self.pool_size {
-            match StoreLock::try_acquire(&self.permit_path(index))? {
+            match StoreLock::try_acquire_unmarked(&self.permit_path(index))? {
                 Some(lock) => free.push((index, lock)),
                 None => busy.push(index),
             }
@@ -1324,7 +1827,7 @@ fn try_collect_slots(scheduler: &Scheduler, range: Range<u32>, need: usize) -> R
     let mut slots = Vec::with_capacity(need);
     let mut busy = Vec::new();
     for index in range {
-        match StoreLock::try_acquire(&scheduler.permit_path(index))? {
+        match StoreLock::try_acquire_unmarked(&scheduler.permit_path(index))? {
             Some(lock) => {
                 slots.push((index, lock));
                 if slots.len() == need {
@@ -1527,7 +2030,11 @@ fn detected_memory() -> Option<u64> {
         {
             macos_memsize()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            kache_ipc::windows_process::total_physical_memory()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             None
         }
@@ -2181,13 +2688,17 @@ mod tests {
     }
 
     fn bounded_test_wait<T>(work: impl FnOnce() -> T) -> T {
+        bounded_wait(Duration::from_secs(2), work)
+    }
+
+    fn bounded_wait<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
         let token = crate::invocation::process::Cancellation::default();
         let _scope = crate::invocation::process::CancellationScope::enter(Some(token.clone()));
         std::thread::scope(|threads| {
             let (stop, receive) = std::sync::mpsc::channel();
             threads.spawn(move || {
                 if matches!(
-                    receive.recv_timeout(Duration::from_secs(2)),
+                    receive.recv_timeout(limit),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     token.cancel();
@@ -2475,7 +2986,7 @@ mod tests {
         }
         fs::create_dir(&lock).unwrap();
         assert!(store.contains(&key));
-        let _scope = InvocationWaitScope::enter();
+        let _scope = InvocationWaitScope::enter(Some(Duration::from_secs(1800)), true);
         assert!(crate::invocation::wait_for_committed(&store, &key, None).unwrap());
         assert!(crate::invocation::wait_for_committed(&store, &key, Some(Duration::ZERO)).is_err());
         let missing = blake3::hash(b"still-missing").to_hex().to_string();
@@ -2545,6 +3056,97 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
         let scheduler = test_scheduler(&root, 1);
         let _scope = InvocationWaitScope::with_budget(Duration::ZERO);
+        let _permit = scheduler.acquire_permit(1).unwrap();
+        fs::write(root.join("lock-ready"), b"ready").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn opened_schedulers_take_the_invocation_limit() {
+        let dir = temp_cache();
+        assert_eq!(
+            Scheduler::open(dir.path()).unwrap().wait_timeout,
+            Duration::from_secs(1800)
+        );
+        {
+            let _scope = InvocationWaitScope::enter(Some(Duration::from_secs(45)), true);
+            assert_eq!(
+                Scheduler::open(dir.path()).unwrap().wait_timeout,
+                Duration::from_secs(45)
+            );
+        }
+        let _scope = InvocationWaitScope::enter(None, false);
+        assert_eq!(
+            Scheduler::open(dir.path()).unwrap().wait_timeout,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn an_unlimited_compile_waits_for_the_holder_without_recovery() {
+        let dir = temp_cache();
+        let mut child = spawn_fixture(
+            dir.path(),
+            "scheduler::tests::unlimited_permit_owner_child_fixture",
+        );
+        wait_ready(dir.path(), &mut child);
+        {
+            pressure::force(Some(Level::Calm));
+            let _scope = InvocationWaitScope::enter(Some(Duration::from_millis(300)), false);
+            let scheduler =
+                Scheduler::open_with(dir.path(), 1, budget::limit(), Duration::from_millis(10))
+                    .unwrap();
+            assert!(bounded_test_wait(|| scheduler.acquire_permit(1)).is_none());
+            assert_eq!(
+                permits_in_use(dir.path()),
+                Some(1),
+                "recovery off takes no recovery slot"
+            );
+        }
+
+        let token = crate::invocation::process::Cancellation::default();
+        let (send_timeout, receive_timeout) = std::sync::mpsc::channel();
+        let (send, receive) = std::sync::mpsc::channel();
+        let waiter_token = token.clone();
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let _cancel = crate::invocation::process::CancellationScope::enter(Some(waiter_token));
+            pressure::force(Some(Level::Calm));
+            let _scope = InvocationWaitScope::enter(None, false);
+            let scheduler =
+                Scheduler::open_with(&root, 1, budget::limit(), Duration::from_millis(10)).unwrap();
+            send_timeout.send(scheduler.wait_timeout).unwrap();
+            send.send(
+                scheduler
+                    .acquire_permit(1)
+                    .map(|permit| permit._recovery.len()),
+            )
+            .unwrap();
+        });
+        // Collect first and assert last, so a failure cannot park the waiter.
+        let timeout = receive_timeout.recv_timeout(Duration::from_secs(2));
+        let still_waiting = receive.recv_timeout(Duration::from_millis(600));
+        let in_use = permits_in_use(dir.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let granted = receive.recv_timeout(Duration::from_secs(5));
+        token.cancel();
+        waiter.join().unwrap();
+        assert_eq!(timeout.unwrap(), Duration::MAX);
+        assert!(still_waiting.is_err(), "an unlimited compile keeps waiting");
+        assert_eq!(in_use, Some(1), "and takes no recovery slot");
+        assert_eq!(
+            granted.unwrap(),
+            Some(0),
+            "it gets the slot the holder released"
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for an_unlimited_compile_waits_for_the_holder_without_recovery"]
+    fn unlimited_permit_owner_child_fixture() {
+        let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        let scheduler = test_scheduler(&root, 1);
         let _permit = scheduler.acquire_permit(1).unwrap();
         fs::write(root.join("lock-ready"), b"ready").unwrap();
         std::thread::sleep(Duration::from_secs(30));
@@ -3251,6 +3853,80 @@ mod tests {
     }
 
     #[test]
+    fn each_unit_of_a_crate_has_its_own_weight_key() {
+        let key = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+            weight_key("app", &crate::args::RustcArgs::parse(&argv).unwrap())
+        };
+        let lib = ["rustc", "--crate-type", "lib", "--emit=link", "src/lib.rs"];
+        let keys = [
+            key(&lib),
+            key(&["rustc", "--crate-type", "bin", "--emit=link", "src/main.rs"]),
+            key(&[
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "src/lib.rs",
+            ]),
+            key(&[
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--test",
+                "--emit=link",
+                "src/lib.rs",
+            ]),
+            key(&[
+                "/toolchain/bin/clippy-driver",
+                "/toolchain/bin/rustc",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "src/lib.rs",
+            ]),
+        ];
+        assert_eq!(
+            keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            keys.len(),
+            "{keys:?}"
+        );
+        for unit in &keys {
+            assert_eq!(unit.split_once(UNIT_SEPARATOR).unwrap().0, "app");
+        }
+        assert_eq!(key(&lib), keys[0], "the same unit keeps its sample");
+    }
+
+    #[test]
+    fn a_unit_without_a_sample_is_weighed_by_its_crates_latest() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = temp_cache();
+        let _counts = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
+        let scheduler = test_scheduler(dir.path(), 8);
+        let guard = scheduler.keyless_compile("app\nbuild", false, None);
+        crate::opcounts::child_rss_recorder()
+            .unwrap()
+            .record(1536 * MIB);
+        guard.record_compile_rss("app\nbuild");
+        drop(guard);
+
+        assert_eq!(scheduler.weight_for("app\nbuild", false), 3);
+        assert_eq!(scheduler.weight_for("app\nclippy", false), 3);
+        assert_eq!(scheduler.weight_for("app", false), 3);
+        assert_eq!(scheduler.weight_for("other\nbuild", false), 1);
+
+        write_weight(&scheduler.weights_dir(), "app\nclippy", 2560 * MIB).unwrap();
+        assert_eq!(scheduler.weight_for("app\nclippy", false), 5);
+        assert_eq!(scheduler.weight_for("app\nbuild", false), 3);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_machines_memory_is_detected() {
+        assert!(detected_memory().expect("physical memory") >= 1 << 29);
+    }
+
+    #[test]
     fn garbage_weight_file_uses_unmeasured_floor() {
         let dir = temp_cache();
         let scheduler = test_scheduler(dir.path(), 8);
@@ -3453,6 +4129,99 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "the pool must open without waiting out the permit timeout"
         );
+    }
+
+    #[test]
+    fn steady_critical_pressure_is_observed_once_per_wait_iteration() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 2);
+        let _pressure = PinnedPressure::new(Level::Critical);
+        let _enabled = pressure::InvocationPressureScope::enter(true);
+        let _holder = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+        let request = Request::new(queue::Kind::Compile, false);
+        let scans = std::cell::RefCell::new(Vec::new());
+        let slots = scheduler
+            .wait_for_request(
+                &request,
+                |waited, saved| {
+                    scans.borrow_mut().push(waited);
+                    // Release the pressure cap on the next ordinary observation.
+                    if waited {
+                        pressure::force(Some(Level::Calm));
+                        fs::write(scheduler.root.join("pressure"), "1 0 0").unwrap();
+                    }
+                    scheduler.observed_need(&request, 1, waited, saved)
+                },
+                &mut None,
+            )
+            .unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(*scans.borrow(), [false, true]);
+    }
+
+    #[test]
+    fn armed_rescan_rechecks_other_asks_and_changed_test_reservations() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 3);
+        let _held = scheduler.take_free_slots(1..3);
+        // A lower ask, an unsatisfiable ask, and a full ask whose
+        // previously saved test slot is no longer reserved.
+        for (first_ask, saved_before) in [(2, 0), (4, 0), (3, 1)] {
+            let request = Request::new(queue::Kind::Compile, false);
+            request.saved_for_tests.set(saved_before);
+            let first = std::cell::Cell::new(true);
+            let slots = scheduler
+                .wait_for_request(
+                    &request,
+                    |waited, saved| {
+                        assert!(!waited, "the second scan must happen before parking");
+                        if first.replace(false) {
+                            assert_eq!(saved, saved_before);
+                            first_ask
+                        } else {
+                            assert_eq!(saved, 0);
+                            0 // The minimum request is one on either scan.
+                        }
+                    },
+                    &mut None,
+                )
+                .unwrap();
+            assert_eq!(slots.len(), 1);
+        }
+    }
+
+    #[test]
+    fn the_armed_rescan_can_use_a_recovered_pressure_slot_before_parking() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 4);
+        let _pressure = pressure::InvocationPressureScope::enter(true);
+        let _pin = PinnedPressure::new(Level::Calm);
+        let _held = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+        let record = scheduler.root.join("pressure");
+        fs::write(&record, "1 0 -").unwrap();
+        let request = Request::new(queue::Kind::Compile, false);
+        reset_permit_scans();
+        let slots = scheduler
+            .wait_for_request(
+                &request,
+                |waited, saved| {
+                    let need = scheduler.observed_need(&request, 1, waited, saved);
+                    // Complete the calm interval after the first observation.
+                    // The holder keeps slot 0 throughout, so no release wakes us.
+                    fs::write(&record, "1 0 0").unwrap();
+                    need
+                },
+                &mut None,
+            )
+            .unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].0, 1);
+        assert_eq!(permit_scans(), 2);
+        assert_eq!(PERMIT_POLL_MAX.with(|max| max.get()), Duration::ZERO);
     }
 
     #[test]
@@ -3774,28 +4543,133 @@ mod tests {
         assert_eq!(more.iter().filter(|path| path.exists()).count(), 1);
     }
 
+    /// A peer on another tree than the flight's holder noted stops waiting
+    /// after the grace; one on the holder's tree, or one that finds no note
+    /// yet, waits as before.
+    #[test]
+    fn discovery_flights_stop_another_trees_wait_after_the_grace() {
+        let dir = temp_cache();
+        let path = dir.path().join("discovery/unit");
+        let join = |tree: Option<&str>| {
+            acquire_discovery(
+                &path,
+                tree,
+                Duration::from_millis(300),
+                Duration::from_millis(20),
+                Duration::from_millis(2),
+            )
+            .unwrap()
+        };
+        let Discovery::Held(mut owner, _) = join(Some("a")) else {
+            panic!("an unheld flight is taken");
+        };
+        assert!(
+            matches!(join(Some("b")), Discovery::Busy),
+            "no note yet: another tree cannot tell, and waits"
+        );
+        owner.mark_note(Some("a"));
+        let started = Instant::now();
+        assert!(
+            matches!(join(Some("b")), Discovery::OtherTree),
+            "another tree stops before the wait runs out"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "but not before the grace"
+        );
+        assert!(
+            matches!(join(Some("a")), Discovery::Busy),
+            "the holder's tree waits"
+        );
+        assert!(
+            matches!(join(None), Discovery::Busy),
+            "an unguarded unit waits"
+        );
+        owner.mark_note(Some("a\n/work"));
+        assert!(
+            matches!(join(Some("b\n/work")), Discovery::Busy),
+            "another digest of the holder's checkout waits"
+        );
+        assert!(
+            matches!(join(Some("b\n/other")), Discovery::OtherTree),
+            "another checkout with another digest stops"
+        );
+        drop(owner);
+        assert!(
+            StoreLock::held_note(&path).is_none(),
+            "the note goes with the holder"
+        );
+    }
+
+    /// Notes without a digest, from workspace units without a tree guard,
+    /// tell their trees apart by their roots alone. Two notes with one digest are
+    /// one tree.
+    #[test]
+    fn a_note_without_a_digest_is_told_apart_by_its_roots() {
+        assert!(is_another_tree("\n/a", "\n/b"));
+        assert!(!is_another_tree("\n/a", "\n/a"));
+        assert!(is_another_tree("d\n/a", "\n/b"));
+        assert!(!is_another_tree("d\n/a\n/out", "\n/a"));
+        assert!(is_another_tree("\n/a", "d\n/b"));
+        assert!(!is_another_tree("d\n/a", "d\n/b"), "one digest");
+    }
+
+    /// A note a killed holder left stays beside the flight until the next
+    /// holder replaces it with its own tree, or removes it when it has none.
+    #[test]
+    fn a_new_holder_replaces_or_removes_a_stale_note() {
+        let dir = temp_cache();
+        let path = dir
+            .path()
+            .join("scheduler/discovery")
+            .join(blake3::hash(b"unit").to_hex().as_str());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (tree, left) in [(Some("b"), Some("b")), (None, None)] {
+            fs::write(path.with_extension("note"), "stale").unwrap();
+            let flight = join_discovery_flight_of_tree(dir.path(), "unit", tree);
+            assert!(flight.lock.is_some(), "an unheld flight is taken");
+            assert_eq!(StoreLock::held_note(&path).as_deref(), left, "{tree:?}");
+        }
+    }
+
     #[test]
     fn discovery_flights_hold_until_publish_and_fail_open() {
         let dir = temp_cache();
         let path = dir.path().join("discovery/unit");
-        let (owner, waited) = acquire_discovery(&path, Duration::ZERO, Duration::ZERO).unwrap();
-        let owner = owner.unwrap();
+        let Discovery::Held(owner, waited) =
+            acquire_discovery(&path, None, Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap()
+        else {
+            panic!("an unheld flight is taken");
+        };
         assert!(!waited, "an unheld flight is taken without waiting");
-        let (lock, waited) =
-            acquire_discovery(&path, Duration::from_millis(20), Duration::from_millis(2)).unwrap();
-        assert!(lock.is_none());
-        assert!(waited, "a timed-out join waited");
+        assert!(
+            matches!(
+                acquire_discovery(
+                    &path,
+                    None,
+                    Duration::from_millis(20),
+                    Duration::ZERO,
+                    Duration::from_millis(2)
+                )
+                .unwrap(),
+                Discovery::Busy
+            ),
+            "a timed-out join finds the flight still held"
+        );
         let waiter_path = path.clone();
         let (notify, waiting) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             observe_next_discovery_wait_for_test(notify);
-            let (guard, waited) = acquire_discovery(
+            let Discovery::Held(_guard, waited) = acquire_discovery(
                 &waiter_path,
+                None,
                 Duration::from_secs(30),
+                Duration::ZERO,
                 Duration::from_millis(2),
             )
-            .unwrap();
-            assert!(guard.is_some());
+            .unwrap() else {
+                panic!("a join that outlives the holder takes the flight");
+            };
             assert!(waited, "a join that outlived the holder waited");
             assert_eq!(
                 fs::read(waiter_path.with_extension("published")).unwrap(),
@@ -4028,6 +4902,55 @@ mod tests {
         assert_eq!(test_need(6, 8), 6);
         assert_eq!(test_need(7, 8), 6);
         assert_eq!(test_need(1, 1), 0, "a pool of one has no test slots");
+    }
+
+    #[test]
+    fn test_excess_counts_the_slots_above_the_ceiling_the_idle_reserve_leaves() {
+        fn unprobed() -> u32 {
+            panic!("an open ceiling probes no reserve slot")
+        }
+        assert_eq!(test_excess(8, 8, unprobed), 0, "an open ceiling");
+        assert_eq!(
+            test_excess(8, 4, || 2),
+            2,
+            "4 above the ceiling, 2 of them idle reserve"
+        );
+        assert_eq!(test_excess(8, 4, || 0), 4, "compiles hold the reserve");
+        assert_eq!(test_excess(8, 2, || 2), 4, "the warning floor");
+        assert_eq!(
+            test_excess(8, 7, || 2),
+            0,
+            "the idle reserve covers the slot above"
+        );
+        assert_eq!(test_excess(4, 1, || 1), 2, "critical on a pool of 4");
+    }
+
+    #[test]
+    fn test_ask_adds_the_excess_within_the_test_slots() {
+        // A pool of 8 keeps 2 for compiles, leaving slots 2..8 for tests.
+        assert_eq!(test_ask(1, 8, 0), 1, "no excess asks for the want");
+        assert_eq!(test_ask(7, 8, 0), 6, "clamped to the test slots, as before");
+        assert_eq!(test_ask(1, 8, 2), 3, "the want and an excess of 2");
+        assert_eq!(test_ask(2, 8, 3), 5);
+        assert_eq!(test_ask(1, 8, 6), 6, "never more than the test slots");
+        assert_eq!(test_ask(1, 1, 0), 0, "a pool of one has no test slots");
+    }
+
+    #[test]
+    fn test_keep_hands_back_the_excess() {
+        assert_eq!(test_keep(1, 6, 0), 6, "no excess keeps every slot taken");
+        assert_eq!(test_keep(1, 6, 2), 4, "an excess of 2 is handed back");
+        assert_eq!(
+            test_keep(2, 4, 2),
+            2,
+            "a fixed want keeps exactly its slots"
+        );
+        assert_eq!(test_keep(3, 6, 4), 3, "never below the floor");
+        assert_eq!(
+            test_keep(1, 3, 5),
+            1,
+            "an excess above the slots taken keeps the floor"
+        );
     }
 
     #[test]
@@ -4505,6 +5428,34 @@ mod tests {
     }
 
     #[test]
+    fn a_free_pool_admits_on_the_first_scan_without_writing_its_slots() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 4);
+        reset_permit_scans();
+        let permit = scheduler.acquire_permit(2).unwrap();
+        assert_eq!(permit_scans(), 1, "a free pool admits on the first scan");
+        assert_eq!(
+            PERMIT_POLL_MAX.with(|max| max.get()),
+            Duration::ZERO,
+            "a free pool never sleeps or parks"
+        );
+        for (index, _) in &permit._slots {
+            let slot = scheduler.permit_path(*index);
+            // Writing the holder's pid truncates and rewrites the file, a
+            // filesystem transaction that costs more than the lock itself.
+            assert_eq!(
+                fs::metadata(&slot).unwrap().len(),
+                0,
+                "slot {index} was written"
+            );
+            assert!(
+                StoreLock::try_acquire(&slot).unwrap().is_none(),
+                "slot {index} is held"
+            );
+        }
+    }
+
+    #[test]
     fn a_free_pool_gives_a_heavy_compile_its_whole_weight_at_once() {
         let dir = temp_cache();
         let scheduler = budget_scheduler(dir.path(), 4);
@@ -4618,6 +5569,174 @@ mod tests {
     }
 
     #[test]
+    fn a_shrunk_lease_keeps_its_lowest_slots_and_lets_a_waiting_test_in() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let mut lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(lease.held(), 6, "slots 2..8");
+        assert_eq!(tests_held(&scheduler.root), 6);
+        let other = budget_scheduler(dir.path(), 8);
+        assert!(
+            other.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "every test slot is held"
+        );
+
+        assert_eq!(lease.shrink_to(6), 0, "already that small");
+        assert_eq!(lease.shrink_to(2), 4);
+        assert_eq!(lease.held(), 2);
+        assert_eq!(tests_held(&scheduler.root), 2, "markers go with slots");
+        assert_eq!(slot_is_held(&scheduler.permit_path(2)), Some(true));
+        assert_eq!(slot_is_held(&scheduler.permit_path(3)), Some(true));
+        assert_eq!(slot_is_held(&scheduler.permit_path(4)), Some(false));
+        assert_eq!(slot_is_held(&scheduler.permit_path(7)), Some(false));
+        assert_eq!(
+            lease.marker_path(),
+            tests_dir(&scheduler.root).join("2"),
+            "children keep the marker they were given"
+        );
+        let waiting = other.acquire_test_lease(TestWant::Fixed(4)).unwrap();
+        assert_eq!(waiting.held(), 4, "slots 4..8");
+
+        assert_eq!(lease.shrink_to(0), 1, "one slot stays");
+        assert_eq!(lease.held(), 1);
+        assert_eq!(slot_is_held(&scheduler.permit_path(2)), Some(true));
+        drop(lease);
+        drop(waiting);
+        assert_eq!(tests_held(&scheduler.root), 0);
+    }
+
+    #[test]
+    fn a_named_lease_tells_a_waiting_test_who_holds_the_slots() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let mut lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert!(test_holders(&scheduler.root).is_empty(), "not named yet");
+        lease.name_holder("target/debug/deps/hangs-0123456789abcdef\tx");
+        let holders = test_holders(&scheduler.root);
+        assert_eq!(holders.len(), 1);
+        assert_eq!(holders[0].pid, std::process::id());
+        assert_eq!(holders[0].slots, 6);
+        assert_eq!(
+            holders[0].what,
+            "target/debug/deps/hangs-0123456789abcdef x"
+        );
+        lease.shrink_to(1);
+        assert_eq!(
+            test_holders(&scheduler.root)[0].slots,
+            1,
+            "the record follows"
+        );
+        drop(lease);
+        assert!(
+            test_holders(&scheduler.root).is_empty(),
+            "gone with the lease"
+        );
+
+        // A record whose process is gone is removed.
+        let records = test_holders_dir(&scheduler.root);
+        fs::write(records.join("2147483646"), "3\t5\tgone").unwrap();
+        fs::write(records.join("garbage"), "x").unwrap();
+        assert!(test_holders(&scheduler.root).is_empty());
+        assert!(!records.join("2147483646").exists());
+    }
+
+    #[test]
+    fn a_test_holder_record_round_trips() {
+        let (_, holder) = parse_test_holder("17-99", "3\t1000\tbin\twith tab").unwrap();
+        assert_eq!(
+            holder,
+            TestHolder {
+                pid: 17,
+                slots: 3,
+                since: 1000,
+                what: "bin\twith tab".into(),
+            }
+        );
+        assert_eq!(parse_test_holder("17", "1\t2\tx").unwrap().1.pid, 17);
+        assert!(parse_test_holder("x", "1\t2\tx").is_none());
+        assert!(parse_test_holder("17-x", "1\t2\tx").is_none());
+        assert!(parse_test_holder("17", "1\t2").is_none());
+        assert!(parse_test_holder("17", "x\t2\ty").is_none());
+        assert!(parse_test_holder("17", "1\tx\ty").is_none());
+    }
+
+    #[test]
+    fn only_a_waiting_test_reports_current_holders_once_at_ten_seconds() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let mut lease = scheduler.acquire_test_lease(TestWant::Fixed(2)).unwrap();
+        lease.name_holder("heavy");
+        let _compile = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+
+        let mut noticed = false;
+        let threshold = Duration::from_secs(10);
+        assert_eq!(
+            scheduler.test_wait_notice(queue::Kind::Compile, threshold, 3, &mut noticed),
+            None
+        );
+        assert_eq!(
+            scheduler.test_wait_notice(
+                queue::Kind::Test,
+                Duration::from_millis(9999),
+                3,
+                &mut noticed
+            ),
+            None
+        );
+        let notice = scheduler
+            .test_wait_notice(queue::Kind::Test, threshold, 3, &mut noticed)
+            .unwrap();
+        assert!(
+            notice.starts_with("waited 10s for 3 test slots; tests hold them: heavy (pid "),
+            "{notice}"
+        );
+        assert!(notice.contains(", 2 slots, running "), "{notice}");
+        assert!(notice.ends_with("; compiles hold 1"), "{notice}");
+        assert_eq!(
+            scheduler.test_wait_notice(queue::Kind::Test, Duration::from_secs(11), 3, &mut noticed),
+            None
+        );
+    }
+
+    #[test]
+    fn the_wait_notice_names_each_holder_and_its_age() {
+        let holder = |pid, slots, since, what: &str| TestHolder {
+            pid,
+            slots,
+            since,
+            what: what.into(),
+        };
+        assert_eq!(
+            test_wait_notice(
+                Duration::from_secs(10),
+                1,
+                &[holder(6322, 27, 1_000, "tether_host")],
+                3,
+                1_000 + 6 * 3600 + 44 * 60,
+            ),
+            "waited 10s for 1 test slot; tests hold them: tether_host (pid 6322, 27 slots, \
+             running 6h44m); compiles hold 3"
+        );
+        assert_eq!(
+            test_wait_notice(
+                Duration::from_secs(75),
+                2,
+                &[holder(1, 1, 50, "a"), holder(2, 2, 40, "b")],
+                0,
+                100,
+            ),
+            "waited 1m15s for 2 test slots; tests hold them: a (pid 1, 1 slot, running 50s), \
+             b (pid 2, 2 slots, running 1m00s); compiles hold 0"
+        );
+        assert_eq!(
+            test_wait_notice(Duration::from_secs(10), 1, &[], 7, 0),
+            "waited 10s for 1 test slot; no test names itself; compiles hold 7"
+        );
+    }
+
+    #[test]
     fn elastic_leases_take_every_free_test_slot() {
         let dir = temp_cache();
         let scheduler = budget_scheduler(dir.path(), 8);
@@ -4642,6 +5761,334 @@ mod tests {
         assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("2"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ending_a_test_lease_wakes_waiters() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 4);
+        let lease = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        drop(lease);
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen.wrapping_add(1),
+            "dropping the lease must publish a wake"
+        );
+    }
+
+    #[test]
+    fn test_leases_ignore_the_ceiling_unless_the_experiment_is_on() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        let record = scheduler.root.join("pressure");
+        fs::write(&record, format!("1 {now} -")).unwrap();
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            6,
+            "off by default: every free test slot, as before"
+        );
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            format!("1 {now} -"),
+            "and no reading is taken"
+        );
+        drop(lease);
+        {
+            let _tests = pressure::TestPressureScope::enter(true);
+            let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+            assert_eq!(lease.held(), 1, "on: within the stored ceiling of 1");
+        }
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(lease.held(), 6, "leaving the scope turns it off again");
+    }
+
+    #[test]
+    fn a_test_lease_under_a_lowered_ceiling_keeps_within_it() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            4,
+            "the halved ceiling of 4, with the reserve idle"
+        );
+        assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("2"));
+        assert_eq!(permits_in_use(dir.path()), Some(4));
+        assert_eq!(tests_held(&scheduler.root), 4, "a marker per kept slot");
+        drop(lease);
+        let _compile = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            3,
+            "a compile in the reserve leaves 3 within the ceiling"
+        );
+        assert_eq!(permits_in_use(dir.path()), Some(4));
+    }
+
+    #[test]
+    fn a_fixed_test_lease_waits_until_it_fits_under_the_ceiling() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let busy: Vec<_> = (2..6)
+            .map(|index| {
+                StoreLock::try_acquire(&scheduler.permit_path(index))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let open = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        assert_eq!(
+            open.held(),
+            1,
+            "an open ceiling admits it beside the busy slots"
+        );
+        drop(open);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let started = std::time::Instant::now();
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "4 slots held already fill a ceiling of 4"
+        );
+        assert!(started.elapsed() >= BUDGET, "it waited the whole budget");
+        drop(busy);
+        let lease = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        assert_eq!(lease.held(), 1, "a fixed want keeps exactly its slots");
+        assert_eq!(permits_in_use(dir.path()), Some(1));
+    }
+
+    #[test]
+    fn at_the_warning_floor_tests_share_the_ceiling_with_the_idle_reserve() {
+        // Pool 8 keeps 2 for compiles; a persisting warning stops at that reserve.
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("pressure"), format!("2 {now} -")).unwrap();
+        let _warning = PinnedPressure::new(Level::Warning);
+        // Shaped like nextest's process-per-test leases.
+        let first = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        let second = scheduler
+            .acquire_test_lease(TestWant::Fixed(1))
+            .expect("the idle reserve leaves room for two");
+        assert_eq!((first.held(), second.held()), (1, 1));
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "a third would pass the ceiling of 2: it waits its budget, then runs without a lease"
+        );
+        drop(first);
+        drop(second);
+        let _compile = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+        let only = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        assert_eq!(only.held(), 1);
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "a compile in the reserve leaves room for one"
+        );
+    }
+
+    #[test]
+    fn under_critical_pressure_a_test_runs_with_its_floor() {
+        // Pool 4: slot 0 is the compile reserve, slots 1..4 are test slots.
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 4);
+        let _critical = PinnedPressure::new(Level::Critical);
+        let heavy = scheduler.acquire_test_lease(TestWant::Fixed(2)).unwrap();
+        assert_eq!(
+            heavy.held(),
+            2,
+            "a floor above the ceiling of 1 keeps its floor"
+        );
+        drop(heavy);
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            1,
+            "every test slot was free; a ceiling of 1 leaves the floor"
+        );
+        assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("1"));
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "a second test would pass the ceiling of 1"
+        );
+        // The compile parks before its waited rescan, so it gets the 5 s wait.
+        let compiles = test_scheduler(dir.path(), 4);
+        let _critical_again = PinnedPressure::new(Level::Critical);
+        let permit = compiles
+            .acquire_permit(1)
+            .expect("a compile still fits beside the test");
+        assert_eq!(permit._slots[0].0, 0, "the compile reserve");
+    }
+
+    #[test]
+    fn an_unknown_reading_keeps_test_leases_within_a_stored_ceiling() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("pressure"), format!("4 {now} -")).unwrap();
+        let _unknown = PinnedPressure::new(Level::Unknown);
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            4,
+            "6 taken, 2 handed back to keep within a stored ceiling of 4"
+        );
+    }
+
+    #[test]
+    fn a_test_lease_ignores_the_ceiling_with_the_check_off() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        let record = scheduler.root.join("pressure");
+        fs::write(&record, format!("1 {now} -")).unwrap();
+        {
+            let _off = pressure::InvocationPressureScope::enter(false);
+            let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+            assert_eq!(lease.held(), 6, "the check is off: every free test slot");
+            assert_eq!(
+                fs::read_to_string(&record).unwrap(),
+                format!("1 {now} -"),
+                "a switched-off lease stores nothing"
+            );
+        }
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            1,
+            "a calm reading does not raise a stored ceiling of 1 at once"
+        );
+    }
+
+    #[test]
+    fn a_test_started_while_the_ceiling_recovers_keeps_its_narrowed_width() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let record = scheduler.root.join("pressure");
+        // Lowered long ago, and no wrapper has read calm since.
+        fs::write(&record, "1 0 -").unwrap();
+        let stale = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            stale.held(),
+            1,
+            "the first calm reading only starts the calm run"
+        );
+        drop(stale);
+        let since = queue::millis(SystemTime::now()) - 10_000;
+        fs::write(&record, format!("1 0 {since}")).unwrap();
+        let grown = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            grown.held(),
+            3,
+            "one calm period grew the ceiling by the reserve, to 3"
+        );
+    }
+
+    #[test]
+    fn an_unlimited_test_wait_under_pressure_can_be_cancelled() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let _critical = PinnedPressure::new(Level::Critical);
+        let scheduler =
+            Scheduler::open_with(dir.path(), 4, Duration::MAX, Duration::from_millis(5)).unwrap();
+        // Two free test slots would suffice without the pressure ceiling.
+        let _busy = StoreLock::try_acquire(&scheduler.permit_path(1))
+            .unwrap()
+            .unwrap();
+        let token = crate::invocation::process::Cancellation::default();
+        let _scope = crate::invocation::process::CancellationScope::enter(Some(token.clone()));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let start = std::time::Instant::now();
+                let waiting = loop {
+                    if !queued(dir.path()).is_empty() {
+                        break true;
+                    }
+                    if start.elapsed() >= Duration::from_secs(5) {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                token.cancel();
+                assert!(waiting, "expected a queued test lease under pressure");
+            });
+            assert!(scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none());
+        });
+        assert!(queued(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_test_lease_sees_the_ceiling_rise() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = test_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("pressure"), format!("1 {now} -")).unwrap();
+        let _busy = StoreLock::try_acquire(&scheduler.permit_path(3))
+            .unwrap()
+            .unwrap();
+        let cache = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            // The experiment is per thread, as the pressure pin is.
+            let _tests = pressure::TestPressureScope::enter(true);
+            test_scheduler(&cache, 8)
+                .acquire_test_lease(TestWant::Fixed(1))
+                .map(|lease| lease.held())
+        });
+        // The waiter stores its calm reading before it queues, so the write
+        // below is not overwritten.
+        wait_until("the lease to queue", || !queued(dir.path()).is_empty());
+        assert_eq!(
+            queued(dir.path())[0].need,
+            6,
+            "the ticket asks for the want and the excess of 5, as a compile's asks for the slots above the ceiling"
+        );
+        fs::write(scheduler.root.join("pressure"), "8 0 -").unwrap();
+        assert_eq!(
+            waiter.join().unwrap(),
+            Some(1),
+            "the next scan reads the open ceiling"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handing_back_test_slots_above_the_ceiling_wakes_waiters() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = test_scheduler(dir.path(), 8);
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        let open = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen,
+            "nothing was handed back"
+        );
+        drop(open);
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let narrowed = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(narrowed.held(), 4);
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen.wrapping_add(1),
+            "the two slots of excess were released"
+        );
+    }
+
     #[test]
     fn a_marker_that_stays_busy_releases_the_slots() {
         let dir = temp_cache();
@@ -4649,10 +6096,75 @@ mod tests {
         let stuck = StoreLock::try_acquire(&tests_dir(&scheduler.root).join("1"))
             .unwrap()
             .unwrap();
-        assert!(scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none());
+        assert!(bounded_test_wait(|| scheduler.acquire_test_lease(TestWant::Fixed(1))).is_none());
         assert_eq!(permits_in_use(dir.path()), Some(0), "the slot was released");
         drop(stuck);
         assert!(scheduler.acquire_test_lease(TestWant::Fixed(1)).is_some());
+    }
+
+    #[test]
+    fn marker_wait_is_capped_by_the_lease_wait_and_unbounded_without_one() {
+        assert_eq!(
+            marker_wait(Duration::from_secs(1800)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            marker_wait(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(marker_wait(Duration::MAX), Duration::MAX);
+    }
+
+    #[test]
+    fn an_unlimited_lease_retries_a_busy_marker() {
+        let dir = temp_cache();
+        // The pin is per thread; it keeps lease size independent of host pressure.
+        pressure::force(Some(Level::Calm));
+        let scheduler =
+            Scheduler::open_with(dir.path(), 4, Duration::MAX, Duration::from_millis(5)).unwrap();
+        let stuck = StoreLock::try_acquire(&tests_dir(&scheduler.root).join("1"))
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            drop(stuck);
+        });
+        let lease = bounded_wait(Duration::from_secs(5), || {
+            scheduler.acquire_test_lease(TestWant::Fixed(1))
+        });
+        release.join().unwrap();
+        let lease = lease.expect("the marker is retried");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "it waited past the marker wait"
+        );
+        assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("1"));
+    }
+
+    #[test]
+    fn an_unlimited_test_lease_waits_past_a_finite_budget() {
+        let dir = temp_cache();
+        let holder = budget_scheduler(dir.path(), 4)
+            .acquire_test_lease(TestWant::Fixed(3))
+            .unwrap();
+        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), Some(BUDGET)).is_none());
+        let started = Instant::now();
+        let (granted, waited) = std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                // The pin is per thread; it keeps lease size independent of host pressure.
+                pressure::force(Some(Level::Calm));
+                let lease = bounded_test_wait(|| {
+                    acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), None)
+                });
+                (lease.is_some(), started.elapsed())
+            });
+            std::thread::sleep(2 * BUDGET);
+            drop(holder);
+            waiter.join().unwrap()
+        });
+        assert!(granted);
+        assert!(waited >= 2 * BUDGET);
     }
 
     #[test]
@@ -4679,11 +6191,11 @@ mod tests {
     fn acquire_test_lease_fails_open_and_uses_the_given_pool() {
         let dir = temp_cache();
         fs::write(dir.path().join("scheduler"), b"not a directory").unwrap();
-        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), BUDGET).is_none());
+        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), Some(BUDGET)).is_none());
 
         // A fixed pool, so this holds on a one-CPU host too.
         let dir = temp_cache();
-        let lease = acquire_test_lease(dir.path(), 4, TestWant::Elastic(1), BUDGET)
+        let lease = acquire_test_lease(dir.path(), 4, TestWant::Elastic(1), Some(BUDGET))
             .expect("a pool of 4 has three test slots");
         assert_eq!(lease.held(), 3);
         assert!(lease.marker_path().is_absolute());
@@ -4905,6 +6417,112 @@ mod tests {
     }
 
     #[test]
+    fn a_foreground_compile_that_has_waited_can_pass_background_work_during_recovery() {
+        let cache = temp_cache();
+        let scheduler = test_scheduler(cache.path(), 4);
+        let _enabled = pressure::InvocationPressureScope::enter(true);
+        let _priority = InvocationPriorityScope::enter(Some(Priority::Foreground));
+        let _pressure = PinnedPressure::new(Level::Critical);
+        let request = Request::new(queue::Kind::Compile, false);
+        let held = scheduler.take_free_slots(0..4);
+        // The regular rank already includes a ten-second foreground head start.
+        let blocking = hold_ticket(
+            cache.path(),
+            request.rank - 3_000,
+            queue::Kind::Compile,
+            4,
+            SystemTime::now(),
+        );
+        let mut ticket = None;
+        let scan = |ticket: &mut Option<queue::Ticket>| {
+            let need = scheduler.observed_need(&request, 1, ticket.is_some(), 0);
+            scheduler
+                .admit(&request, need, ticket, Duration::from_secs(1))
+                .unwrap()
+        };
+        assert!(matches!(scan(&mut ticket), Collect::Busy(_)));
+        let initial = ticket.as_ref().unwrap().entry().clone();
+        queue::record_pass(&scheduler.root, &initial).unwrap();
+        pressure::force(Some(Level::Calm));
+        assert!(matches!(scan(&mut ticket), Collect::Busy(_)));
+        assert!(!request.can_advance(Duration::from_millis(1_999)));
+        assert!(request.can_advance(Duration::from_secs(2)));
+        assert_eq!(ticket.as_ref().unwrap().entry().rank, initial.rank);
+
+        request
+            .queued_at
+            .set(Some(Instant::now() - Duration::from_secs(4)));
+        assert!(
+            matches!(scan(&mut ticket), Collect::Busy(_)),
+            "all slots are still held"
+        );
+        let promoted = ticket.as_ref().unwrap().entry().clone();
+        assert_eq!(promoted.rank, initial.rank - 10_000);
+        assert_eq!(promoted.id, initial.id);
+        assert_eq!(queue::passes(&scheduler.root, &promoted), 1);
+        assert_eq!(queued(cache.path())[0], promoted);
+
+        for level in [Level::Unknown, Level::Warning, Level::Critical] {
+            pressure::force(Some(level));
+            assert!(matches!(scan(&mut ticket), Collect::Busy(_)));
+            assert_eq!(ticket.as_ref().unwrap().entry().rank, initial.rank);
+        }
+        pressure::force(Some(Level::Calm));
+        {
+            let _off = pressure::InvocationPressureScope::enter(false);
+            assert!(matches!(scan(&mut ticket), Collect::Busy(_)));
+            assert_eq!(ticket.as_ref().unwrap().entry().rank, initial.rank);
+        }
+        drop(held);
+        assert!(
+            matches!(scan(&mut ticket), Collect::Ready(_)),
+            "foreground goes first when slots are released"
+        );
+        assert_eq!(queued(cache.path()), [blocking.entry().clone()]);
+    }
+
+    #[test]
+    fn a_refresh_keeps_other_waiters_ahead_of_the_request() {
+        let cache = temp_cache();
+        let scheduler = test_scheduler(cache.path(), 2);
+        let mut held = scheduler.take_free_slots(0..2);
+        let ahead = hold_ticket(cache.path(), 0, queue::Kind::Compile, 1, SystemTime::now());
+        let request = Request::new(queue::Kind::Compile, false);
+        let mut ticket = None;
+        let scan = |need, ticket: &mut Option<queue::Ticket>| {
+            scheduler
+                .admit(&request, need, ticket, Duration::from_secs(1))
+                .unwrap()
+        };
+
+        assert!(matches!(scan(2, &mut ticket), Collect::Busy(_)));
+        // Only one slot is free, and the older request can take it.
+        drop(held.pop().unwrap());
+        assert!(matches!(scan(1, &mut ticket), Collect::Busy(_)));
+        drop(ahead);
+        assert!(matches!(scan(1, &mut ticket), Collect::Ready(_)));
+    }
+
+    #[test]
+    fn an_aged_background_compile_or_a_full_pool_uses_the_ordinary_rank() {
+        let cache = temp_cache();
+        let scheduler = test_scheduler(cache.path(), 4);
+        let _enabled = pressure::InvocationPressureScope::enter(true);
+        let _pressure = PinnedPressure::new(Level::Calm);
+        let _priority = InvocationPriorityScope::enter(Some(Priority::Foreground));
+        let foreground = Request::new(queue::Kind::Compile, false);
+        scheduler.observed_need(&foreground, 1, true, 0);
+        assert!(!foreground.can_advance(Duration::from_secs(4)));
+        let _priority = InvocationPriorityScope::enter(Some(Priority::Background));
+        let background = Request::new(queue::Kind::Compile, false);
+        pressure::force(Some(Level::Critical));
+        scheduler.observed_need(&background, 1, true, 0);
+        pressure::force(Some(Level::Calm));
+        scheduler.observed_need(&background, 1, true, 0);
+        assert!(!background.can_advance(Duration::from_secs(4)));
+    }
+
+    #[test]
     fn a_foreground_request_goes_before_earlier_background_ones() {
         let dir = temp_cache();
         let cache = dir.path();
@@ -5000,6 +6618,154 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture: the parent an orphaned waiter loses"]
+    fn orphaning_parent_fixture() {
+        let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        spawn_fixture(&root, "scheduler::tests::orphaned_waiter_child_fixture")
+            .wait()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture for the orphaned waiter tests"]
+    fn orphaned_waiter_child_fixture() {
+        use crate::invocation::process::CommandExt;
+        let cache = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        crate::invocation::process::watch_parent();
+        pressure::force(Some(Level::Calm));
+        let scheduler = Scheduler::open_with(
+            &cache,
+            1,
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        let refused = || {
+            Command::new("sh")
+                .args(["-c", ":"])
+                .invocation_spawn()
+                .err()
+                .map(|error| error.kind())
+        };
+        let line = match std::env::var("KACHE_TEST_ORPHAN_WAIT").unwrap().as_str() {
+            "permit" => {
+                fs::write(cache.join("orphan-ready"), b"ready").unwrap();
+                let permit = scheduler.acquire_permit(1);
+                format!("admitted={} spawn={:?}", permit.is_some(), refused())
+            }
+            "flight" => {
+                fs::write(cache.join("orphan-ready"), b"ready").unwrap();
+                let begin = scheduler.begin_miss(
+                    &FlightIdentity::cc("orphan").with_key("key"),
+                    "orphan",
+                    false,
+                    None,
+                );
+                format!(
+                    "recheck={} permit={} spawn={:?}",
+                    matches!(begin, BeginMiss::Recheck),
+                    matches!(&begin, BeginMiss::Compile(guard) if guard._permit.is_some()),
+                    refused()
+                )
+            }
+            other => panic!("unknown KACHE_TEST_ORPHAN_WAIT {other}"),
+        };
+        fs::write(cache.join("orphan-result.tmp"), line).unwrap();
+        fs::rename(cache.join("orphan-result.tmp"), cache.join("orphan-result")).unwrap();
+    }
+
+    /// Runs a waiter whose parent this test kills once `ready`; returns its result line.
+    #[cfg(unix)]
+    fn orphan_waiter(cache: &Path, mode: &str, mut ready: impl FnMut() -> bool) -> String {
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scheduler::tests::orphaning_parent_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("KACHE_TEST_SCHEDULER_ROOT", cache)
+            .env("KACHE_TEST_ORPHAN_WAIT", mode)
+            // Null stdio keeps the nested test binaries' harness output out of
+            // this run; the waiter inherits it through the parent.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let fail = |parent: &mut std::process::Child, message: &str| -> ! {
+            let _ = parent.kill();
+            let _ = parent.wait();
+            // The waiter has its own timeout. A recorded PID may already
+            // belong to a different process by the time cleanup runs.
+            panic!("{message}");
+        };
+        // Two debug test-binary launches can take seconds (see wait_ready).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            if parent.try_wait().unwrap().is_some() {
+                fail(&mut parent, "the orphaning parent exited early");
+            }
+            if std::time::Instant::now() >= deadline {
+                fail(&mut parent, "the waiter never became ready");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if parent.try_wait().unwrap().is_some() {
+            fail(&mut parent, "the orphaning parent exited early");
+        }
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let result = cache.join("orphan-result");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !result.exists() {
+            if std::time::Instant::now() >= deadline {
+                fail(&mut parent, "the orphaned waiter kept waiting");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::read_to_string(result).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_whose_parent_dies_leaves_the_queue_and_runs_nothing() {
+        let dir = temp_cache();
+        let cache = dir.path();
+        let holder = test_scheduler(cache, 1).acquire_permit(1).unwrap();
+        let result = orphan_waiter(cache, "permit", || queued(cache).len() == 1);
+        assert_eq!(result, "admitted=false spawn=Some(Interrupted)");
+        assert!(
+            queued(cache).is_empty(),
+            "the waiter removed its own ticket"
+        );
+        assert_eq!(
+            fs::read_dir(scheduler_root(cache).join("waiters"))
+                .unwrap()
+                .count(),
+            0
+        );
+        drop(holder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flight_waiter_whose_parent_dies_stops_without_compiling() {
+        let dir = temp_cache();
+        let cache = dir.path();
+        let scheduler = test_scheduler(cache, 1);
+        let identity = FlightIdentity::cc("orphan").with_key("key");
+        let flight = StoreLock::try_acquire(&scheduler.flight_path(&identity))
+            .unwrap()
+            .unwrap();
+        let result = orphan_waiter(cache, "flight", || cache.join("orphan-ready").exists());
+        assert_eq!(result, "recheck=false permit=false spawn=Some(Interrupted)");
+        assert!(queued(cache).is_empty());
+        drop(flight);
+    }
+
     /// A ticket held by this thread, as a waiter that last looked at `seen`.
     fn hold_ticket(
         cache: &Path,
@@ -5010,7 +6776,7 @@ mod tests {
     ) -> queue::Ticket {
         queue::Ticket::create(
             &scheduler_root(cache),
-            queue::Entry::new(rank, kind, need),
+            queue::Entry::new(rank, kind, need, Priority::Background),
             seen,
         )
         .unwrap()

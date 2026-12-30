@@ -1,5 +1,4 @@
 use super::*;
-use chrono::Utc;
 
 #[test]
 fn reports_distinguish_fixed_prediction_bugs_and_keep_raw_details() {
@@ -22,7 +21,10 @@ fn reports_distinguish_fixed_prediction_bugs_and_keep_raw_details() {
     assert!(bypass_reason_words(&bypass.reasons[0]).contains("fixed in Kache 2.0.0-rc.3"));
     assert_eq!(
         bypass_reason_words(&bypass.reasons[1]),
-        old.passthrough_reason
+        format!(
+            "refused: {}",
+            old.passthrough_reason.split_once('|').unwrap().1
+        )
     );
     let mut lines = Vec::new();
     push_bypass_tables(&mut lines, &bypass);
@@ -71,10 +73,10 @@ fn fixed_prediction_variants_use_one_top_reason_slot() {
     assert_eq!(bypass.reasons[1].reason, "unsupported|real compile problem");
 }
 
-fn write_gc_stats(dir: &std::path::Path, last_run: chrono::DateTime<Utc>) {
+fn write_gc_stats(dir: &std::path::Path, last_run: jiff::Timestamp) {
     let persisted = format!(
         r#"{{"last_run":"{}","entries_evicted":3,"bytes_freed":4096,"blobs_removed":5,"duration_ms":12}}"#,
-        last_run.to_rfc3339()
+        kache_protocol::time::rfc3339(last_run)
     );
     std::fs::write(dir.join("gc_stats.json"), persisted).unwrap();
 }
@@ -89,7 +91,10 @@ fn a_blaze_command_is_separate_from_uncached_compiler_invocations() {
     workspace.elapsed_ms = 20;
     assert!(!ran_compiler_uncached(&command));
     assert!(ran_compiler_uncached(&workspace));
-    assert_eq!(uncached_compile_totals(&[command, workspace]), (1, 0, 20));
+    let bypass = uncached_compile_totals(&[command, workspace]);
+    assert_eq!(bypass.uncached_compiles, 1);
+    assert_eq!(bypass.edit_rebuilds, 0);
+    assert_eq!(bypass.uncached_compile_time_ms, 20);
 }
 
 /// A run at exactly the cutoff is inside the window: the comparison is
@@ -98,27 +103,25 @@ fn a_blaze_command_is_separate_from_uncached_compiler_invocations() {
 #[test]
 fn load_gc_summary_includes_a_run_exactly_at_the_cutoff() {
     let dir = tempfile::tempdir().unwrap();
-    let last_run = Utc::now() - chrono::Duration::hours(3);
+    let last_run = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3);
     write_gc_stats(dir.path(), last_run);
     // The fixture writes an RFC 3339 string, so compare against the value
     // that string parses back to rather than the original instant.
     let persisted: GcStatsPersisted =
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("gc_stats.json")).unwrap())
             .unwrap();
-    let written = chrono::DateTime::parse_from_rfc3339(&persisted.last_run)
-        .unwrap()
-        .with_timezone(&Utc);
+    let written = kache_protocol::time::parse_rfc3339(&persisted.last_run).unwrap();
 
     assert!(
         load_gc_summary(dir.path(), written).is_some(),
         "a run at the cutoff is within the window"
     );
     assert!(
-        load_gc_summary(dir.path(), written - chrono::Duration::seconds(1)).is_some(),
+        load_gc_summary(dir.path(), written - jiff::SignedDuration::from_secs(1)).is_some(),
         "a run after the cutoff is within the window"
     );
     assert!(
-        load_gc_summary(dir.path(), written + chrono::Duration::seconds(1)).is_none(),
+        load_gc_summary(dir.path(), written + jiff::SignedDuration::from_secs(1)).is_none(),
         "a run before the cutoff is outside it"
     );
 }
@@ -126,9 +129,15 @@ fn load_gc_summary_includes_a_run_exactly_at_the_cutoff() {
 #[test]
 fn load_gc_summary_returns_recent_run_within_window() {
     let dir = tempfile::tempdir().unwrap();
-    write_gc_stats(dir.path(), Utc::now() - chrono::Duration::hours(1));
-    let gc = load_gc_summary(dir.path(), SinceWindow::DEFAULT.cutoff(Utc::now()))
-        .expect("recent gc run is within the 24h window");
+    write_gc_stats(
+        dir.path(),
+        jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1),
+    );
+    let gc = load_gc_summary(
+        dir.path(),
+        SinceWindow::DEFAULT.cutoff(jiff::Timestamp::now()),
+    )
+    .expect("recent gc run is within the 24h window");
     assert_eq!(gc.entries_evicted, 3);
     assert_eq!(gc.bytes_freed, 4096);
     assert_eq!(gc.blobs_removed, 5);
@@ -137,9 +146,16 @@ fn load_gc_summary_returns_recent_run_within_window() {
 #[test]
 fn load_gc_summary_drops_run_older_than_window() {
     let dir = tempfile::tempdir().unwrap();
-    write_gc_stats(dir.path(), Utc::now() - chrono::Duration::hours(48));
+    write_gc_stats(
+        dir.path(),
+        jiff::Timestamp::now() - jiff::SignedDuration::from_hours(48),
+    );
     assert!(
-        load_gc_summary(dir.path(), SinceWindow::DEFAULT.cutoff(Utc::now())).is_none(),
+        load_gc_summary(
+            dir.path(),
+            SinceWindow::DEFAULT.cutoff(jiff::Timestamp::now())
+        )
+        .is_none(),
         "a run 48h ago must fall outside the 24h window"
     );
 }
@@ -147,14 +163,26 @@ fn load_gc_summary_drops_run_older_than_window() {
 #[test]
 fn load_gc_summary_absent_when_no_stats_file() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(load_gc_summary(dir.path(), SinceWindow::DEFAULT.cutoff(Utc::now())).is_none());
+    assert!(
+        load_gc_summary(
+            dir.path(),
+            SinceWindow::DEFAULT.cutoff(jiff::Timestamp::now())
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn load_gc_summary_absent_on_malformed_stats_file() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("gc_stats.json"), b"not json").unwrap();
-    assert!(load_gc_summary(dir.path(), SinceWindow::DEFAULT.cutoff(Utc::now())).is_none());
+    assert!(
+        load_gc_summary(
+            dir.path(),
+            SinceWindow::DEFAULT.cutoff(jiff::Timestamp::now())
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -167,9 +195,7 @@ fn load_gc_summary_all_sums_unique_stores_and_selects_latest_instant() {
         max_size: Some(1000),
     };
     config.volume_stores = vec![shard.clone(), shard.clone()];
-    let cutoff = DateTime::parse_from_rfc3339("2026-09-28T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let cutoff = kache_protocol::time::parse_rfc3339("2026-09-28T00:00:00Z").unwrap();
     assert!(load_gc_summary_all(&config, cutoff).is_none());
     for (path, time, n) in [
         (&config.cache_dir, "2026-09-28T10:00:00+02:00", 2),
@@ -263,7 +289,7 @@ fn gc_runs_history_is_appended_only_with_record_sessions() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(records.len(), 2, "{log}");
-    assert!(chrono::DateTime::parse_from_rfc3339(&records[0].ts).is_ok());
+    assert!(kache_protocol::time::parse_rfc3339(&records[0].ts).is_some());
     assert_eq!(
         records[0],
         GcRunRecord {
@@ -473,8 +499,11 @@ fn gc_stats_with_totals_from_an_earlier_version_still_parses() {
 
     let raw = std::fs::read_to_string(dir.path().join(GC_STATS_FILE)).unwrap();
     assert!(!raw.contains("totals"), "{raw}");
-    let gc = load_gc_summary(dir.path(), SinceWindow::DEFAULT.cutoff(Utc::now()))
-        .expect("the recorded run is inside the window");
+    let gc = load_gc_summary(
+        dir.path(),
+        SinceWindow::DEFAULT.cutoff(jiff::Timestamp::now()),
+    )
+    .expect("the recorded run is inside the window");
     assert_eq!(gc.entries_evicted, 5);
 }
 
@@ -487,8 +516,9 @@ fn test_event(
     cache_key: &str,
 ) -> BuildEvent {
     BuildEvent {
-        ts: Utc::now(),
+        ts: jiff::Timestamp::now(),
         session_id: String::new(),
+        cargo_command: None,
         demands: Vec::new(),
         rebuilt_package: None,
         rebuilt_fingerprint: None,
@@ -541,6 +571,15 @@ fn test_event(
         skip_reason: String::new(),
         store_error: String::new(),
         store_handed_off: false,
+        store_prepare_ms: 0,
+        debug_bundle_ms: 0,
+        store_stage_ms: 0,
+        store_hash_ms: 0,
+        store_publish_ms: 0,
+        store_index_ms: 0,
+        store_lock_wait_ms: 0,
+        store_durability_ms: 0,
+        post_store_ms: 0,
         incremental_seed: String::new(),
         incremental_seed_attempt: String::new(),
         daemon_store_ms: 0,
@@ -553,8 +592,10 @@ fn test_event(
         key_diff: Vec::new(),
         key_externs: Default::default(),
         key_env_deps: None,
+        path_tainted_fields: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
+        unit_metadata: String::new(),
         extern_units: Default::default(),
         miss_reason: crate::events::MissReason::None,
         object_output: String::new(),
@@ -602,7 +643,7 @@ fn test_transfer(
         blobs_skipped: 0,
         blobs_total: 2,
         ok,
-        timestamp: Utc::now().timestamp() as u64,
+        timestamp: jiff::Timestamp::now().as_second() as u64,
     }
 }
 
@@ -674,17 +715,26 @@ fn write_test_events(dir: &std::path::Path) -> Config {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -696,6 +746,7 @@ fn write_test_events(dir: &std::path::Path) -> Config {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -706,6 +757,7 @@ fn write_test_events(dir: &std::path::Path) -> Config {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -715,6 +767,7 @@ fn write_test_events(dir: &std::path::Path) -> Config {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -848,6 +901,76 @@ fn write_test_events(dir: &std::path::Path) -> Config {
     config
 }
 
+/// A compile that looked its key up, missed and ran, and whose store kache
+/// then declined, missed the cache like any other: both hit rates count it.
+/// A skip without a key never looked anything up and stays out.
+#[test]
+fn a_declined_store_counts_against_both_hit_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let before = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+
+    let mut declined = test_event("gen", EventResult::Skipped, 51_000, 50_000, 0, "aaa111");
+    declined.skip_reason = "`libgen.rlib` names this checkout's directory".to_string();
+    events::log_event(&config.event_log_path(), &declined).unwrap();
+    let mut keyless = test_event("probe", EventResult::Skipped, 9_000, 8_000, 0, "");
+    keyless.skip_reason = "missing-dep-info".to_string();
+    events::log_event(&config.event_log_path(), &keyless).unwrap();
+    let after = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+
+    let (b, a) = (&before.summary, &after.summary);
+    assert_eq!(a.total_crates, b.total_crates + 1);
+    let hits = a.total_hits() as f64;
+    let expected = (hits / a.total_crates as f64 * 1000.0).round() / 10.0;
+    assert_eq!(a.hit_rate_pct, expected);
+    let saved = a.time_saved_ms as f64;
+    assert_eq!(a.misses, b.misses + 1);
+    assert_eq!(
+        after.timing.miss_compile_time_ms,
+        before.timing.miss_compile_time_ms + 50_000
+    );
+    assert_eq!(after.bypass.declined_stores, 1);
+    assert_eq!(after.bypass.declined_store_elapsed_ms, 51_000);
+    assert_eq!(compiled_note(a, &after.bypass), "4 compiled, 2 not cached");
+    assert_eq!(
+        compiles_timing_row(a, &after.timing, &after.bypass),
+        timing_row("Compiles", 73_000, 18_250.0, "per crate")
+    );
+    assert!(format_text(&after).contains("3 of 6 crates from cache, 4 compiled, 2 not cached"));
+    assert_eq!(
+        after
+            .all_events
+            .iter()
+            .filter(|row| row.crate_name == "gen")
+            .count(),
+        1
+    );
+    assert!(after.all_events.iter().all(|row| row.crate_name != "probe"));
+    assert_eq!(
+        after.timeline.compiled_count,
+        before.timeline.compiled_count + 1
+    );
+    assert!(after.top_misses.iter().any(|row| row.crate_name == "gen"));
+    let es =
+        crate::cli::snapshot_from_direct_reads(&config, false, "size", SinceWindow::DEFAULT, false)
+            .event_stats;
+    assert_eq!(es.misses, a.misses);
+    assert_eq!(es.miss_compile_time_ms, after.timing.miss_compile_time_ms);
+    assert_eq!(
+        (crate::cli::count_hit_rate(&es) * 10.0).round() / 10.0,
+        a.hit_rate_pct
+    );
+    assert_eq!(
+        crate::cli::compile_weighted_hit_rate(&es).map(|rate| (rate * 10.0).round() / 10.0),
+        a.weighted_hit_rate_pct
+    );
+    let compiled = after.timing.miss_compile_time_ms as f64;
+    let expected = (saved / (saved + compiled) * 1000.0).round() / 10.0;
+    assert_eq!(a.weighted_hit_rate_pct, Some(expected));
+    assert_eq!(a.cache_efficiency_pct, expected);
+    assert!(a.hit_rate_pct < b.hit_rate_pct);
+}
+
 /// A compile kache failed to store stays a miss (so the hit rate keeps
 /// counting it and the miss table keeps showing it) and is additionally
 /// broken out as a store failure, named in the suggestions and flagged in
@@ -957,6 +1080,212 @@ fn readonly_store_hits_are_counted_inside_local_hits() {
     assert!(format_markdown(&report).contains("| Read-only store hits | 1 (included in local) |"));
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["summary"]["readonly_hits"], 1);
+}
+
+/// Prefetch imports an entry before the wrapper asks for it, so the wrapper
+/// finds it in its own store and logs a local hit. The report must still
+/// credit prefetch for it, but only for an import that completed before that
+/// hit.
+#[test]
+fn local_hit_on_an_entry_prefetch_imported_counts_as_a_prefetch_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    for key in ["late-key", "not-found-key"] {
+        events::log_event(
+            &config.event_log_path(),
+            &test_event("late", EventResult::LocalHit, 5, 300, 10, key),
+        )
+        .unwrap();
+    }
+    let mut writable_hit = test_event("fresh", EventResult::LocalHit, 5, 300, 10, "fresh-key");
+    writable_hit.schema = 28;
+    events::log_event(&config.event_log_path(), &writable_hit).unwrap();
+    let now_ms = jiff::Timestamp::now().as_millisecond() as u64;
+    let prefetch = |cache_key: &str, outcome: &str, finished_at_unix_ms: u64| {
+        let mut transfer = test_transfer("serde", TransferDirection::Download, "v3", 10, 5, true);
+        transfer.cache_key = cache_key.to_string();
+        transfer.prefetch = Some(kache_core::timeline::PrefetchOrigin::default());
+        transfer.outcome = outcome.to_string();
+        transfer.ok = outcome == "completed";
+        transfer.started_at_unix_ms = finished_at_unix_ms.saturating_sub(5);
+        transfer.finished_at_unix_ms = finished_at_unix_ms;
+        transfer
+    };
+    for transfer in [
+        // The fixture's legacy event did not identify its local store.
+        prefetch("abc123def456", "completed", now_ms - 60_000),
+        prefetch("fresh-key", "completed", now_ms - 60_000),
+        prefetch("late-key", "completed", now_ms + 3_600_000),
+        prefetch("not-found-key", "not_found", now_ms - 60_000),
+    ] {
+        events::log_transfer(&config.transfer_log_path(), &transfer).unwrap();
+    }
+
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(
+        report.summary.prefetch_hits, 1,
+        "summary preserves the recorded hit sources"
+    );
+    assert_eq!(report.summary.local_hits, 4);
+    assert_eq!(report.prefetch.prefetch_hits, 2);
+    assert_eq!(report.prefetch.total_hits, 6);
+    assert_eq!(report.prefetch.contribution_pct, 2.0 / 6.0 * 100.0);
+}
+
+#[test]
+fn prefetch_credit_requires_a_matching_import_by_first_demand() {
+    use kache_core::timeline::{
+        KeyDemand, PackedEntryTransfer, PrefetchAccounting, PrefetchOperation, PrefetchOrigin,
+    };
+
+    let mut hit = test_event("lib", EventResult::LocalHit, 200, 100, 0, "key");
+    hit.schema = 28;
+    hit.ts = jiff::Timestamp::from_millisecond(1000).unwrap();
+    hit.session_id = "build".into();
+    let origin = PrefetchOrigin {
+        session_id: "build".into(),
+        ..Default::default()
+    };
+    let mut get = test_transfer("lib", TransferDirection::Download, "v3", 10, 5, true);
+    get.cache_key = "key".into();
+    get.prefetch = Some(origin.clone());
+    get.finished_at_unix_ms = 801;
+    let credit = |hit: &BuildEvent, get: &TransferEvent| {
+        prefetch_served_local_hits(std::slice::from_ref(hit), std::slice::from_ref(get))
+    };
+    // Without a recorded demand, use the start of this invocation.
+    assert_eq!(credit(&hit, &get), 0);
+    get.finished_at_unix_ms = 800;
+    assert_eq!(credit(&hit, &get), 1);
+    hit.demands = vec![
+        KeyDemand {
+            cache_key: "other".into(),
+            first_demand_at_ms: 100,
+            ..Default::default()
+        },
+        KeyDemand {
+            cache_key: "key".into(),
+            first_demand_at_ms: 950,
+            ..Default::default()
+        },
+        KeyDemand {
+            cache_key: "key".into(),
+            first_demand_at_ms: 900,
+            ..Default::default()
+        },
+    ];
+    get.finished_at_unix_ms = 901;
+    assert_eq!(credit(&hit, &get), 0);
+    get.finished_at_unix_ms = 900;
+    assert_eq!(credit(&hit, &get), 1);
+    // The wrapper started at 800, but only asked for its final key at 900.
+    // Importing at 900 qualifies even when no other key was requested.
+    let mut one_demand = hit.clone();
+    one_demand.demands = vec![KeyDemand {
+        cache_key: "key".into(),
+        first_demand_at_ms: 900,
+        ..Default::default()
+    }];
+    assert_eq!(credit(&one_demand, &get), 1);
+    // If the only recorded demand was for a prediction, the final key still
+    // uses the invocation start as its fallback.
+    one_demand.demands[0].cache_key = "predicted".into();
+    get.finished_at_unix_ms = 800;
+    assert_eq!(credit(&one_demand, &get), 1);
+    get.finished_at_unix_ms = 900;
+    // A miss can be logged after a later hit. Its earlier demand still
+    // determines whether the import arrived in time.
+    let mut earlier = hit.clone();
+    earlier.result = EventResult::Miss;
+    earlier.ts = jiff::Timestamp::from_millisecond(800).unwrap();
+    earlier.demands.clear();
+    let with_prior_miss = |earlier: &BuildEvent| {
+        prefetch_served_local_hits(&[hit.clone(), earlier.clone()], std::slice::from_ref(&get))
+    };
+    assert_eq!(with_prior_miss(&earlier), 0);
+    earlier.session_id = "other".into();
+    assert_eq!(with_prior_miss(&earlier), 1);
+    earlier.session_id = hit.session_id.clone();
+    // An unsuccessful prediction records the demand under a different final key.
+    earlier.cache_key = "replacement".into();
+    earlier.demands = vec![KeyDemand {
+        cache_key: hit.cache_key.clone(),
+        first_demand_at_ms: 899,
+        ..Default::default()
+    }];
+    assert_eq!(with_prior_miss(&earlier), 0);
+    hit.schema = 27;
+    assert_eq!(credit(&hit, &get), 0);
+    hit.schema = 28;
+    hit.readonly_store = true;
+    assert_eq!(credit(&hit, &get), 0);
+    hit.readonly_store = false;
+    hit.session_id = "another".into();
+    assert_eq!(credit(&hit, &get), 0);
+    hit.session_id = "build".into();
+    let mut explicit = hit.clone();
+    explicit.result = EventResult::PrefetchHit;
+    assert_eq!(
+        prefetch_served_local_hits(&[hit.clone(), hit.clone()], std::slice::from_ref(&get)),
+        1
+    );
+    assert_eq!(
+        prefetch_served_local_hits(&[hit.clone(), explicit], std::slice::from_ref(&get)),
+        0
+    );
+    let mut foreign_explicit = hit.clone();
+    foreign_explicit.result = EventResult::PrefetchHit;
+    foreign_explicit.session_id = "foreign".into();
+    assert_eq!(
+        prefetch_served_local_hits(&[hit.clone(), foreign_explicit], std::slice::from_ref(&get)),
+        1
+    );
+    let mut later = get.clone();
+    later.finished_at_unix_ms = 999;
+    assert_eq!(
+        prefetch_served_local_hits(std::slice::from_ref(&hit), &[later, get.clone()]),
+        1
+    );
+    let mut empty_hit = hit.clone();
+    empty_hit.cache_key.clear();
+    let mut empty_get = get.clone();
+    empty_get.cache_key.clear();
+    empty_get.finished_at_unix_ms = 10;
+    assert_eq!(credit(&empty_hit, &empty_get), 0);
+    get.ok = false;
+    assert_eq!(credit(&hit, &get), 0);
+    get.ok = true;
+    get.outcome = "not_found".into();
+    assert_eq!(credit(&hit, &get), 0);
+    get.outcome = "completed".into();
+    get.direction = TransferDirection::Upload;
+    assert_eq!(credit(&hit, &get), 0);
+    get.direction = TransferDirection::Download;
+    get.prefetch = None;
+    assert_eq!(credit(&hit, &get), 0);
+
+    // Each packed entry carries its own outcome, key, session and import time.
+    let entry = PackedEntryTransfer {
+        cache_key: "key".into(),
+        outcome: "completed".into(),
+        finished_at_ms: 900,
+        prefetch: origin,
+        ..Default::default()
+    };
+    get.accounting = Some(PrefetchAccounting {
+        entries: vec![entry],
+        ..Default::default()
+    });
+    get.cache_key = "pack".into();
+    assert_eq!(credit(&hit, &get), 1);
+    get.accounting.as_mut().unwrap().operation = PrefetchOperation::List;
+    assert_eq!(credit(&hit, &get), 0);
+    get.accounting.as_mut().unwrap().operation = PrefetchOperation::Get;
+    get.accounting.as_mut().unwrap().entries[0].outcome = "error".into();
+    assert_eq!(credit(&hit, &get), 0);
+    get.accounting.as_mut().unwrap().entries[0].outcome = "completed".into();
+    get.accounting.as_mut().unwrap().entries[0].finished_at_ms = 0;
+    assert_eq!(credit(&hit, &get), 0);
 }
 
 #[test]
@@ -1329,7 +1658,7 @@ fn report_window_narrows_events_and_labels_itself() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_test_events(dir.path());
     let mut stale = test_event("ancient", EventResult::Miss, 5000, 4800, 1024, "old");
-    stale.ts = Utc::now() - chrono::Duration::hours(3);
+    stale.ts = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3);
     events::log_event(&config.event_log_path(), &stale).unwrap();
 
     let wide = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
@@ -1379,8 +1708,44 @@ fn session_event(root: &str, session: &str, second: i64, elapsed_ms: u64) -> Bui
     let mut event = test_event("fixture", EventResult::Miss, elapsed_ms, 10, 100, "key");
     event.root = root.to_string();
     event.session_id = session.to_string();
-    event.ts = DateTime::from_timestamp(1_700_000_000 + second, 0).unwrap();
+    event.ts = jiff::Timestamp::from_second(1_700_000_000 + second).unwrap();
     event
+}
+
+#[test]
+fn cargo_commands_follow_the_selected_events_in_launch_order() {
+    let event = |session, second, launch, pid| {
+        let mut event = session_event("/repo", session, second, 10);
+        event.cargo_command = Some(kache_protocol::CargoCommand {
+            started_at: jiff::Timestamp::from_second(launch).unwrap(),
+            launcher_pid: pid,
+            argv: vec!["cargo".into(), "check".into()],
+            cwd: "/repo".into(),
+        });
+        event
+    };
+    let first = event("new", 98, 50, 1);
+    let second = event("new", 96, 60, 2);
+    let other = event("old", 95, 40, 3);
+    let legacy = session_event("/repo", "new", 97, 10);
+    let mut events = vec![
+        second.clone(),
+        legacy.clone(),
+        other,
+        first.clone(),
+        second.clone(),
+    ];
+    assert_eq!(observed_commands(&events).len(), 3);
+    let session = select_last_build(&mut events).unwrap();
+    assert_eq!(
+        session.commands,
+        vec![
+            first.cargo_command.unwrap(),
+            second.cargo_command.clone().unwrap()
+        ]
+    );
+    assert_eq!(to_crate_detail(&second).cargo_command, second.cargo_command);
+    assert!(to_crate_detail(&legacy).cargo_command.is_none());
 }
 
 #[test]
@@ -1399,8 +1764,8 @@ fn last_build_selects_recorded_root_and_id_by_timestamp() {
     assert!(!session.inferred);
     assert_eq!(session.inactivity_secs, 300);
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].ts.timestamp(), 1_700_000_900);
-    assert_eq!(events[1].ts.timestamp(), 1_700_000_000);
+    assert_eq!(events[0].ts.as_second(), 1_700_000_900);
+    assert_eq!(events[1].ts.as_second(), 1_700_000_000);
     assert!(session.description().contains("recorded new; root: /repo"));
 }
 
@@ -1421,8 +1786,8 @@ fn last_build_infers_local_activity_with_idle_and_recorded_boundaries() {
         assert!(session.session_id.is_empty());
         assert_eq!(session.inactivity_secs, 300);
         assert_eq!(events.len(), 3);
-        assert_eq!(events[0].ts.timestamp(), 1_700_000_300);
-        assert_eq!(events[2].ts.timestamp(), 1_700_001_199);
+        assert_eq!(events[0].ts.as_second(), 1_700_000_300);
+        assert_eq!(events[2].ts.as_second(), 1_700_001_199);
         assert!(
             session
                 .description()
@@ -1473,7 +1838,7 @@ fn last_build_report_uses_retained_history_and_omits_unscoped_data() {
     let lines =
         [&hit, &miss, &bypass, &old, &other].map(|event| serde_json::to_string(event).unwrap());
     std::fs::write(config.event_log_path(), lines.join("\n") + "\n").unwrap();
-    write_gc_stats(dir.path(), Utc::now());
+    write_gc_stats(dir.path(), jiff::Timestamp::now());
 
     let report = generate_report_with_filter(
         &config,
@@ -1626,10 +1991,10 @@ fn assign_trace_lanes_packs_concurrent_events() {
     // `event_start` = ts - elapsed_ms, so set ts (the end) to place each
     // slice on the timeline. Two overlapping events must get distinct lanes;
     // a later non-overlapping event reuses lane 0 instead of a fresh one.
-    let base = Utc::now();
+    let base = jiff::Timestamp::now();
     let mk = |name: &str, result, key: &str, start_off_ms: i64, dur_ms: u64| {
         let mut e = test_event(name, result, dur_ms, 0, 0, key);
-        e.ts = base + chrono::Duration::milliseconds(start_off_ms + dur_ms as i64);
+        e.ts = base + jiff::SignedDuration::from_millis(start_off_ms + dur_ms as i64);
         e
     };
     let a = mk("a", EventResult::LocalHit, "k1", 0, 100); // [0, 100)
@@ -1645,7 +2010,7 @@ fn assign_trace_lanes_packs_concurrent_events() {
 /// A miss with every phase set, values chosen so no two offsets coincide.
 fn phase_heavy_miss(lane: u32) -> TraceEvent {
     let mut e = test_event("m", EventResult::Miss, 140, 100, 0, "k-miss");
-    e.ts = Utc::now();
+    e.ts = jiff::Timestamp::now();
     e.startup_ms = 1;
     e.key_ms = 10;
     e.dep_info_ms = 4;
@@ -1740,7 +2105,7 @@ fn trace_phase_events_nest_in_wrapper_order_on_the_parent_lane() {
 #[test]
 fn trace_phase_events_skip_empty_phases_and_never_draw_a_hit_compile() {
     let mut e = test_event("h", EventResult::LocalHit, 20, 250, 0, "k-hit");
-    e.ts = Utc::now();
+    e.ts = jiff::Timestamp::now();
     e.key_ms = 10;
     e.lookup_ms = 2;
     e.restore_ms = 5;
@@ -1760,7 +2125,7 @@ fn trace_phase_events_clamp_to_the_parent_and_drop_what_follows() {
     // Phases sum to 24 ms inside a 10 ms parent: key fills [0, 8), lookup
     // is cut to [8, 10), restore has no room and is dropped.
     let mut e = test_event("c", EventResult::LocalHit, 10, 0, 0, "k-clamp");
-    e.ts = Utc::now();
+    e.ts = jiff::Timestamp::now();
     e.key_ms = 8;
     e.lookup_ms = 8;
     e.restore_ms = 8;
@@ -1783,7 +2148,7 @@ fn trace_phase_events_keep_dep_info_inside_key() {
     // Inconsistent event: dep-info time without key time. The nested
     // slice needs a key slice to live in, so it is clamped away.
     let mut e = test_event("d", EventResult::LocalHit, 10, 0, 0, "k-dep");
-    e.ts = Utc::now();
+    e.ts = jiff::Timestamp::now();
     e.dep_info_ms = 5;
     e.dep_info_runs = 1;
     e.lookup_ms = 1;
@@ -1807,7 +2172,7 @@ fn trace_phase_events_keep_dep_info_inside_key() {
 #[test]
 fn trace_phase_events_are_empty_for_a_zero_length_parent() {
     let mut e = test_event("z", EventResult::Miss, 0, 0, 0, "k-zero");
-    e.ts = Utc::now();
+    e.ts = jiff::Timestamp::now();
     e.key_ms = 3;
     let parent = to_trace_event(&e, 0);
     assert!(trace_phase_events(&parent).is_empty());
@@ -1839,6 +2204,158 @@ fn write_phase_events(dir: &std::path::Path) -> Config {
         events::log_event(&config.event_log_path(), &e).unwrap();
     }
     config
+}
+
+/// The phase fixture plus an adaptive-seed pass-through that waited and a
+/// probe that did not.
+fn write_phase_events_with_passthrough(dir: &std::path::Path) -> Config {
+    let config = write_phase_events(dir);
+    let mut seed = test_event("p", EventResult::Passthrough, 300, 0, 0, "");
+    seed.passthrough_reason = "adaptive seed".into();
+    seed.flight_wait_ms = 100;
+    seed.permit_wait_ms = 200;
+    let mut probe = test_event("q", EventResult::Passthrough, 7, 0, 0, "");
+    probe.passthrough_reason = "not-a-compile|query / probe (-vV)".into();
+    for e in [seed, probe] {
+        events::log_event(&config.event_log_path(), &e).unwrap();
+    }
+    config
+}
+
+#[test]
+fn report_totals_include_the_waits_of_passthrough_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_phase_events_with_passthrough(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    let t = &report.timing;
+    assert_eq!(t.total_wait_ms, 318);
+    assert_eq!(t.total_flight_wait_ms, 107);
+    assert_eq!(t.total_permit_wait_ms, 211);
+    // Per cacheable crate: 318 over the hit and the miss.
+    assert_eq!(t.avg_wait_ms, 159.0);
+    assert_eq!(t.waited_other_time_ms, 300);
+    // Cacheable phases are unchanged by the pass-throughs.
+    assert_eq!(t.hit_time_ms, 40);
+    assert_eq!(t.miss_time_ms, 500);
+    assert_eq!(t.total_unattributed_ms, 47);
+    assert_eq!(t.avg_startup_ms, 3.5);
+    let json: serde_json::Value = serde_json::from_str(&format_json(&report).unwrap()).unwrap();
+    assert_eq!(json["timing"]["waited_other_time_ms"], 300);
+    let schema: serde_json::Value = serde_json::from_str(REPORT_SCHEMA_JSON).unwrap();
+    validate_json_value(&json, &schema, &schema, "report");
+}
+
+#[test]
+fn timing_records_without_waited_other_time_still_deserialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_phase_events_with_passthrough(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    let mut timing = serde_json::to_value(&report.timing).unwrap();
+    assert_eq!(timing["waited_other_time_ms"], 300);
+    timing
+        .as_object_mut()
+        .unwrap()
+        .remove("waited_other_time_ms");
+    let old: TimingBreakdown = serde_json::from_value(timing).unwrap();
+    assert_eq!(old.waited_other_time_ms, 0);
+    assert_eq!(old.miss_time_ms, 500);
+}
+
+#[test]
+fn markdown_and_github_timing_shares_include_other_runs_that_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_phase_events_with_passthrough(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    // Tracked wrapper time: 40 + 500 + 300 = 840 ms; the probe did not wait.
+    let md = format_markdown(&report);
+    for row in [
+        "| Cache hits (wrapper overhead) | 40 ms | 4.8% |",
+        "| Compiles (wrapper total) | 500 ms | 59.5% |",
+        "| Other runs that waited (wrapper total) | 300 ms | 35.7% |",
+        "| Scheduler wait (flight 107 ms, permit 211 ms) | 318 ms | 37.9% |",
+    ] {
+        assert!(md.contains(row), "markdown is missing {row:?}:\n{md}");
+    }
+    let gh = format_github(&report);
+    for row in [
+        "| Cache hits (wrapper overhead) | 40 ms | 4.8% |",
+        "| Compiles (wrapper total) | 500 ms | 59.5% |",
+        "| Other runs that waited (wrapper total) | 300 ms | 35.7% |",
+        "| Scheduler wait | 318 ms aggregate (flight 107 ms, permit 211 ms) |",
+    ] {
+        assert!(gh.contains(row), "github is missing {row:?}:\n{gh}");
+    }
+}
+
+#[test]
+fn reports_of_only_passthrough_runs_show_their_time_and_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let log = config.event_log_path();
+    events::clear_events(&log).unwrap();
+    let mut seed = test_event("seed", EventResult::Passthrough, 50, 0, 0, "");
+    seed.passthrough_reason = "adaptive seed".into();
+    seed.permit_wait_ms = 20;
+    let mut probe = test_event("q", EventResult::Passthrough, 5, 0, 0, "");
+    probe.passthrough_reason = "not-a-compile|query / probe (-vV)".into();
+    for e in [seed, probe] {
+        events::log_event(&log, &e).unwrap();
+    }
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.summary.total_crates, 0);
+    assert_eq!(report.timing.avg_wait_ms, 0.0);
+    let other = "| Other runs that waited (wrapper total) | 50 ms | 100.0% |";
+
+    let text = format_text(&report);
+    assert_eq!(
+        text_row(&text, "Scheduler wait").as_deref(),
+        Some("Scheduler wait | 20 ms | 0 ms on a shared compile, 20 ms for a permit"),
+        "{text}"
+    );
+    assert_eq!(text_row(&text, "Startup"), None);
+    assert_eq!(text_row(&text, "Unattributed"), None);
+
+    let md = format_markdown(&report);
+    for row in [
+        other,
+        "| Scheduler wait (flight 0 ms, permit 20 ms) | 20 ms | 40.0% |",
+    ] {
+        assert!(md.contains(row), "markdown is missing {row:?}:\n{md}");
+    }
+    assert!(!md.contains("| Startup |"));
+
+    let gh = format_github(&report);
+    for row in [
+        other,
+        "| Scheduler wait | 20 ms aggregate (flight 0 ms, permit 20 ms) |",
+    ] {
+        assert!(gh.contains(row), "github is missing {row:?}:\n{gh}");
+    }
+    assert!(!gh.contains("| Startup |"));
+    assert!(!gh.contains("| Unattributed |"));
+}
+
+#[test]
+fn reports_with_crates_show_a_zero_scheduler_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let log = config.event_log_path();
+    events::clear_events(&log).unwrap();
+    events::log_event(
+        &log,
+        &test_event("h", EventResult::LocalHit, 40, 250, 10, "k-h"),
+    )
+    .unwrap();
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.timing.total_wait_ms, 0);
+    assert_eq!(
+        text_row(&format_text(&report), "Scheduler wait").as_deref(),
+        Some("Scheduler wait | 0 ms | 0 ms on a shared compile, 0 ms for a permit")
+    );
+    assert!(
+        format_github(&report)
+            .contains("| Scheduler wait | 0 ms aggregate (flight 0 ms, permit 0 ms) |")
+    );
 }
 
 #[test]
@@ -1961,6 +2478,7 @@ fn text_markdown_and_github_reports_show_the_wrapper_phases() {
     ] {
         assert!(md.contains(row), "markdown is missing {row:?}:\n{md}");
     }
+    assert!(!md.contains("Other runs that waited"));
 
     let gh = format_github(&report);
     for row in [
@@ -1971,6 +2489,7 @@ fn text_markdown_and_github_reports_show_the_wrapper_phases() {
     ] {
         assert!(gh.contains(row), "github is missing {row:?}:\n{gh}");
     }
+    assert!(!gh.contains("Other runs that waited"));
 }
 
 #[test]
@@ -1983,6 +2502,11 @@ fn reports_without_crates_show_no_phase_lines() {
     assert_eq!(text_row(&format_text(&report), "Startup"), None);
     assert!(!format_markdown(&report).contains("| Startup |"));
     assert!(!format_github(&report).contains("| Startup |"));
+    assert_eq!(text_row(&format_text(&report), "Unattributed"), None);
+    assert_eq!(text_row(&format_text(&report), "Scheduler wait"), None);
+    assert!(!format_markdown(&report).contains("Scheduler wait"));
+    assert!(!format_github(&report).contains("Scheduler wait"));
+    assert!(!format_github(&report).contains("Timing & Prefetch"));
 }
 
 #[test]
@@ -2223,17 +2747,26 @@ fn test_missing_transfer_data() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -2245,6 +2778,7 @@ fn test_missing_transfer_data() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -2255,6 +2789,7 @@ fn test_missing_transfer_data() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2264,6 +2799,7 @@ fn test_missing_transfer_data() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2344,17 +2880,26 @@ fn test_suggestion_high_miss_share() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -2366,6 +2911,7 @@ fn test_suggestion_high_miss_share() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -2376,6 +2922,7 @@ fn test_suggestion_high_miss_share() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2385,6 +2932,7 @@ fn test_suggestion_high_miss_share() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2464,17 +3012,26 @@ fn test_suggestion_high_hit_overhead() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -2486,6 +3043,7 @@ fn test_suggestion_high_hit_overhead() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -2496,6 +3054,7 @@ fn test_suggestion_high_hit_overhead() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2505,6 +3064,7 @@ fn test_suggestion_high_hit_overhead() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2585,17 +3145,26 @@ fn test_suggestion_network_download_failures_and_fanout() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -2607,6 +3176,7 @@ fn test_suggestion_network_download_failures_and_fanout() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -2617,6 +3187,7 @@ fn test_suggestion_network_download_failures_and_fanout() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2626,6 +3197,7 @@ fn test_suggestion_network_download_failures_and_fanout() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2711,17 +3283,26 @@ fn test_suggestion_network_latency_thresholds() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -2733,6 +3314,7 @@ fn test_suggestion_network_latency_thresholds() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -2743,6 +3325,7 @@ fn test_suggestion_network_latency_thresholds() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2752,6 +3335,7 @@ fn test_suggestion_network_latency_thresholds() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2799,7 +3383,7 @@ fn test_suggestion_network_latency_thresholds() {
         blobs_skipped: 0,
         blobs_total: 2,
         ok: true,
-        timestamp: Utc::now().timestamp() as u64,
+        timestamp: jiff::Timestamp::now().as_second() as u64,
     };
     events::log_transfer(&config.transfer_log_path(), &slow).unwrap();
 
@@ -3240,17 +3824,26 @@ fn test_empty_report() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -3262,6 +3855,7 @@ fn test_empty_report() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -3272,6 +3866,7 @@ fn test_empty_report() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3281,6 +3876,7 @@ fn test_empty_report() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -3742,17 +4338,26 @@ fn report_counts_each_download_transfer_format() {
         restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
+        auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
+        build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
+        build_script_out_dir_max_size: kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
         storage_layout_advice: true,
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -3764,6 +4369,7 @@ fn report_counts_each_download_transfer_format() {
         remote: None,
         remote_error: None,
         socket_path_override: None,
+        shared_store_socket: Ok(None),
         disabled: false,
         cache_executables: false,
         cache_cc_links: false,
@@ -3774,6 +4380,7 @@ fn report_counts_each_download_transfer_format() {
         adaptive_incremental_profiles: None,
         seed_incremental: true,
         incremental_seed_from: None,
+        incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3783,6 +4390,7 @@ fn report_counts_each_download_transfer_format() {
         s3_concurrency: 16,
         prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
         remote_key_listing: false,
+        prefetch_catalog_head: false,
         remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
         prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -4737,10 +5345,10 @@ fn average_ms_prints_a_decimal_only_below_ten() {
 fn local_time_keeps_an_unparsed_input() {
     assert_eq!(local_time("not-a-time"), "not-a-time");
     let stamp = "2026-09-30T12:34:00Z";
-    let expected = chrono::DateTime::parse_from_rfc3339(stamp)
+    let expected = kache_protocol::time::parse_rfc3339(stamp)
         .unwrap()
-        .with_timezone(&chrono::Local)
-        .format("%b %d %H:%M")
+        .to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%b %d %H:%M")
         .to_string();
     assert_eq!(local_time(stamp), expected);
     assert_ne!(local_time(stamp), "xyzzy");
@@ -4986,7 +5594,7 @@ fn only_compiles_kache_ran_and_did_not_store_are_uncached_compiles() {
     assert!(ran_compiler_uncached(&skipped));
     assert_eq!(
         uncached_compile_words(&skipped),
-        "compiled, not stored: inputs-changed"
+        "compiled, not stored: inputs changed, so this compile was not stored"
     );
     assert_eq!(
         uncached_compile_words(&passthrough("unsupported|assembly", false)),
@@ -5037,6 +5645,43 @@ fn adaptive_reasons_have_plain_words() {
         "edit rebuild: rustc rebuilt a crate still being edited incrementally (adaptive active)"
     );
     assert_eq!(uncached_reason_words("linker"), "linker");
+    assert_eq!(
+        uncached_reason_words("inputs-changed"),
+        "inputs changed, so this compile was not stored"
+    );
+    assert_eq!(
+        uncached_reason_words("not-a-compile|query / probe (--print, -vV)"),
+        "not a compile: query / probe (--print, -vV)"
+    );
+    assert_eq!(
+        uncached_reason_words("unsupported|assembly"),
+        "unsupported: assembly"
+    );
+    assert_eq!(
+        uncached_reason_words("unsupported|rustc build-script probe — not yet"),
+        "unsupported: rustc build-script probe, not cached yet"
+    );
+    assert_eq!(
+        uncached_reason_words("rustdoc flag (not yet supported)"),
+        "rustdoc flag, not cached yet"
+    );
+    assert_eq!(
+        uncached_reason_words(
+            "refused|build-script run not recorded: it ran over an existing OUT_DIR"
+        ),
+        "refused: build script ran over an existing OUT_DIR, so kache did not record it"
+    );
+    assert_eq!(
+        uncached_reason_words(
+            "not-a-compile|query / probe (--print, -vV); rustc build-script probe — not yet"
+        ),
+        "not a compile: query / probe (--print, -vV); rustc build-script probe, not cached yet"
+    );
+    assert_eq!(uncached_reason_words("refused: odd flag"), "odd flag");
+    assert_eq!(
+        uncached_reason_words("build-script-inputs-changed"),
+        "build-script inputs changed, so this compile was not stored"
+    );
 }
 
 #[test]
@@ -5219,7 +5864,8 @@ fn legacy_scheduler_waits_keep_timings_without_invented_outcomes() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_test_events(dir.path());
     events::clear_events(&config.event_log_path()).unwrap();
-    let raw = serde_json::json!({"ts":Utc::now(),"crate_name":"old","result":"miss","elapsed_ms":31000,"size":0,"schema":17,"permit_wait_ms":30002,"flight_wait_ms":0});
+    let raw = serde_json::json!({"ts":kache_protocol::time::rfc3339_z(jiff::Timestamp::now()),
+"crate_name":"old","result":"miss","elapsed_ms":31000,"size":0,"schema":17,"permit_wait_ms":30002,"flight_wait_ms":0});
     let event: BuildEvent = serde_json::from_value(raw).unwrap();
     assert!(event.scheduler_decisions.is_empty());
     events::log_event(&config.event_log_path(), &event).unwrap();

@@ -6,6 +6,7 @@
 //! rename) so concurrent `make -j` processes never observe a partial
 //! file — a late writer simply wins.
 
+use super::resolve::DriverIdentity;
 use super::{PROBE_SCHEMA_VERSION, ProbeRequest, ResolvedConfig};
 use crate::invocation::InvocationEnv;
 use std::fs::Metadata;
@@ -47,7 +48,150 @@ pub(crate) fn probe_key_for(
         &resolved,
         env.vars_os().map(fingerprint_env_pair),
         Some(env.cwd()?),
+        apple_shim_target(&resolved, env, Path::new(XCODE_SELECT_LINK)).as_deref(),
     )
+}
+
+/// Where `xcode-select` records the active developer directory.
+const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
+
+/// What an Apple `/usr/bin` compiler would launch, or `None` for any other
+/// program.
+///
+/// Those files only start the tool of the active developer directory. The
+/// file stays the same when `xcode-select` picks another one, or when Xcode
+/// is updated in place, and a record from before would name the old compiler.
+fn apple_shim_target(program: &Path, env: &InvocationEnv, link: &Path) -> Option<String> {
+    if !cfg!(any(test, target_os = "macos")) || program.parent() != Some(Path::new("/usr/bin")) {
+        return None;
+    }
+    // `DEVELOPER_DIR` wins over the selection and may name the app bundle.
+    // With neither, the default locations are searched.
+    let named = env
+        .var_os("DEVELOPER_DIR")
+        .filter(|dir| !dir.is_empty())
+        .and_then(|dir| env.resolve(Path::new(&dir)));
+    let roots = match (named, std::fs::read_link(link)) {
+        (Some(dir), _) => vec![dir.join("Contents/Developer"), dir],
+        (None, Ok(dir)) => vec![dir],
+        (None, Err(_)) => vec![
+            PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+            PathBuf::from("/Library/Developer/CommandLineTools"),
+        ],
+    };
+    // Xcode keeps clang in its default toolchain, Command Line Tools do not.
+    let clangs = roots.iter().flat_map(|root| {
+        [
+            "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+            "usr/bin/clang",
+        ]
+        .map(|clang| root.join(clang))
+    });
+    Some(
+        clangs
+            .map(|clang| {
+                let stamp = std::fs::metadata(&clang).map(|meta| compiler_fingerprint(&meta));
+                format!("{}\t{}\n", clang.display(), stamp.unwrap_or_default())
+            })
+            .collect(),
+    )
+}
+
+/// Schema of a [`VersionRecord`]. A record under another schema is a miss.
+const VERSION_MEMO_SCHEMA: u32 = 1;
+
+/// What `<compiler> --version` printed first.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VersionRecord {
+    schema_version: u32,
+    version_line: String,
+}
+
+/// Key for the first line of `<compiler> --version`, or `None` when the line
+/// has to be asked for.
+///
+/// A probe is per directory and flag set, and `--version` cost every one of
+/// them a second compiler launch. The line is remembered only for a compiler
+/// that is the driver itself: clang runs `-cc1` in its own executable, so its
+/// `-###` output names the file that was launched, and that file prints the
+/// banner and the `--version` line from the same code in any directory. A
+/// wrapper script, a launcher such as Apple's `/usr/bin/clang` and gcc name
+/// another program there. They get no key, because a wrapper can answer
+/// `--version` by directory while it forwards `-###`.
+///
+/// The banner is in the key, so a driver whose libraries change under the
+/// same executable is asked again once it reports another version. `PWD` and
+/// `OLDPWD` are left out because the directory is. The name the compiler was
+/// run under stays in.
+pub(crate) fn version_key_for(
+    prober_id: &str,
+    compiler: &str,
+    driver: &DriverIdentity<'_>,
+    env: &InvocationEnv,
+) -> Option<String> {
+    let resolved = env
+        .resolve_program(Path::new(compiler))?
+        .canonicalize()
+        .ok()?;
+    let named = env
+        .resolve(Path::new(&driver.program))?
+        .canonicalize()
+        .ok()?;
+    if named != resolved {
+        return None;
+    }
+    let meta = std::fs::metadata(&resolved).ok()?;
+    let env_fp = fingerprint_env(
+        env.vars_os()
+            .map(fingerprint_env_pair)
+            .filter(|(name, _)| !names_the_working_directory(name)),
+    );
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"probe_version_memo:");
+    h.update(VERSION_MEMO_SCHEMA.to_string().as_bytes());
+    h.update(b"\nprober:");
+    h.update(prober_id.as_bytes());
+    h.update(b"\ncompiler:");
+    h.update(compiler.as_bytes());
+    h.update(b"\ncompiler_path:");
+    h.update(resolved.to_string_lossy().as_bytes());
+    h.update(b"\ncompiler_stat:");
+    h.update(compiler_fingerprint(&meta).as_bytes());
+    h.update(b"\nenv:");
+    h.update(env_fp.as_bytes());
+    h.update(b"\nbanner:\n");
+    h.update(driver.banner.as_bytes());
+    Some(h.finalize().to_hex().to_string())
+}
+
+fn names_the_working_directory(name: &str) -> bool {
+    matches!(name, "PWD" | "OLDPWD")
+}
+
+/// The remembered version line, or `None` when it is absent, unreadable,
+/// corrupt or written under another schema.
+pub(crate) fn load_version(cache_dir: &Path, key: &str) -> Option<String> {
+    let bytes = std::fs::read(version_record_path(cache_dir, key)).ok()?;
+    let record: VersionRecord = serde_json::from_slice(&bytes).ok()?;
+    (record.schema_version == VERSION_MEMO_SCHEMA).then_some(record.version_line)
+}
+
+/// Remember a version line. Best-effort, like [`store`].
+pub(crate) fn store_version(cache_dir: &Path, key: &str, version_line: &str) {
+    let record = VersionRecord {
+        schema_version: VERSION_MEMO_SCHEMA,
+        version_line: version_line.to_string(),
+    };
+    if let Ok(json) = serde_json::to_vec(&record) {
+        publish(cache_dir, &version_record_path(cache_dir, key), &json);
+    }
+}
+
+fn version_record_path(cache_dir: &Path, key: &str) -> PathBuf {
+    cache_dir
+        .join(PROBE_SUBDIR)
+        .join(format!("version-{key}.json"))
 }
 
 /// A `vars_os` pair as fingerprint text. Converted here rather than via
@@ -90,7 +234,7 @@ pub(crate) fn probe_key_with_env(
     env_vars: impl Iterator<Item = (String, String)>,
 ) -> Option<String> {
     let resolved = resolve_program(req.compiler)?;
-    probe_key_from_parts(prober_id, req, &resolved, env_vars, None)
+    probe_key_from_parts(prober_id, req, &resolved, env_vars, None, None)
 }
 
 fn probe_key_from_parts(
@@ -99,6 +243,7 @@ fn probe_key_from_parts(
     resolved: &Path,
     env_vars: impl Iterator<Item = (String, String)>,
     cwd: Option<&Path>,
+    launches: Option<&str>,
 ) -> Option<String> {
     let meta = std::fs::metadata(resolved).ok()?;
     let fingerprint = compiler_fingerprint(&meta);
@@ -127,6 +272,10 @@ fn probe_key_from_parts(
     if let Some(cwd) = cwd {
         h.update(b"\ncwd:\n");
         h.update(fingerprint_text(cwd.as_os_str().to_owned()).as_bytes());
+    }
+    if let Some(launches) = launches {
+        h.update(b"\nlaunches:\n");
+        h.update(launches.as_bytes());
     }
     Some(h.finalize().to_hex().to_string())
 }
@@ -159,7 +308,13 @@ pub fn probe_key_isolated(prober_id: &str, program: &str) -> Option<String> {
 /// change at worst forces one extra, cheap re-probe, while a relevant
 /// one can never be served a stale record.
 fn fingerprint_env(vars: impl Iterator<Item = (String, String)>) -> String {
-    let mut vars: Vec<(String, String)> = vars.filter(|(k, _)| !is_volatile_env_name(k)).collect();
+    let mut vars: Vec<(String, String)> = vars
+        .filter(|(k, _)| !is_volatile_env_name(k))
+        .map(|(k, v)| {
+            let v = fingerprint_env_value(&k, v);
+            (k, v)
+        })
+        .collect();
     vars.sort();
     let mut h = blake3::Hasher::new();
     for (k, v) in vars {
@@ -177,9 +332,59 @@ fn fingerprint_env(vars: impl Iterator<Item = (String, String)>) -> String {
 ///
 /// This excludes kache-internal variables (`KACHE_*`) which configure kache
 /// or tests, as well as Windows' hidden cmd.exe bookkeeping variables whose
-/// names begin with `=` (`=C:`, `=ExitCode`, …).
+/// names begin with `=` (`=C:`, `=ExitCode`, …). `MACH_MAIN_PID` is the
+/// process id Firefox's `mach` exports to everything it runs: keyed, every
+/// build probed each directory and flag set again.
 fn is_volatile_env_name(name: &str) -> bool {
-    name.starts_with('=') || name.starts_with("KACHE_")
+    name.starts_with('=') || name.starts_with("KACHE_") || name == "MACH_MAIN_PID"
+}
+
+/// The value a jobserver variable contributes to the key, with the
+/// jobserver it names blanked. That name lasts one run at most. The daemon
+/// hands every compile it runs new descriptors, so `--jobserver-auth=82,83`
+/// became `120,121` on the next file and each compile got its own probe.
+/// GNU make 4.4 names a FIFO after its process id (`fifo:/tmp/GmFIFO4242`)
+/// and on Windows a semaphore (`gmake_semaphore_4242`), so each build did.
+/// Everything else in the value (`-j`, other flags, a jobserver value in
+/// no such form) still counts: a GCC specs file can read these variables
+/// with `%:getenv`.
+fn fingerprint_env_value(name: &str, value: String) -> String {
+    if !matches!(name, "CARGO_MAKEFLAGS" | "MAKEFLAGS" | "MFLAGS") {
+        return value;
+    }
+    value
+        .split(' ')
+        .map(|token| {
+            ["--jobserver-auth=", "--jobserver-fds="]
+                .iter()
+                .find_map(|flag| {
+                    let jobserver = token.strip_prefix(flag)?;
+                    // Descriptors were written as `fds` before the other
+                    // forms were blanked: their records keep their keys.
+                    names_one_run_jobserver(jobserver).then(|| format!("{flag}fds"))
+                })
+                .unwrap_or_else(|| token.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a jobserver token's value is a pair of descriptors, a FIFO or a
+/// semaphore name, the forms GNU make hands out for one run.
+fn names_one_run_jobserver(jobserver: &str) -> bool {
+    // Make separates flags with a space. Other blank space means the split
+    // above left more than the jobserver in this token.
+    if jobserver.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return false;
+    }
+    if jobserver.starts_with("fifo:") {
+        return true;
+    }
+    let numeric = |fd: &str| !fd.is_empty() && fd.bytes().all(|byte| byte.is_ascii_digit());
+    match jobserver.split_once(',') {
+        Some((read, write)) => numeric(read) && numeric(write),
+        None => !jobserver.is_empty(),
+    }
 }
 
 /// Load a probe record by key, or `None` on any miss: file absent,
@@ -194,23 +399,27 @@ pub fn load(cache_dir: &Path, key: &str) -> Option<ResolvedConfig> {
 /// Write a probe record. Best-effort: any failure is swallowed — a
 /// missed write just means the next process re-probes.
 pub fn store(cache_dir: &Path, key: &str, config: &ResolvedConfig) {
+    if let Ok(json) = serde_json::to_vec_pretty(config) {
+        publish(cache_dir, &record_path(cache_dir, key), &json);
+    }
+}
+
+/// Write `json` to `path` under the probe directory. Any failure is swallowed.
+fn publish(cache_dir: &Path, path: &Path, json: &[u8]) {
     let dir = cache_dir.join(PROBE_SUBDIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let Ok(json) = serde_json::to_vec_pretty(config) else {
-        return;
-    };
     // Atomic publish: write a temp file in the destination dir, then
     // rename it over the final name. Readers see either the old record
     // or the new one, never a half-written file.
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) else {
         return;
     };
-    if tmp.write_all(&json).is_err() {
+    if tmp.write_all(json).is_err() {
         return;
     }
-    let _ = tmp.persist(record_path(cache_dir, key));
+    let _ = tmp.persist(path);
 }
 
 /// Take the key's probe lock, waiting while another caller holds it. Held
@@ -323,6 +532,8 @@ mod tests {
             compiler_name: "clang".to_string(),
             version_line: version.to_string(),
             resolved_tokens: None,
+            resolved_isysroot: None,
+            resolved_resource_dir: None,
             host_version_line: None,
         }
     }
@@ -361,6 +572,204 @@ mod tests {
         assert_eq!(probe_key_for("cc", &request, &first), Some(key.clone()));
         assert_ne!(probe_key_for("cc", &request, &other_cwd), Some(key.clone()));
         assert_ne!(probe_key_for("cc", &request, &other_env), Some(key));
+    }
+
+    /// The `/usr/bin` file is the same before and after, so the key has to
+    /// follow the compiler it launches.
+    #[cfg(unix)]
+    #[test]
+    fn an_apple_shim_is_known_by_the_compiler_it_launches() {
+        let root = TempDir::new().unwrap();
+        let clang = |developer: &str, bytes: &str| {
+            let clang = root
+                .path()
+                .join(developer)
+                .join("Toolchains/XcodeDefault.xctoolchain/usr/bin/clang");
+            std::fs::create_dir_all(clang.parent().unwrap()).unwrap();
+            std::fs::write(clang, bytes).unwrap();
+        };
+        clang("one", "17");
+        clang("two", "17");
+        clang("App.app/Contents/Developer", "17");
+        let link = root.path().join("link");
+        let select = |developer: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(root.path().join(developer), &link).unwrap();
+        };
+        let plain = env_in(&root, &[], "one");
+        let target =
+            |env: &InvocationEnv| apple_shim_target(Path::new("/usr/bin/cc"), env, &link).unwrap();
+
+        select("one");
+        let one = target(&plain);
+        assert_eq!(target(&plain), one);
+        select("two");
+        assert_ne!(target(&plain), one, "another selection");
+        select("one");
+        clang("one", "17.0.1");
+        assert_ne!(target(&plain), one, "an update in place");
+
+        // `DEVELOPER_DIR` wins over the selection, bundle or not.
+        let app = root.path().join("App.app");
+        let named = env_in(&root, &[("DEVELOPER_DIR", app.to_str().unwrap())], "one");
+        let before = target(&named);
+        select("two");
+        assert_eq!(target(&named), before);
+        clang("App.app/Contents/Developer", "17.0.1");
+        assert_ne!(target(&named), before);
+        let empty = env_in(&root, &[("DEVELOPER_DIR", "")], "one");
+        assert_eq!(target(&empty), target(&plain));
+
+        let other = Path::new("/opt/llvm/bin/clang");
+        assert_eq!(apple_shim_target(other, &plain, &link), None);
+    }
+
+    #[test]
+    fn probe_key_changes_with_what_the_program_launches() {
+        let compiler = NamedTempFile::new().unwrap();
+        let request = req(compiler.path().to_str().unwrap());
+        let key = |launches| {
+            probe_key_from_parts(
+                "cc",
+                &request,
+                compiler.path(),
+                std::iter::empty(),
+                None,
+                launches,
+            )
+            .unwrap()
+        };
+        assert_eq!(key(Some("one")), key(Some("one")));
+        assert_ne!(key(Some("one")), key(Some("two")));
+        assert_ne!(key(Some("one")), key(None));
+    }
+
+    fn env_in(root: &TempDir, vars: &[(&str, &str)], cwd: &str) -> InvocationEnv {
+        InvocationEnv::from_parts(
+            vars.iter().copied(),
+            Some(root.path().join(cwd)),
+            None,
+            root.path().join("tmp"),
+        )
+    }
+
+    fn driver<'a>(program: &Path, banner: &'a str) -> DriverIdentity<'a> {
+        DriverIdentity {
+            banner,
+            program: program.to_str().unwrap().to_string(),
+        }
+    }
+
+    #[test]
+    fn a_version_key_follows_the_banner_and_not_the_directory() {
+        let root = TempDir::new().unwrap();
+        let file = NamedTempFile::new().unwrap();
+        let compiler = file.path().to_str().unwrap();
+        let clang_19 = driver(file.path(), "clang version 19.1.7\n");
+        let first = env_in(&root, &[("SDKROOT", "/sdk"), ("PWD", "/one")], "one");
+        let key = version_key_for("cc", compiler, &clang_19, &first).unwrap();
+
+        let elsewhere = env_in(
+            &root,
+            &[("SDKROOT", "/sdk"), ("PWD", "/two"), ("OLDPWD", "/one")],
+            "two",
+        );
+        assert_eq!(
+            version_key_for("cc", compiler, &clang_19, &elsewhere),
+            Some(key.clone())
+        );
+
+        let other_sdk = env_in(&root, &[("SDKROOT", "/other"), ("PWD", "/one")], "one");
+        let clang_20 = driver(file.path(), "clang version 20.1.0\n");
+        for other in [
+            version_key_for("cc", compiler, &clang_20, &first),
+            version_key_for("cc", compiler, &clang_19, &other_sdk),
+            version_key_for("nvcc", compiler, &clang_19, &first),
+        ] {
+            assert_ne!(other, Some(key.clone()));
+            assert_eq!(other.map(|key| key.len()), Some(64));
+        }
+        assert_eq!(
+            version_key_for("cc", "/nonexistent/kache-cc", &clang_19, &first),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_key_needs_the_compiler_to_be_the_driver() {
+        let root = TempDir::new().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let clang = root.path().join("clang-19");
+        std::fs::write(&clang, "driver").unwrap();
+        let wrapper = root.path().join("wrapper");
+        std::fs::write(&wrapper, "#!/bin/sh").unwrap();
+        let link = project.join("clang");
+        std::os::unix::fs::symlink(&clang, &link).unwrap();
+        let env = env_in(&root, &[], "project");
+        let key = |compiler: &Path, program: &Path| {
+            let driver = driver(program, "clang version 19.1.7\n");
+            version_key_for("cc", compiler.to_str().unwrap(), &driver, &env)
+        };
+
+        assert!(key(&clang, &clang).is_some());
+        // The driver may name itself through a link, or relative to the
+        // working directory.
+        assert_eq!(key(&clang, &link), key(&clang, &clang));
+        assert_eq!(key(&clang, Path::new("clang")), key(&clang, &clang));
+        assert!(key(&link, &clang).is_some());
+
+        // A wrapper whose dry run names the compiler it forwards to.
+        assert_eq!(key(&wrapper, &clang), None);
+        assert_eq!(key(&wrapper, Path::new("/nonexistent/clang")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_key_keeps_the_name_the_compiler_ran_under() {
+        let root = TempDir::new().unwrap();
+        let real = root.path().join("clang-19");
+        std::fs::write(&real, "compiler").unwrap();
+        let cc = root.path().join("cc");
+        std::os::unix::fs::symlink(&real, &cc).unwrap();
+        let env = env_in(&root, &[], "project");
+        let key = |compiler: &Path| {
+            let driver = driver(&real, "clang version 19.1.7\n");
+            version_key_for("cc", compiler.to_str().unwrap(), &driver, &env).unwrap()
+        };
+        let before = key(&real);
+        assert_ne!(key(&cc), before);
+
+        std::fs::write(&real, "another compiler").unwrap();
+        assert_ne!(key(&real), before, "a replaced compiler is asked again");
+    }
+
+    #[test]
+    fn a_version_line_is_read_back_only_from_its_own_record() {
+        let cache = TempDir::new().unwrap();
+        assert_eq!(load_version(cache.path(), "k"), None);
+        store_version(cache.path(), "k", "clang version 19.1.7");
+        assert_eq!(
+            load_version(cache.path(), "k").as_deref(),
+            Some("clang version 19.1.7")
+        );
+        let dir = cache.path().join(PROBE_SUBDIR);
+        assert!(dir.join("version-k.json").is_file());
+        assert_eq!(load(cache.path(), "k"), None);
+        assert_eq!(load_version(cache.path(), "other"), None);
+
+        std::fs::write(dir.join("version-bad.json"), b"{ not json").unwrap();
+        assert_eq!(load_version(cache.path(), "bad"), None);
+        std::fs::write(
+            dir.join("version-future.json"),
+            format!(
+                r#"{{"schema_version":{},"version_line":"clang"}}"#,
+                VERSION_MEMO_SCHEMA + 1
+            ),
+        )
+        .unwrap();
+        assert_eq!(load_version(cache.path(), "future"), None);
     }
 
     #[test]
@@ -428,6 +837,101 @@ mod tests {
     }
 
     #[test]
+    fn a_one_run_jobserver_does_not_split_the_probe_key() {
+        // `--jobserver-fds` is the older spelling and only holds descriptors.
+        let compile = |auth: &str, fds: &str| {
+            [
+                ("SDKROOT".to_string(), "/sdk".to_string()),
+                (
+                    "CARGO_MAKEFLAGS".to_string(),
+                    format!("-j --jobserver-fds={fds} --jobserver-auth={fds}"),
+                ),
+                (
+                    "MAKEFLAGS".to_string(),
+                    format!("-j4 --jobserver-auth={auth}"),
+                ),
+                ("MFLAGS".to_string(), format!("-j4 --jobserver-auth={auth}")),
+            ]
+        };
+        let first = fingerprint_env(compile("82,83", "82,83").into_iter());
+        // The daemon's next descriptors, GNU make 4.4's FIFO, the one mach
+        // makes in a new directory, make's semaphore on Windows and mach's.
+        for (auth, fds) in [
+            ("120,121", "120,121"),
+            ("fifo:/tmp/GmFIFO4242", "3,4"),
+            ("fifo:/tmp/jobserver7x2k/fifo", "3,4"),
+            ("fifo:/tmp/a,b/GmFIFO4242", "3,4"),
+            ("gmake_semaphore_4242", "5,6"),
+            ("gmake_semaphore_4243_0f3a9c", "5,6"),
+        ] {
+            assert_eq!(
+                fingerprint_env(compile(auth, fds).into_iter()),
+                first,
+                "{auth}"
+            );
+        }
+        // Records written for descriptors keep their keys.
+        assert_eq!(
+            fingerprint_env_value("MAKEFLAGS", "-j4 --jobserver-auth=82,83".to_string()),
+            "-j4 --jobserver-auth=fds"
+        );
+    }
+
+    #[test]
+    fn machs_process_id_does_not_split_the_probe_key() {
+        let build = |pid: &str| {
+            fingerprint_env(
+                [
+                    ("MACH_MAIN_PID".to_string(), pid.to_string()),
+                    ("SDKROOT".to_string(), "/sdk".to_string()),
+                ]
+                .into_iter(),
+            )
+        };
+        assert_eq!(build("4242"), build("4243"));
+    }
+
+    #[test]
+    fn jobserver_variables_still_key_everything_but_a_one_run_jobserver() {
+        let fingerprint = |name: &str, value: &str| {
+            fingerprint_env([(name.to_string(), value.to_string())].into_iter())
+        };
+        for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+            for (one, other) in [
+                ("-j2 --jobserver-auth=3,4", "-j4 --jobserver-auth=3,4"),
+                // A value in no form make hands out stays as written.
+                ("--jobserver-auth=3,x", "--jobserver-auth=4,x"),
+                ("--jobserver-auth=x,3", "--jobserver-auth=x,4"),
+                ("--jobserver-auth=3,", "--jobserver-auth=4,"),
+                ("--jobserver-auth=,3", "--jobserver-auth=,4"),
+                ("--jobserver-auth=-2,-2", "--jobserver-auth=3,4"),
+                ("--jobserver-auth=", "--jobserver-auth=3,4"),
+                // A tab separates no flags: the token holds more than a jobserver.
+                (
+                    "--jobserver-auth=fifo:/tmp/a\t-j2",
+                    "--jobserver-auth=fifo:/tmp/a\t-j8",
+                ),
+                (
+                    "--jobserver-auth=semaphore\t-j2",
+                    "--jobserver-auth=semaphore\t-j8",
+                ),
+                // Only a token that starts with the flag names a jobserver.
+                ("X=--jobserver-auth=3,4", "X=--jobserver-auth=5,6"),
+            ] {
+                assert_ne!(fingerprint(name, one), fingerprint(name, other), "{one}");
+            }
+            assert_ne!(
+                fingerprint(name, "--jobserver-auth=3,4"),
+                fingerprint("OTHER", "x")
+            );
+        }
+        assert_ne!(
+            fingerprint("PROBE_FLAGS", "--jobserver-auth=3,4"),
+            fingerprint("PROBE_FLAGS", "--jobserver-auth=5,6")
+        );
+    }
+
+    #[test]
     fn is_volatile_env_name_flags_equals_and_kache_internal_vars() {
         assert!(is_volatile_env_name("=C:"));
         assert!(is_volatile_env_name("=ExitCode"));
@@ -435,6 +939,8 @@ mod tests {
         assert!(is_volatile_env_name("KACHE_FAMILY_PROBE_ACTIVE"));
         assert!(is_volatile_env_name("KACHE_CACHE_DIR"));
         assert!(is_volatile_env_name("KACHE_CONFIG"));
+        assert!(is_volatile_env_name("MACH_MAIN_PID"));
+        assert!(!is_volatile_env_name("MACH"));
         assert!(!is_volatile_env_name("PATH"));
         assert!(!is_volatile_env_name("SDKROOT"));
         assert!(!is_volatile_env_name("A=B"));
@@ -474,8 +980,9 @@ mod tests {
 
     #[test]
     fn probe_key_isolated_returns_valid_hash_and_bails_on_missing() {
-        let compiler = NamedTempFile::new().unwrap();
-        let path_str = compiler.path().to_str().unwrap();
+        // Only the executable path and metadata enter the key.
+        let compiler = std::env::current_exe().unwrap();
+        let path_str = compiler.to_str().unwrap();
 
         let k1 = probe_key_isolated("cc-family", path_str).unwrap();
         assert_eq!(k1.len(), 64, "Blake3 hex digest must be 64 characters");

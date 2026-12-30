@@ -157,7 +157,7 @@ impl RunningProgram {
     fn assert_running(&mut self, executable: &Path) {
         if let Some(status) = self.0.try_wait().unwrap() {
             panic!(
-                "process fixture {} exited after launch: {status}",
+                "process fixture exited before it was seen running: {status} ({})",
                 executable.display()
             );
         }
@@ -204,6 +204,15 @@ fn a_running_program_is_killed_and_reaped_on_drop() {
     // ESRCH means no zombie remains.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[should_panic(expected = "exited before it was seen running: exit status: 1")]
+fn an_early_exit_is_reported_with_its_status_not_as_a_scan_timeout() {
+    let mut child = RunningProgram(std::process::Command::new("false").spawn().unwrap());
+    child.0.wait().unwrap();
+    child.assert_running(Path::new("/never/running"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -130,7 +130,7 @@ kache clean --units target --yes
 
 `--units` (also `--artifacts`) removes known obsolete build units from intact tracked targets. A path selects the target directory or its workspace. Without a path it selects all live tracked targets. It cannot be combined with `--cache`, `--crate`, `--stale`, `--orphans` or `--stale-schema`.
 
-A successful supported Cargo `build` or `check` command supplies the receipt, including its Fresh artifacts. Cleanup preserves the recorded command's live units, other profiles and unknown units. Missing or changed evidence keeps everything. The preview explains why a target cannot be cleaned and how to capture a receipt. It asks before removal; `--yes` confirms, `--json` previews unless confirmed, and `--dry-run` always previews. See [Recorded-command cleanup](/docs/getting-started/configuration#recorded-command-cleanup) for the scope and safety checks.
+A successful supported Cargo `build` or `check` command supplies the receipt, including its Fresh artifacts. Cleanup preserves the recorded command's live units, other profiles and unknown units. Missing or changed evidence keeps everything the receipt covers. `--units` also removes the units of dependency versions the workspace's `Cargo.lock` no longer lists, and the units built on them, with or without a receipt; see [Outdated dependency units](/docs/getting-started/configuration#outdated-dependency-units). The preview explains why a target cannot be cleaned and how to capture a receipt. It asks before removal; `--yes` confirms, `--json` previews unless confirmed, and `--dry-run` always previews. See [Recorded-command cleanup](/docs/getting-started/configuration#recorded-command-cleanup) for the scope and safety checks.
 
 ### The cache
 
@@ -139,9 +139,9 @@ kache clean --cache --dry-run
 kache clean --cache
 ```
 
-`--cache` empties the main store instead of removing target directories; volume shards keep their entries. It asks first, and without a terminal it removes nothing unless `--yes` is set. It also deletes the index files kept after index corruption, and says how many before it asks. It removes hermetic build-script runs that no target directory links to. Tracked target directories stay tracked.
+`--cache` empties the main store instead of removing target directories; volume shards keep their entries. It asks first, and without a terminal it removes nothing unless `--yes` is set. It also deletes the index files kept after index corruption, and says how many before it asks. It removes hermetic build-script runs that no target directory links to, and the incremental sessions kept for seeding (`incremental-seeds/`), whose size it reports before it asks. Tracked target directories stay tracked.
 
-You rarely need `--cache`: the daemon evicts entries on its own to keep the cache under `cache.local_max_size`, starting with stale, rarely hit entries that free the most space. For scripts, `--cache --stale 30d` evicts entries older than that and `--cache --stale-schema` removes entries created with old or unrecorded key schemas, both without asking; `--crate serde` removes one crate's entries after asking.
+You rarely need `--cache`: the daemon evicts entries on its own to keep the cache under `cache.local_max_size`, starting with entries of dependency versions no tracked checkout's `Cargo.lock` lists, then stale, rarely hit entries that free the most space. Within that step, entries stored or hit in the last two hours go last, except executables that were never hit; see [Storage](/docs/getting-started/storage). For scripts, `--cache --stale 30d` evicts entries older than that and `--cache --stale-schema` removes entries created with old or unrecorded key schemas, both without asking; `--crate serde` removes one crate's entries after asking.
 
 Eviction affects only the local store. It also sweeps each `[cache.volumes]` shard against that shard's own budget; see [Configuration: Volume shards](/docs/getting-started/configuration#volume-shards). `--stale-schema` sweeps only the main store.
 
@@ -183,7 +183,7 @@ kache init --yes
 
 Init shows a setup plan and asks once before applying it. Replacing another Cargo wrapper requires a separate confirmation. `--yes` accepts both. If stdin has no answers, init exits 1 before changing files or services and prints the same command with `--yes`. Init backs up a file before it edits it, but not a file the same run created. Besides `rustc-wrapper`, init adds `HOST_CC` / `HOST_CXX` / `CC_KNOWN_WRAPPER_CUSTOM` under Cargo `[env]` when those keys are absent. On Windows it adds only `CC_KNOWN_WRAPPER_CUSTOM`. It never sets `CC` or `CXX`.
 
-On Unix, when `build.rustc-wrapper` is `kache` and `~/.local/lib/kache/shims` holds a `rustdoc` link, init sets `build.rustdoc` to that link and backs up the Cargo config first. Cargo then runs `cargo doc` through Kache. Documentation caching requires compatible unstable Cargo flags; Rust 1.99 currently passes through. See [Rust documentation](/docs/getting-started/rustdoc) for setup and compatibility. Init does not replace a `build.rustdoc` value you already set. `--no-shell` skips this edit. Windows has no compiler shims, so `cargo doc` is not cached there.
+On Unix, when `build.rustc-wrapper` is `kache` and `~/.local/lib/kache/shims` holds a `rustdoc` link, init sets `build.rustdoc` to that link and backs up the Cargo config first. Cargo then runs `cargo doc` through Kache. Documentation caching requires Cargo to invoke rustdoc with the supported unstable merge modes. See [Rust documentation](/docs/getting-started/rustdoc) for setup and compatibility. Init does not replace a `build.rustdoc` value you already set. `--no-shell` skips this edit. Windows has no compiler shims, so `cargo doc` is not cached there.
 
 On Unix, init also configures test pacing: it exports `CARGO_TARGET_<HOST>_RUNNER="kache test-runner"` from the same shell startup files the C/C++ setup edits, so `cargo test` in every project waits for the scheduler's slots. A value you already export stays. `--no-shell` skips both edits. See [Test runner](/docs/getting-started/configuration#test-runner).
 
@@ -229,7 +229,7 @@ kache doctor --repair
 - `--verify` checks entries, blobs, and metadata. It exits 1 while corrupted entries or index mismatches remain, so a scheduled job can gate on it. Orphan blobs do not count.
 - `--probe` compiles a small Rust library, removes its output, then checks that the second invocation restores identical bytes without running the compiler. It uses an isolated temporary cache and configuration, never accesses the remote, and removes its files afterwards. Each wrapped invocation has a 30-second deadline. It can also run with `--json`; findings appear in `checks` and `issues`.
 - `--checksums` also hashes blob contents and implies `--verify`.
-- `--repair` removes corrupted entries, reconciles the index with the entries on disk, reclaims orphan blobs, prunes stale C/C++ memos, input predictions and old file hashes, and compacts a large, sparse index when disk space allows. It implies `--verify`.
+- `--repair` removes corrupted entries, reconciles the index with the entries on disk, reclaims orphan blobs and what an interrupted eviction left behind, prunes stale C/C++ memos, input predictions, and file hashes that are old or belong to a removed directory, and compacts a large, sparse index when disk space allows. It implies `--verify`.
 - `--repair-build-scripts <TARGET_DIR>` is available since v2.1.0 on Linux and macOS. It validates an idle Cargo target's Kache launchers and preserved scripts, holds Cargo's profile locks, then atomically retargets their records to a new copy of the current engine. Old pins and real scripts are kept. It runs separately from the other doctor actions and has no JSON form. For older releases, use the [package cleanup](/docs/getting-started/troubleshooting#repair-an-invalid-build-script-launcher).
 
 `--purge-sccache` and `--repair` delete data. Check what they will remove before running them.
@@ -246,7 +246,7 @@ When a daemon answers, doctor compares its reported configuration with this proc
 
 If a build emitted a store-open warning in the last 24 hours, "Store warning history" shows when it was recorded, even when the database opens now. The marker retains no error details or Kache version. This history is informational and requires the same temporary directory. If a build still fails, rerun it with `KACHE_LOG_FILE=kache=debug,kache_store=debug` and inspect `kache.log` (see [diagnostic logs](/docs/daemon/lifecycle)).
 
-Doctor also reports, for information, how many misses in the latest build differ from the same crates built in another checkout ("Other checkouts"); `kache explain` says what to set. It reports where the running binary is installed ("Install path"), whether the C/C++ shims are active, broken, not first on `PATH` or not installed, and whether the login service runs a binary that no longer exists, is not executable, or is a different file from the running Kache. Run `kache daemon install` to fix the last one.
+Doctor also reports, for information, how many misses in the latest build differ from the same crates built in another checkout ("Other checkouts"); `kache explain` says what to set. It reports where the running binary is installed ("Install path"), whether the C/C++ shims are active, broken, not first on `PATH` or not installed, and whether the login service runs a binary that no longer exists, is not executable, or is a different file from the running Kache. Run `kache daemon install` to fix the last one. On Windows it reports whether the workspace, Cargo home and target directory provide a usable NTFS or ReFS identity ("File-hash memo"). On unsupported filesystems every cache key reads its inputs again. It reports the median time the latest build spent computing a cache key and how many files those keys read ("Key time"). A median of 250 ms or more fails; set `KACHE_PHASE_TRACE_DIR` for one build to see which phase is slow.
 
 With a remote configured, `kache doctor` also asks it for an object that is never written. A miss passes: the store answered and accepted the credentials. A failure names the likely cause when the store says, such as expired credentials, a secret key that does not match, a clock too far from the store's, the bucket's real region, or a bucket that does not exist. An S3 endpoint that uses plain `http://` to another machine fails its own check. For S3, a pass names where the credentials came from, and a selected AWS profile that cannot supply credentials fails the check with the profile and the cause.
 
@@ -267,6 +267,7 @@ Options:
 | --- | --- |
 | `--manifest-path <PATH>` | Cargo manifest whose workspace members filter what is pushed and, with `--workspace`, what is pulled. Defaults to `./Cargo.toml` when it exists; without one, pushes are not filtered and `--workspace` fails |
 | `--pull` | Skip uploads |
+| `--prefer-manifest` | With `--pull`, try a [build manifest](/docs/remote-cache/sync#filtering) before listing dependencies. Conflicts with `--all` and `--workspace` |
 | `--push` | Skip downloads |
 | `--dry-run`, `-n` | Plan without transfer |
 | `--all` | Ignore normal pull filtering |
@@ -359,13 +360,19 @@ kache stats --last-build --root "$PWD"
 
 `kache stats` (alias `status`) groups its summary into Builds, Lifetime, Storage and Services. The Builds section shows local, prefetched and remote hit counts, duplicates and misses in its `Sources` row. When a [read-only store](/docs/getting-started/configuration#read-only-store) served some of the local hits, the row says how many; JSON carries that count as `readonly_hits`, and the full report as `summary.readonly_hits`. Those hits are already counted in `local_hits`, so do not add the two. `Cache` counts registered, deduplicated blob bytes. GC compares them with `Limit`, leaving out blobs that a `target/` directory still holds as a clone, because evicting those frees no disk; `On disk` shows that split, so `Cache` can stay above `Limit` with nothing left to evict. `Volume` shows the free and total space of the volume holding the cache, and whether [free-space recovery](/docs/getting-started/configuration#target-directory-cleanup) is on; JSON carries it as `volume` (`total_bytes`, `free_bytes`, `recovery_floor_bytes`, `below_floor`, `recovers_targets`), absent when the volume probe is unavailable. Free space counts bytes available to the caller; on Windows, total capacity also reflects per-user quotas. `Dedup` shows logical entry bytes and the space saved by sharing blobs. `By time` weights hits by compile work, and `Miss time` shows the time spent on misses with its share of wrapper time. Index size and WAL size stay in the summary; rowid high-water marks appear under `--full` and in JSON. `--full` prints the full build report described below.
 
+Both hit rates include a compile when the lookup missed and Kache then declined to store its output. A skip without a cache key or a recorded skip reason stays outside the rates. The full report keeps the skip reason under `bypass`.
+
 Below the window's rows, a section starting with `Since` shows totals since kache began counting: compile time avoided and the number of hits, bytes restored by reflink or hardlink against bytes copied, and store bytes GC removed, split into automatic runs (the daemon and the auto-GC worker) and `kache gc` runs you started. The event log rotates by size, so each rotation adds the events it drops to `savings.json` in the cache dir, and each GC run that frees bytes adds them there too. The totals are that file plus the events the log still holds, and volume shards add their own GC totals. The section is left out until something is counted. A crash between a rotation and its update of `savings.json` loses those events from the totals; nothing is ever counted twice. A corrupt `savings.json` is moved to `savings.json.corrupt` and counting starts over; one written by a newer kache is left alone. `kache stats --json` carries the same figures in a `lifetime` object (`since`, `hits`, `hit_compile_time_ms`, `zero_copy_bytes`, `copied_bytes`, `pruned_automatic_bytes`, `pruned_requested_bytes`).
 
 `--since` accepts `s`, `m`, `h`, and `d` units (`90s`, `15m`, `2h`, `7d`). A bare number is hours. The default is `24h`. The counters and the `last ...` label both describe the requested window. A value that does not parse, or 0, is an argument error. A window reaches past the event log's size rotation: each rotation also keeps the lines it drops as a compressed segment in `events.jsonl.archive/` next to the log. Each rotation prunes the archive to `cache.event_archive_days` (8 by default) and `cache.event_archive_max_size` (512 MiB).
 
 `--last-build` shows the detailed report for the latest recorded activity session. Add `--root` to choose a build tree; without it, the latest event across all roots chooses the session. It cannot be combined with `--since`. With `--json`, the stats envelope contains a `report` object using the build report schema below.
 
-`--record` also appends one JSON line to `telemetry/sessions.jsonl` in the cache dir. The line holds the report's summary and timing breakdown, and the machine's load average, CPUs and index size at that moment. The root is stored as a hash. The runtime dir a CI job deletes on exit is where the report reads its events; this line is what survives on the machine. `KACHE_RECORD_SESSIONS=1` or `[cache] record_sessions = true` makes every report record the same way without the flag, and appends each GC run to `telemetry/gc-runs.jsonl`; it is off by default. With neither, the command writes nothing.
+When you run a build through Kache's Cargo shim or `kache cargo`, the JSON report records the launch time, process ID, working directory and a shortened argument list. For `--last-build`, read `meta.session.commands` in launch order. For a time window, read `meta.commands`. Each attributed crate record carries its own `cargo_command`, including when commands overlapped. Only commands with retained compiler events appear. Older events and builds using only `RUSTC_WRAPPER` can lack attribution.
+
+The argument list includes the Cargo subcommand and recognized switches such as `--workspace`. Recording stops at the first positional argument, option with a value, unknown option or `--` after the subcommand.
+
+`--record` also appends one JSON line to `telemetry/sessions.jsonl` in the cache dir. The line holds the report's summary and timing breakdown, and the machine's load average, CPUs and index size at that moment. The root is stored as a hash. The runtime dir a CI job deletes on exit is where the report reads its events; this line is what survives on the machine. `KACHE_RECORD_SESSIONS=1` or `[cache] record_sessions = true` makes every report record the same way without the flag, and appends each GC run to `telemetry/gc-runs.jsonl`; it is off by default. With neither, no session is recorded.
 
 ### The full report
 
@@ -388,7 +395,7 @@ kache stats --format trace --output trace.json
 | `--top` | `10` | Number of ranked entries |
 | `--redact` | off | Replace cache keys, roots, object keys, and object paths with `redacted` |
 
-`trace`, `perfetto`, and `chrome-trace` select the same trace representation. `kache report` takes the same flags and prints the same report, for scripts written before `--full`. The JSON contract is documented by [`report.schema.json`](https://github.com/kunobi-ninja/kache/blob/main/docs/commands/report.schema.json).
+`trace`, `perfetto`, and `chrome-trace` select the same trace representation. `kache report` takes the same flags and prints the same report, for scripts written before `--full`. The prefetch section also credits a local hit when a prefetch receipt shows that the key arrived by the build’s first demand for it in the report window. Each imported key earns credit once per prefetch session. Read-only hits and older events that omit the local store source keep their local attribution. Reports filtered by root or build use only the hit sources recorded by the wrapper. The JSON contract is documented by [`report.schema.json`](https://github.com/kunobi-ninja/kache/blob/main/docs/commands/report.schema.json).
 
 `--last-build` selects by the latest compiler event timestamp across the retained log, including events older than 24 hours. It includes only that root and session ID. For local or older events without session IDs, it infers a session from overlapping compiler activity and gaps shorter than five minutes, stopping at an event with a recorded ID. The report states which rule it used. `--root` limits the search to that tree and its descendants; the selected session still belongs to one exact root.
 
@@ -409,9 +416,9 @@ Events at schema 27 also carry `scheduler_decisions`. The same records appear in
 
 Capacity records include the largest slot request, the fewest free slots observed by the existing scans, the pool size, the lowest pressure ceiling and the strongest pressure reading used during admission. These extrema can come from different scans. A successful scan may stop once enough slots are free, so observed availability is a lower bound. Priority and queue age appear only when the request used them. Missing observations stay unknown. These records describe the completed invocation, not current machine pressure.
 
-`kache stats` identifies the longest retained scheduler wait. Full reports name up to three waits of at least one second. Traces split flight and capacity waits inside the scheduler-wait phase. Older events keep their recorded timings and show unknown causes and outcomes. Recording uses existing admission observations; cache hits do not trigger new process or system sampling.
+`kache stats` identifies the longest retained scheduler wait, including waits of pass-through, skipped and failed runs. Full reports name up to three waits of at least one second. Traces split flight and capacity waits inside the scheduler-wait phase. Older events keep their recorded timings and show unknown causes and outcomes. Recording uses existing admission observations; cache hits do not trigger new process or system sampling.
 
-Every report format totals the wrapper's phases per crate: startup, key computation, lookup, scheduler wait, restore or store, and the unattributed remainder. Startup runs from process start to wrapper entry. Key computation splits out the rustc dep-info pre-pass by time and run count. Scheduler wait is the flight join plus permit acquisition. Unattributed is wrapper overhead minus every measured phase, where overhead excludes the compile on a compiled crate and is the whole wrapper time on a hit. Events written by wrappers before schema 17 report zero startup, dep-info and wait time.
+Every report format totals the wrapper's phases per crate: startup, key computation, lookup, scheduler wait, restore or store, and the unattributed remainder. Startup runs from process start to wrapper entry. Key computation splits out the rustc dep-info pre-pass by time and run count. Scheduler wait is the flight join plus permit acquisition. Unattributed is wrapper overhead minus every measured phase, where overhead excludes the compile on a compiled crate and is the whole wrapper time on a hit. Scheduler wait also totals the waits of pass-through, skipped and failed runs. Markdown and GitHub reports show those runs' wrapper time as its own row, "Other runs that waited (wrapper total)". Text, Markdown and GitHub reports show the scheduler-wait row even when only pass-through, skipped or failed runs waited. Events written by wrappers before schema 17 report zero startup, dep-info and wait time.
 
 In the trace output each crate slice carries these numbers in its `args`. In JSON output, each `all_events`, `top_misses` and `top_hits` row carries them under the same names. The trace output nests one `X` slice per phase on the same lane, in this order: `startup`, `key` (with `dep-info` as its child), `lookup`, `wait`, `compile` on compiled crates, then `restore` or `store`. Phase offsets accumulate from the crate slice's start in that order; the wrapper records durations, not start times, so a phase sits where it lands in the sum. The gap after the last phase is the unattributed remainder. Durations are whole milliseconds, so a phase under 1 ms has no slice. A remote transfer that has both a start and a finish follows the crate slices as an async `b`/`e` pair with category `kache.transfer`.
 
@@ -424,7 +431,7 @@ kache telemetry write ./cache-otlp
 kache telemetry write ./cache-otlp --scenario bench-firefox --phase warm
 ```
 
-Writes `metrics.otlp.json` and `schema_version` for Kartero. Metric names are `kache.cache.*` / `kache.prefetch.*` (scope `kache.cache`), never `kache.bench.*`. `--scenario` must match `kache.bench.project`. `--phase` is `cold`, `warm-same-tree`, `warm`, or `pull` so dumps from the same scenario do not collide. The rustc wrapper does not write these files.
+Writes `metrics.otlp.json` and `schema_version` for Kartero. Metric names are `kache.cache.*` / `kache.prefetch.*` (scope `kache.cache`), never `kache.bench.*`. `--scenario` must match `kache.bench.project`. `--phase` is `cold`, `warm-same-tree`, `warm`, `fresh-runner`, or `pull` so dumps from the same scenario do not collide. The rustc wrapper does not write these files.
 
 The payload also carries this host's shared cache: registered blob bytes (`kache.cache.store.physical_size`), index and WAL size, and a rowid high-water mark per table (`kache.cache.index.*`; it is not a row count). `kache.cache.store.size` counts logical entry bytes; GC compares the physical blob figure with `kache.cache.store.max`. Last-run GC gauges include duration, pinned and unreclaimable entries, bytes held by target directories, failed evictions, stale WAL snapshot failures, and recently accessed entries skipped before reading their metadata. The read-only index probe has a 25 ms lock timeout; unavailable figures are omitted.
 
@@ -438,7 +445,7 @@ kache key diff a.json b.json
 
 `kache key explain` prints the strings one rustc invocation contributes to its cache key. It does not run rustc. Put the rustc path and its arguments after `--`. `--rustc-version` or `--rustc-version-file` supplies `rustc -vV` text when the host line belongs in the document. Without either, that line is left out. The two version flags cannot be combined.
 
-`kache key diff` reads two of those documents and prints the fields that differ. Matching inputs print nothing.
+`kache key diff` reads two of those documents and prints the fields that differ. Matching inputs print nothing. To compare the concrete link inputs recorded by two builds, use `kache key diff --link-trace <crate> first.log second.log`. See [capturing key traces](/docs/how-it-works/cache-key).
 
 ## `kache explain`
 
@@ -457,7 +464,8 @@ kache --json explain
 
 Without a crate, `explain` reads the latest recorded build and says why it missed:
 
-- how many misses it had, against the build before it of the same tree, and the share with no recorded cause
+- how many misses it had, against the build before it of the same tree, and the share that recorded no details
+- which crates missed with a separate local key because their output contains a checkout path (JSON `checkout_hint`)
 - its misses grouped by cause, costliest compile time first, with the crates in each group
 - what would help with each cause
 - crates that keep missing across builds of the tree
@@ -470,9 +478,14 @@ Without a crate, `explain` reads the latest recorded build and says why it misse
 | built before with this exact key, but the entry was gone | Nothing in its inputs changed; the entry was evicted or never reached this machine |
 | downstream of a crate | A dependency changed and every crate built on it recompiled; the crate where the change started is named |
 | own inputs changed | Its sources, compiler flags, profile or features, an environment variable it reads, its linker, or its path remapping changed |
-| differs from the build in another checkout | The first build of the crate in this tree, and its inputs differ from the same crate built in another checkout. `kache explain <crate>` names the input. A path into the checkout that Kache did not map needs `KACHE_BASE_DIR`; a generated C or C++ library may need prefix maps or [deterministic archive settings](/docs/getting-started/troubleshooting#native-archives-change-on-every-clean-build); a flag or file that really differs needs nothing |
+| own inputs changed: an input outside the recorded groups | Every input group both compiles recorded matches, but the key does not. It can be `KACHE_KEY_SALT`, a file declared in `extra_inputs`, a variable named in `KACHE_KEY_ENV_VARS` or, if only one compile recorded it, the terminal width |
+| differs from the build in another checkout | The first build of the crate in this tree, and its inputs differ from the same crate built in another checkout. `kache explain <crate>` names the input. A path into the checkout but outside the workspace and the target directory, which Kache already maps, needs `KACHE_BASE_DIR`; a generated C or C++ library may need prefix maps or [deterministic archive settings](/docs/getting-started/troubleshooting#native-archives-change-on-every-clean-build); a flag or file that really differs needs nothing |
+| Cargo's file-name hash differs from the build in another tree, or from an earlier build of this tree | The rustflags or `cargo rustc` arguments differ, for this crate or one it is built on. Cargo hashes them into the file names, and the names are part of the key, so every crate built on one with another name misses too. Crates whose other inputs also differ get their own line. If the flags hold a path, such as `-L <checkout>/build`, use one that is the same in both builds. Flags that are meant to differ need nothing |
 | no earlier compile | The first build of the crate in this tree, or older history was rotated away |
-| miss details were not recorded | The retained event lacks key-comparison details; `[cache] explain_miss = true` records them from the next build. Older releases call this unexplained |
+| first compile of this Cargo unit | The crate was built in this tree before, but not with these dependencies, features, profile, version, rustflags or Cargo command. Cargo gives the crate a new unit, and every crate built on it gets one too, so there is no earlier compile to compare |
+| C or C++ object compiled before under another key | The same Kache version compiled the same object file in this tree, and the key was another. Kache does not record which input changed: it can be the source, a header, a flag, the compiler, `KACHE_KEY_SALT` or a variable named in `KACHE_KEY_ENV_VARS`. To find it, run both builds with `KACHE_LOG=trace` and compare their `[key:...]` lines |
+| no input change found in recorded details | The crate or file was compiled in this tree before, but nothing recorded says why it missed: no earlier compile is certain to be the same unit or object, its key did not change, or another Kache version recorded it. For C and C++, the trace comparison above can still find the input |
+| miss details were not recorded | The compile has no details to compare. `[cache] explain_miss = true` records them from the next build; the report suggests it only when it is off and no compile of the build recorded any. Kache records none for build scripts and rustdoc. Older releases call this unexplained |
 
 The report shows the Kache versions that recorded the build alongside the installed version. "Earlier Kache bugs" separates recognized failures from releases before a known fix. The old prediction-metadata migration failure was fixed in v2.0.0-rc.3: Kache rebuilds those predictions and keeps compiled cache entries. There is no need to clear the cache. The same failure recorded by RC.3 or later remains a normal error, as do records whose producer version is unknown.
 
@@ -502,6 +515,10 @@ When the crate's newest compile was not cached, such as an edit rebuild that rus
 
 Terminal and JSON output share the diagnosis and dependency analysis. For a recorded miss, JSON includes `dependency_chain` with changed dependencies, endpoints, and any traversal limit. An unresolved endpoint is not a confirmed cause. `dependency_recording_missing` indicates when setting `explain_miss = true` under `[cache]` and rebuilding can provide the missing dependency evidence.
 
+If the missed key is specific to one checkout, `explain <crate>` says so even after the entry is gone. Other checkouts cannot reuse that output.
+
+When the key of the miss contains a path into its own checkout, a hint names the key fields and which directory each path is in, such as `args (out_dir)`. Another checkout then computes another key and misses. This happens to inputs Kache hashes without path mapping, such as a `cargo::rustc-cfg` value that a build script fills with an absolute path. The event log records the same names in `path_tainted_fields`, never the paths, and does not need `explain_miss`. Paths that belong in the key are not reported, such as the value of `env!("CARGO_MANIFEST_DIR")`. A `base_dir` that every checkout uses, such as an SDK, is reported although it only matters on a machine that has it elsewhere.
+
 The first build in a second clone or worktree has no earlier build of the crate in its own tree. In that case `explain` compares the miss with the most recent build of the same compilation unit in another build tree, usually the other checkout. The output names that tree and gives one of these verdicts:
 
 - The crate's own input groups differ.
@@ -512,7 +529,7 @@ It then walks the dependency cascade through the builds the other tree used. It 
 
 Build trees are matched by Cargo's unit id. It is the same for a workspace member in every checkout of a project, and for a registry crate built the same way in unrelated projects. Kache records it only with `[cache] explain_miss` on, so both builds need it. A build of the crate in the same tree is always preferred.
 
-> A crate that depends on a path crate outside the workspace root, or is built with `RUSTFLAGS` that contain the checkout path, gets a different unit id in each checkout. It has no comparison.
+> A crate that depends on a path crate outside the workspace root gets a different unit id in each checkout. It has no comparison. Neither does one built with other `RUSTFLAGS`, such as flags that contain the checkout path. Cargo's metadata hash still matches there, so a hint says that the flags differ, and names any other input that does.
 
 ## `kache telemetry push`
 
@@ -611,11 +628,11 @@ kache config set --project cache.local_only true
 kache config unset --project cache.local_only
 ```
 
-Without a subcommand, opens the interactive editor. The subcommands read or edit the selected TOML file without starting a daemon. `get` and `list` show explicit file values, excluding environment overrides, host settings and defaults. A missing key makes `get` or `unset` fail.
+Without a subcommand, opens the interactive editor. The subcommands read or edit the selected TOML file without starting a daemon. `get` and `list` show explicit file values, excluding environment overrides, inherited user settings, host settings and defaults. A missing key makes `get` or `unset` fail.
 
 Each subcommand accepts `--project`, `--global`, or `--file PATH`. Without one, it uses Kache's normal config-file selection. `--project` selects the nearest existing `.kache.toml`, or creates it in the current directory when setting a value. `--global` selects the user config and ignores `KACHE_CONFIG` and project files. `--file` selects an explicit path. These selectors cannot be combined.
 
-`set` validates known keys and their TOML types. Boolean, number and array values use TOML syntax; strings such as `50GiB` can be unquoted. Workspace declarations and entire tables are edited directly in TOML. Edits preserve comments and other keys, follow existing file symlinks, and replace the file atomically under a writer lock. Invalid TOML is refused. All subcommands support `--json`; the interactive editor does not. See [Configuration](/docs/getting-started/configuration).
+`set` validates known keys and their TOML types. Boolean, number and array values use TOML syntax; strings such as `50GiB` can be unquoted. Workspace declarations and entire tables are edited directly in TOML. `inherit` can be set only in a `.kache.toml`. Edits preserve comments and other keys, follow existing file symlinks, and replace the file atomically under a writer lock. Invalid TOML is refused. All subcommands support `--json`; the interactive editor does not. See [Configuration](/docs/getting-started/configuration).
 
 ## `kache login`
 

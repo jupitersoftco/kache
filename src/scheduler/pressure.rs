@@ -11,7 +11,10 @@
 //! [`ask`]); compiles already running keep their slots when it falls below
 //! what they hold. Bounded recovery admission uses the compile's own weight
 //! instead. Slots running tests hold still count against that need as
-//! before, so a test waiting on a compile cannot stall it.
+//! before, so a test waiting on a compile cannot stall it. With
+//! [`TestPressureScope`] on, test leases ask the same way among the test
+//! slots, counting idle compile reserve slots as free, and hand back the
+//! slots above the ceiling once admitted.
 //!
 //! - macOS: the kernel's own verdict, `kern.memorystatus_vm_pressure_level`,
 //!   at warning or critical.
@@ -20,6 +23,11 @@
 //!   stalled that long is critical. The cgroup's own `memory.pressure` is
 //!   read when there is one, so a container sees its limit rather than the
 //!   host's.
+//! - Windows: `GlobalMemoryStatusEx`. Less than [`WINDOWS_WARNING`] percent
+//!   of physical memory available, or of the commit limit left, is a
+//!   warning; less than [`WINDOWS_CRITICAL`] percent is critical. Available
+//!   memory includes the standby cache Windows hands back at once, and a
+//!   commit charge at its limit fails allocations even with memory free.
 //! - Elsewhere, and when nothing can be read: unknown, which leaves the
 //!   ceiling where it is.
 
@@ -44,7 +52,18 @@ pub(crate) const SETTLE: Duration = Duration::from_secs(10);
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const PSI_AVG10: f64 = 10.0;
 
-/// `[cache] scheduler_memory_pressure`, set once at wrapper startup.
+/// Percent of physical memory available, or of the commit limit left,
+/// below which Windows counts as under pressure.
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_WARNING: u64 = 10;
+
+/// Percent below which Windows counts as critically short.
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_CRITICAL: u64 = 5;
+
+/// Whether the check is on when no [`InvocationPressureScope`] is active:
+/// always, outside tests. The wrapper and the test runner apply
+/// `[cache] scheduler_memory_pressure` through that scope.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
@@ -78,11 +97,42 @@ impl Drop for InvocationPressureScope {
     }
 }
 
+thread_local! {
+    static TESTS_FOLLOW_PRESSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The experimental `[cache] scheduler_test_memory_pressure` for the test
+/// leases this thread takes. Off unless entered.
+pub(crate) struct TestPressureScope {
+    previous: bool,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl TestPressureScope {
+    pub(crate) fn enter(enabled: bool) -> Self {
+        Self {
+            previous: TESTS_FOLLOW_PRESSURE.with(|slot| slot.replace(enabled)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for TestPressureScope {
+    fn drop(&mut self) {
+        TESTS_FOLLOW_PRESSURE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Whether test leases taken on this thread keep within the ceiling.
+pub(crate) fn tests_follow_pressure() -> bool {
+    TESTS_FOLLOW_PRESSURE.with(std::cell::Cell::get)
+}
+
 /// What one reading says about memory. Systems without a reading only ever
 /// produce [`Level::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "linux")),
+    not(any(test, windows, target_os = "macos", target_os = "linux")),
     allow(dead_code)
 )]
 pub(crate) enum Level {
@@ -236,10 +286,8 @@ impl Ceiling {
     }
 }
 
-/// The ceiling for this wrapper's pool of `pool` slots under the cache's
-/// scheduler `root`, after taking a reading. The pool itself when the check
-/// is off.
-#[cfg(test)]
+/// The ceiling for a pool of `pool` slots under the cache's scheduler
+/// `root`, after taking a reading. The pool itself when the check is off.
 pub(crate) fn ceiling(root: &Path, pool: u32) -> u32 {
     ceiling_observed(root, pool).0
 }
@@ -267,17 +315,22 @@ pub(crate) fn shared(root: &Path, pool: u32, level: Level, now: u64) -> u32 {
         return after.slots(pool, now);
     }
     match StoreLock::try_acquire(&root.join("pressure.lock")) {
-        Ok(Some(_lock)) => {
-            let after = stored(&path).observe(level, pool, now);
-            if let Err(error) =
-                crate::atomic::atomic_replace_deferrable(&path, after.render().as_bytes(), false)
-            {
-                tracing::debug!("memory pressure ceiling not stored: {error:#}");
-            }
-            after.slots(pool, now)
-        }
+        Ok(Some(_lock)) => update_under_lock(&path, pool, level, now),
         Ok(None) | Err(_) => after.slots(pool, now),
     }
+}
+
+/// Another wrapper may have persisted this observation since our first read.
+fn update_under_lock(path: &Path, pool: u32, level: Level, now: u64) -> u32 {
+    let before = stored(path);
+    let after = before.observe(level, pool, now);
+    if after != before
+        && let Err(error) =
+            crate::atomic::atomic_replace_deferrable(path, after.render().as_bytes(), false)
+    {
+        tracing::debug!("memory pressure ceiling not stored: {error:#}");
+    }
+    after.slots(pool, now)
 }
 
 fn stored(path: &Path) -> Ceiling {
@@ -371,7 +424,50 @@ pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
         .unwrap_or(Level::Unknown)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// The level from Windows' available physical memory and commit headroom,
+/// in bytes. Unknown when either total is zero.
+#[cfg(any(test, windows))]
+pub(crate) fn windows_level(
+    available: u64,
+    physical: u64,
+    commit_left: u64,
+    commit_limit: u64,
+) -> Level {
+    if physical == 0 || commit_limit == 0 {
+        return Level::Unknown;
+    }
+    let below = |percent: u64| {
+        u128::from(available) * 100 < u128::from(physical) * u128::from(percent)
+            || u128::from(commit_left) * 100 < u128::from(commit_limit) * u128::from(percent)
+    };
+    if below(WINDOWS_CRITICAL) {
+        Level::Critical
+    } else if below(WINDOWS_WARNING) {
+        Level::Warning
+    } else {
+        Level::Calm
+    }
+}
+
+#[cfg(windows)]
+fn read_level() -> Level {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain integers; all zeroes is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is a writable MEMORYSTATUSEX with its length set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Level::Unknown;
+    }
+    windows_level(
+        status.ullAvailPhys,
+        status.ullTotalPhys,
+        status.ullAvailPageFile,
+        status.ullTotalPageFile,
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn read_level() -> Level {
     Level::Unknown
 }
@@ -648,6 +744,54 @@ mod tests {
     }
 
     #[test]
+    fn the_locked_recheck_keeps_a_concurrent_writers_identical_record() {
+        use std::fs::{self, OpenOptions};
+        use std::time::UNIX_EPOCH;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("pressure");
+        let initial = stored(&path);
+        // Both wrappers read an open ceiling before one stores the observation.
+        assert_ne!(initial.observe(Level::Critical, 8, T), initial);
+        assert_eq!(shared(root, 8, Level::Critical, T), 1);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+
+        let lock = StoreLock::try_acquire(&root.join("pressure.lock"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(update_under_lock(&path, 16, Level::Critical, T), 1);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("1 {T} -"));
+        drop(lock);
+
+        // A later critical reading still records its exact cut timestamp.
+        assert_eq!(shared(root, 8, Level::Critical, T + 1), 1);
+        assert_eq!(stored(&path), ceiling(1, T + 1, None));
+    }
+
+    #[test]
+    fn a_late_calm_sample_keeps_the_last_critical_cut_across_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(shared(root, 1, Level::Critical, T), 1);
+        let last_cut = T + SETTLE_MS;
+        assert_eq!(shared(root, 1, Level::Critical, last_cut), 1);
+        // The calm reading reached the shared store a millisecond out of order.
+        assert_eq!(shared(root, 4, Level::Calm, last_cut - 1), 1);
+        assert_eq!(
+            shared(root, 20, Level::Warning, last_cut - 1 + SETTLE_MS),
+            6,
+            "the critical cut is still inside the warning cooldown"
+        );
+        assert_eq!(shared(root, 4, Level::Warning, last_cut + SETTLE_MS), 2);
+    }
+
+    #[test]
     fn a_busy_writer_lock_uses_the_reading_without_storing_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -730,6 +874,38 @@ mod tests {
         assert_eq!(macos_level(5), Level::Critical);
         assert_eq!(macos_level(0), Level::Unknown);
         assert_eq!(macos_level(-1), Level::Unknown);
+    }
+
+    #[test]
+    fn reads_windows_memory() {
+        const GIB: u64 = 1 << 30;
+        let (memory, limit) = (100 * GIB, 200 * GIB);
+        let level = |available, commit_left| windows_level(available, memory, commit_left, limit);
+        assert_eq!(level(10 * GIB, limit), Level::Calm);
+        assert_eq!(level(10 * GIB - 1, limit), Level::Warning);
+        assert_eq!(level(5 * GIB, limit), Level::Warning);
+        assert_eq!(level(5 * GIB - 1, limit), Level::Critical);
+        assert_eq!(
+            level(50 * GIB, 20 * GIB - 1),
+            Level::Warning,
+            "a commit charge near its limit, with memory free"
+        );
+        assert_eq!(level(50 * GIB, 20 * GIB), Level::Calm);
+        assert_eq!(level(50 * GIB, 10 * GIB - 1), Level::Critical);
+        assert_eq!(level(50 * GIB, 10 * GIB), Level::Warning);
+        assert_eq!(windows_level(0, 0, limit, limit), Level::Unknown);
+        assert_eq!(windows_level(memory, memory, 0, 0), Level::Unknown);
+        assert_eq!(
+            windows_level(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            Level::Calm,
+            "no overflow"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_its_memory() {
+        assert_ne!(read_level(), Level::Unknown);
     }
 
     #[test]

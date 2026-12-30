@@ -5,7 +5,9 @@ description: How Kache caches a build script's run, and when it does not
 
 Compiling a build script and running it are separate operations. Caching its
 binary alone does not reuse the run: on a fresh target directory Cargo would
-still execute it. On Linux and macOS, Kache also caches eligible runs. A script that
+still execute it. On Unix, Kache caches eligible runs even when
+`cache_executables` is off. On Windows, set `cache_executables = true`
+to enable both compilation and run caching. A script that
 compiles C sources through the `cc` crate pays for that even when every object
 is a cache hit: `cc` polls its compiler children and sleeps between polls, so
 each object costs about 100 ms per parallel lane regardless of how fast the
@@ -22,6 +24,11 @@ shell would drop: Cargo spells a `links` dependency's metadata keys as the
 script printed them, so Tauri's `cargo:core:window__...` arrives as
 `DEP_TAURI_CORE:WINDOW__...`.
 
+The run key includes the script's binary hash. On Windows the launcher starts
+Kache as a child process and waits for it. If Kache cannot start, the launcher
+runs the preserved script directly. If waiting fails, the launcher reports
+the error and exits.
+
 In v2 the launcher runs a copy of the engine pinned in the profile directory under
 `.kache-build-script-shims/`, cloned where the filesystem supports it and copied
 otherwise. Each profile has its own executable inode; installation replaces
@@ -31,7 +38,7 @@ until their script is rebuilt or the target directory is cleaned. If that copy
 is gone, the launcher runs the script directly, uncached.
 
 Since v2.1.0, Kache supports refreshing existing runtime pins
-without rebuilding scripts. Stop that target's builds and programs and run
+without rebuilding scripts, on Linux and macOS. Stop that target's builds and programs and run
 `kache doctor --repair-build-scripts target`.
 The command validates each Kache launcher and its preserved script, locks the
 Cargo profiles, then atomically switches each record to a new engine copy.
@@ -90,8 +97,8 @@ is restored only when all of these match:
   `cargo:rerun-if-changed`, including directory entries and symlink referents
   (a directory is digested recursively; the digest of a directory whose
   entries' sizes and timestamps are unchanged is reused from a memo, so a
-  vendored C library costs one stat walk per run). An explicit opt-in can
-  omit directory modification times in Cargo's source caches (see below).
+  vendored C library costs one stat walk per run). Directory modification
+  times in Cargo's source caches are left out by default (see below).
   A script that declares nothing
   depends on its whole package directory, as in Cargo. An absolute
   declaration outside the mapped package, target and Cargo home roots also
@@ -106,7 +113,9 @@ is restored only when all of these match:
   names one of those roots, or `KACHE_BASE_DIR`, ties the run to that root:
   objects that name registry sources restore wherever the Cargo home is the
   same, and a file that names its own `OUT_DIR` restores only under that
-  `OUT_DIR`;
+  `OUT_DIR`. Text under `OUT_DIR` that names a root beside other paths ties
+  the run to that root only once something reads it (see
+  [Leftovers](#leftovers));
 - the operating system and architecture, and the configured key salt.
 
 A script can embed a file's modification time even when its bytes have not
@@ -120,27 +129,51 @@ Hermetic runs check the same declared input times. Older run entries use
 separate keys and cannot satisfy these checks.
 
 Cargo unpacks registry files with their archive timestamps and gives
-directories the time of the unpack. If your scripts do not read directory
-timestamps, you can reuse more runs after a fresh unpack:
+directories the time of the unpack. So that a fresh Cargo home reuses runs,
+Kache leaves directory times out for inputs resolved inside this Cargo home's
+`registry/src` or `git/checkouts`. This is on by default, including in hermetic
+runs. File contents, file times, directory entries and symlink times stay
+keyed. Symlink referents keep directory times too, and a `.git` declaration
+uses the location Git resolves it to.
+
+Kache does not detect whether a script reads directory timestamps. A script
+that embeds one replays its old output after a fresh unpack. For such a
+script, turn the setting off:
 
 ```sh
-kache config set --project cache.build_script_omit_cargo_source_dir_mtime true
+kache config set --project cache.build_script_omit_cargo_source_dir_mtime false
 ```
 
-The TOML setting is `[cache] build_script_omit_cargo_source_dir_mtime = true`;
-the environment override is `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=1`.
-It is **off by default**, including in hermetic and unstable modes. It omits
-directory times only for inputs resolved inside this Cargo home's
-`registry/src` or `git/checkouts`. File contents, file times, directory
-entries and symlink times stay keyed. Symlink referents keep directory
-times too, and a `.git` declaration uses the location Git resolves it to.
+The TOML setting is `[cache] build_script_omit_cargo_source_dir_mtime = false`;
+the environment override is `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`.
+Runs keyed with directory times cannot use a run keyed without them. Git
+checkouts give files new timestamps, which this setting keeps, so it does not
+bring reuse across fresh Git checkouts.
 
-Kache does not detect whether a script reads directory timestamps. Enabling
-this setting for a script that embeds one can replay its old output after
-a fresh unpack. Keep it off for those scripts. Git checkouts also give files
-new timestamps, which this setting retains, so it does not promise reuse
-across fresh Git checkouts. Turn it off with the same command and `false`.
-Runs keyed with directory times cannot use a run keyed without them.
+Git gives every file it checks out the time of the checkout, so a workspace
+build script that declares inputs runs again in every fresh clone. If your
+scripts do not read file times, you can key the checkout's inputs by content
+only:
+
+```sh
+kache config set --project cache.build_script_omit_checkout_mtime true
+```
+
+The TOML setting is `[cache] build_script_omit_checkout_mtime = true`; the
+environment override is `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME=1`. It is
+**off by default**. It covers declared inputs, and the implicit package input,
+that resolve inside the checkout: the nearest directory at or above the
+package that holds `.git`, `.hg`, `.jj` or `.svn`, or the package directory
+when there is none. The Cargo home, the target directory, paths outside the
+checkout and registry packages keep their times. Symlinks in the checkout are
+followed and their referents keyed by content too.
+
+With the setting on, a script replays the output of the first run with the
+same input contents, as Cargo does with a kept `target` directory. That output
+is stale for a script that embeds a file's time or the build time, or that runs
+`git rev-parse HEAD` without declaring a `.git` path. A declared `.git` path
+is still keyed with the commit HEAD names. Runs keyed with and without the
+setting cannot use each other.
 
 Two settings let more runs match across checkouts. A keyed variable that uses
 `KACHE_BASE_DIR` as the source of a path prefix map
@@ -181,6 +214,8 @@ generated libraries under `OUT_DIR` when possible. Hermetic runs that name
 external link inputs use the regular run cache instead. Older run and hermetic
 entries use separate keys and cannot bypass these checks.
 
+Workers with the same pinned native environment can [share eligible runs through sync](/docs/remote-cache/sync#share-build-script-runs-within-an-image). Build-script execution records otherwise stay local.
+
 Existing launchers keep their pinned engine after an upgrade. Stop builds and
 programs using the target, then run `kache doctor --repair-build-scripts target`
 to refresh those launchers with the upgraded engine.
@@ -216,6 +251,70 @@ When Kache bypasses the cache or does not record a successful run, the event is
 a `passthrough` whose reason says `build-script cache bypassed` or
 `build-script run not recorded`, with the cause.
 
+## Leftovers
+
+A configure step leaves files such as `Makefile`, `config.status` and
+`config.log` in `OUT_DIR`. They name `OUT_DIR` next to paths like
+`/usr/bin/cc`. Kache cannot tell whether such a path follows the checkout, as
+a vendored directory beside it would, so it cannot promise the file reads the
+same in another target directory. Most of these files are never opened again.
+
+Kache calls such a file a leftover: UTF-8 text under `OUT_DIR` that names
+`OUT_DIR`, the package directory, the target directory or the Cargo home as a
+whole path, and also a path that starts at none of them and lies outside the
+directory that holds the target directory. A leftover is stored with those
+roots as placeholders and written back with the current paths. It does not tie
+the run to its `OUT_DIR` until something reads it. A binary file
+that names a root, and a file the script named outside `OUT_DIR`, tie the run
+as before.
+
+Kache watches the reads it already keys:
+
+- the files a Rust compile's key covers: the sources rustc reports, which
+  include `include!` targets, and the native archives the unit links;
+- the directories a `links` package hands to its dependents' build scripts in
+  `DEP_*` variables, as one path, a list of paths or flags such as
+  `-I<path>`. A script that prints `cargo:root=<OUT_DIR>` hands over
+  everything in it.
+
+The first read of a leftover marks its Cargo unit in the cache directory, under
+`out-dirs/read-leftovers/`. From then on every run of that unit is keyed on the
+roots its leftovers name, so another target directory runs the script. If the
+leftover being read is one Kache restored from a run that was not keyed on
+those roots, the reader stops with an error that names the file and asks for
+`cargo clean -p <package>`. After that the script runs in that directory.
+When Cargo reruns a script whose `OUT_DIR` holds such leftovers, Kache empties
+the `OUT_DIR` first, so the script does not read them either.
+
+Beside each `OUT_DIR` that holds leftovers, Kache keeps `.kache-leftovers`: the
+list of those files and whether they are what the script writes there.
+`cargo clean -p <package>` removes it with the unit.
+
+A leftover always ties the run where no reader could be noticed: when
+`OUT_DIR` is not in Cargo's layout, and when runs are
+[shared within an image](/docs/remote-cache/sync#share-build-script-runs-within-an-image).
+The marks are local to a cache directory. A run restored from a
+`cache.readonly_store` whose readers were only seen by the machine that wrote
+it stops the first such reader on this machine once.
+
+Kache does not see a read by a compile it passes through uncached, by a build
+script when `KACHE_BUILD_SCRIPT_CACHE=0`, by a proc macro, by a test or binary
+at run time, by a linker that finds a leftover through a search path (a linker
+script, a `.tbd` stub), or through a `DEP_*` value that names a path only inside
+other text. A restored leftover names the current `OUT_DIR`, so such a reader
+finds the paths under the roots where they are. A path outside the roots is the
+one the recording run wrote. A file that names a path in the checkout beside
+the roots, such as a vendored tree next to the package, is not a leftover, so
+such a path is never carried to another checkout.
+
+Kache checks generated files and Cargo directives for these paths. Plain log
+lines and Cargo warnings can print `CFLAGS` without tying a run to its checkout.
+A run stays in its checkout when a file or a directive, such as
+`cargo:rustc-env=PROTO=<workspace>/proto`, names a path in the checkout outside
+the package and the target directory. A path counts whether it is written with
+`\`, with `\\` as a string literal escapes it, or with `/`. On Windows, Kache also detects
+these spellings in UTF-16LE without rewriting them.
+
 ## What is not cached
 
 - A script that prints an empty `cargo:rerun-if-changed=` (always rerun) or
@@ -226,7 +325,8 @@ a `passthrough` whose reason says `build-script cache bypassed` or
   more on the tree it left and records that run instead; Cargo sees only the
   second run's output. A script whose second run writes into its inputs again
   is not run twice after that.
-- An `OUT_DIR` and named target files that together pass 1 GiB or 50,000
+- An `OUT_DIR` and named target files that together pass
+  `cache.build_script_out_dir_max_size` (5 GiB by default) or 50,000
   non-empty files and symlinks, a named target path that is itself a symlink,
   or an `OUT_DIR` link whose resolved target is outside the roots listed
   above. A relative link confined to `OUT_DIR`, or a link in a named target
@@ -237,7 +337,6 @@ a `passthrough` whose reason says `build-script cache bypassed` or
   UTF-8 or an entry other than a file, directory or symlink.
 - A script whose declared inputs add up to more than 100,000 files and
   directories.
-- Windows, where no launcher is installed.
 
 ## Declared inputs in the Rust key
 
@@ -261,9 +360,10 @@ and keys:
   too, as in Cargo: in a git worktree `.git` is a file, so a declared
   `.git/HEAD` is missing there. A path in the package or in `OUT_DIR` is named
   by its place there, so another checkout or target directory gets the same
-  key. A path under the Cargo home's `registry` or `git` directory counts by
+  key. The absolute target of a symlink is named the same way. A path under the Cargo home's `registry` or `git` directory counts by
   name only, since Cargo treats those as immutable;
 - each `cargo:rerun-if-env-changed` variable, by its exact value or as unset.
+  A [crate-scoped path-only variable](/docs/getting-started/configuration#cache-key-controls) can share a declared path across checkouts.
   A variable Cargo itself sets on the rustc command, such as `OUT_DIR`,
   `CARGO_MANIFEST_DIR` or `CARGO_PKG_VERSION`, counts by name only. A variable
   whose name ends in `_OUT_DIR` counts by name only when it holds another
@@ -355,13 +455,28 @@ The regular cache cannot check for such values.
   from, leaves them unchanged, writes nothing outside `OUT_DIR`, and creates
   only relative symlinks that climb no higher than `OUT_DIR` with leading `..`
   and then only descend (`lib/foo -> sub/../libfoo.so.1` does not). Otherwise
-  the script runs as usual.
+  Kache falls back to a regular run.
+- With hermetic mode enabled, a fallback can reuse a regular run only with
+  the same local roots, including the exact `OUT_DIR` and package directory.
+  A script can write a path into generated source and export its length
+  through `cargo:rustc-env`. Rewriting the path alone would leave the old
+  length in the binary. Moving the target directory therefore reruns the
+  script if Kache cannot share a sealed run.
 - A kept run is made read-only, and Cargo's `OUT_DIR` becomes a symlink to it.
-  A hit creates that link: nothing is copied, and every worktree shares one
-  copy. `rustc-link-search` lines are replayed with Cargo's own `OUT_DIR`, so
+  Before linking an existing run, Kache checks its contents against the digest
+  recorded when the script finished. A missing or changed file, or an older
+  run without a digest, sends the build through the regular build-script cache.
+  `rustc-link-search` lines are replayed with Cargo's own `OUT_DIR`, so
   `cargo run` and `cargo test` still find libraries there.
-- The first run of a script records what it declares, so hermetic runs start
-  with the second.
+- A compiler can execute a proc macro re-exported by a Rust library. Kache
+  records which local libraries were built without macro dependencies and
+  checks their file identities before allowing a consumer to use sealed
+  outputs. A unit that can run a macro, or whose dependencies lack this
+  evidence, keeps a writable target directory. Kache runs its compiler to
+  recreate any files the macro produces.
+- When upgrading an existing store, a fresh target can build immediately. If
+  a macro consumer's target already links to a sealed run, Kache asks you to
+  run `cargo clean -p <package>` and rebuild before executing that macro.
 
 Registry and Git dependencies live under the Cargo home, so their keys match
 across worktrees. A workspace member's manifest directory is part of its key,
@@ -388,9 +503,10 @@ twice.
 
 ## Limits
 
-Without hermetic runs, a result restores in another target directory when each
+With hermetic mode disabled, a result restores in another target directory when each
 recorded file that names a machine-local root is text Kache rewrote, or that
-root has the same value there, such as a Cargo home both checkouts share. A
+root has the same value there, such as a Cargo home both checkouts share.
+[Leftovers](#leftovers) nothing has read are rewritten too. A
 value the script derives from a root without spelling it, such as its length or
 a hash, is restored unchanged and can be wrong there.
 

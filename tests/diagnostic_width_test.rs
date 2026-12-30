@@ -242,7 +242,11 @@ fn warm_nightly_cache_replays_silent_unused_externs_across_widths() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let extern_flag = format!("width_dep={}", dependency.display());
-    for cap in [vec!["--cap-lints=allow"], vec!["--cap-lints", "allow"]] {
+    for (cap, warm) in [
+        (vec!["--cap-lints=allow"], false),
+        // The spelling of the cap is not part of the key.
+        (vec!["--cap-lints", "allow"], true),
+    ] {
         for forced in [
             vec!["--force-warn=unused_crate_dependencies"],
             vec!["--force-warn", "unused_crate_dependencies"],
@@ -279,7 +283,11 @@ fn warm_nightly_cache_replays_silent_unused_externs_across_widths() {
             }
             let recorded = events(&cache, "width_fixture");
             let runs = &recorded[recorded.len() - 3..];
-            assert!(matches!(runs[0]["result"].as_str(), Some("miss" | "dup")));
+            if warm {
+                assert_eq!(runs[0]["result"], "local_hit");
+            } else {
+                assert!(matches!(runs[0]["result"].as_str(), Some("miss" | "dup")));
+            }
             for hit in &runs[1..] {
                 assert_eq!(hit["result"], "local_hit");
                 assert_eq!(hit["cache_key"], runs[0]["cache_key"]);
@@ -464,6 +472,17 @@ fn nightly_future_incompat_reports_replay_at_the_requested_width() {
     }
     assert_ne!(recorded[0]["cache_key"], recorded[2]["cache_key"]);
     assert_ne!(recorded[2]["cache_key"], recorded[4]["cache_key"]);
+    // The unit is capped, so its key omits the width. The event names what the
+    // stored key was derived from, on the hit as on the miss.
+    let presentation = |index: usize| {
+        let event: &Value = &recorded[index];
+        event["key_fields"]["diagnostic_presentation"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(presentation(2), presentation(3));
+    assert_ne!(presentation(2), presentation(4));
 }
 
 #[test]
@@ -638,10 +657,12 @@ fn cargo_dependency_hits_between_terminal_widths_and_pipes() {
         let mut command = hermetic_command("cargo", &cache, Some(&isolated_config_path(&cache)));
         command
             .args(["build", "--offline", "--color", "never"])
+            .env(common::CARGO_SEARCH_ROOT, common::scratch_dir())
             .env("RUSTC_WRAPPER", &wrapper)
             .env("KACHE_UNDER_TEST", kache_binary())
             .env("WIDTH_ARGV_LOG", &log)
             .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
             .env("CARGO_INCREMENTAL", "0")
             .env("CARGO_TERM_PROGRESS_WHEN", "never")
             .env("KACHE_ADAPTIVE_INCREMENTAL", "0")

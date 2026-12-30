@@ -31,6 +31,7 @@ pub fn run_with_binary_name(version: &str, binary_name: &str) -> Result<i32> {
     if engine_only(&args)
         || std::env::var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some()
         || std::env::var_os("KACHE_BUILD_SCRIPT_PATH").is_some()
+        || crate::swap::Wait::resumed().is_some()
     {
         return forward_engine(&executable, version, &args, started_at);
     }
@@ -66,6 +67,11 @@ pub fn run_with_binary_name(version: &str, binary_name: &str) -> Result<i32> {
                 if let Some(exit) = attempt.exit_code() {
                     return Ok(exit);
                 }
+                if attempt == kache_ipc::execution::Attempt::HandedBack {
+                    // The daemon took this invocation and gave it back: the
+                    // engine compiles locally without asking that daemon again.
+                    return forward_engine_handed_back(&executable, version, &args, started_at);
+                }
                 #[cfg(windows)]
                 if let Some(exit) = attempt.recover_with(|| {
                     windows::try_bootstrap(
@@ -95,8 +101,42 @@ fn forward_engine(
     args: &[OsString],
     started_at: std::time::Instant,
 ) -> Result<i32> {
-    let (mut command, _argv_file) =
-        forwarded_command(executable, version, args, started_at, cfg!(windows))?;
+    forward_engine_with(executable, version, args, started_at, |_| {})
+}
+
+/// [`forward_engine`] with [`kache_ipc::execution::HANDED_BACK_ENV`] set.
+#[cfg(any(unix, windows))]
+fn forward_engine_handed_back(
+    executable: &std::path::Path,
+    version: &str,
+    args: &[OsString],
+    started_at: std::time::Instant,
+) -> Result<i32> {
+    forward_engine_with(executable, version, args, started_at, |command| {
+        command.env(kache_ipc::execution::HANDED_BACK_ENV, "1");
+    })
+}
+
+/// Start the engine, waiting out an installer that replaces the binaries
+/// (see the `swap` module).
+fn forward_engine_with(
+    executable: &std::path::Path,
+    version: &str,
+    args: &[OsString],
+    started_at: std::time::Instant,
+    prepare: impl Fn(&mut Command),
+) -> Result<i32> {
+    let resumed = crate::swap::Wait::resumed();
+    crate::swap::run(resumed.unwrap_or_default(), resumed.is_some(), |wait| {
+        let (mut command, argv_file) =
+            forwarded_command(executable, version, args, started_at, cfg!(windows))?;
+        prepare(&mut command);
+        command.env(crate::SWAP_ENV, wait.to_string());
+        run_engine(command, argv_file)
+    })
+}
+
+fn run_engine(mut command: Command, _argv_file: Option<crate::argv_file::ArgvFile>) -> Result<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

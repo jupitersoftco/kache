@@ -155,7 +155,7 @@ pub fn current_for(env: &InvocationEnv) -> Box<dyn Platform> {
     {
         Box::new(MacOsPlatform { env: env.clone() })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Box::new(LinuxPlatform)
     }
@@ -284,6 +284,13 @@ impl Platform for MacOsPlatform {
 
 /// What to do at the dsymutil spawn for one macOS binary.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(
+    windows,
+    allow(
+        clippy::large_enum_variant,
+        reason = "Windows Command is larger, but production only runs this plan on macOS"
+    )
+)]
 enum DebugBundleSpawn {
     /// Packed debug info left no bundle, or this output is not Mach-O.
     /// Cache the binary and do not warn.
@@ -553,18 +560,19 @@ pub(super) fn collect_files_recursively(
     Ok(())
 }
 
-/// Linux implementation. The kernel doesn't enforce signatures on
-/// ELF binaries, so [`Platform::ensure_binary_loadable`] is a no-op.
+/// Linux implementation, also used on other Unixes such as FreeBSD. Their
+/// kernels don't enforce signatures on ELF binaries, so
+/// [`Platform::ensure_binary_loadable`] is a no-op.
 /// Lives as a concrete struct (not a unit `()`) so it can grow
 /// methods independently of the macOS impl when Linux-specific
 /// concerns appear.
 ///
 /// Cross-platform unit tests construct `LinuxPlatform` from a macOS host
 /// (and vice versa) to exercise the dispatch shape without spawning real
-/// `codesign` / `signtool`. On a non-Linux production build no caller
-/// constructs it, but having the struct compile keeps the test surface
-/// symmetric.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// `codesign` / `signtool`. On a macOS or Windows production build no
+/// caller constructs it, but having the struct compile keeps the test
+/// surface symmetric.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
 pub struct LinuxPlatform;
 
 impl Platform for LinuxPlatform {
@@ -814,14 +822,11 @@ pub(crate) mod tests {
         let platform = current();
         let expected = if cfg!(target_os = "macos") {
             "macos"
-        } else if cfg!(target_os = "linux") {
-            "linux"
         } else if cfg!(target_os = "windows") {
             "windows"
         } else {
-            // The cfg cascade in `current` covers exactly these three.
-            // If this branch fires, `current` needs a new arm.
-            panic!("unsupported host OS in test")
+            // Linux and every other Unix share the Linux platform.
+            "linux"
         };
         assert_eq!(platform.name(), expected);
     }

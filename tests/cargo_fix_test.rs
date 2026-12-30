@@ -71,6 +71,7 @@ fn cached_check_outputs_allow_cargo_and_clippy_fix() {
             .args(args)
             .arg("--offline")
             .current_dir(&project)
+            .env(common::CARGO_SEARCH_ROOT, common::scratch_dir())
             .env("CARGO_HOME", &cargo_home)
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_INCREMENTAL", "0")
@@ -100,9 +101,7 @@ fn cached_check_outputs_allow_cargo_and_clippy_fix() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let metadata: Vec<_> = fs::read_dir(target.join("debug/deps"))
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
+                let metadata: Vec<_> = common::cargo_unit_outputs(&target.join("debug"))
                     .filter(|path| path.extension().is_some_and(|ext| ext == "rmeta"))
                     .collect();
                 assert!(!metadata.is_empty(), "cargo check must produce metadata");

@@ -741,6 +741,24 @@ impl PathNormalizer {
         }
     }
 
+    /// [`Self::normalize`] for an input keyed by its path alone, such as
+    /// `--sysroot`. The rules apply in list order, so a target directory
+    /// inside the workspace keeps its name: `<WORKSPACE>/target-a/sysroot`
+    /// and `<WORKSPACE>/target-b/sysroot` can hold different files, and
+    /// nothing else in the key would tell them apart.
+    pub(crate) fn normalize_path_only<S: AsRef<str>>(&self, s: S) -> String {
+        let mut out = s.as_ref().to_string();
+        for rule in &self.rules {
+            if rule.prefix.is_empty() || rule.key_sentinel == PROFILE_SENTINEL {
+                continue;
+            }
+            let configured = configured_base_dir_index(&rule.key_sentinel).is_some();
+            out = replace_rule_prefix(out, rule, configured);
+        }
+        warn_if_path_leaked(&out);
+        out
+    }
+
     /// Replace every known prefix in `s` with its sentinel.
     ///
     /// Operates on raw strings (not [`Path`]) because cache-key
@@ -748,9 +766,14 @@ impl PathNormalizer {
     /// that may contain paths embedded in larger strings (e.g.
     /// `-L /home/x/lib -L /home/x/build/deps`). Automatic rules keep their
     /// historical literal-substring behavior. Explicit `[paths].base_dirs`
-    /// rules require path-token and path-component boundaries, matching
-    /// rustc's remap behavior. Rules apply in declaration order, so the first
-    /// match for a given byte range wins.
+    /// rules and `<TARGET>` require path-token and path-component boundaries,
+    /// matching rustc's remap behavior. Rules apply in declaration order, so
+    /// the first match for a given byte range wins, except `<TARGET>` rules nested under
+    /// `<WORKSPACE>` are applied before that `<WORKSPACE>` rule so paths under
+    /// Cargo's target directory normalize to `<TARGET>` whether the target dir
+    /// lives inside the workspace or outside it. The key must then cover what
+    /// a path under the target directory holds; an input keyed by its path
+    /// alone uses [`Self::normalize_path_only`].
     ///
     /// **Pure substring replace, modulo Unicode normalization.**
     /// Earlier drafts canonicalized the input to handle Windows
@@ -762,32 +785,52 @@ impl PathNormalizer {
     /// [`Self::from_env`] — see that method's docs. The matching
     /// here is a byte-literal pass over every variant.
     ///
-    /// **Unicode normalization to NFC** is applied to the input
-    /// before matching, because rule prefixes are stored in NFC
-    /// (see [`canonical_string`]). This handles the macOS HFS+/APFS
-    /// case where filesystem APIs may return paths in NFD (`é` as
-    /// `e` + combining accent) while env vars set by other tools
-    /// use NFC (`é` as a single codepoint). Same character to the
-    /// eye, different bytes — without this, a user `José` would
-    /// silently lose cross-machine cache sharing while ASCII-named
-    /// users got it for free. NFC is semantic-preserving for path
-    /// strings (composed and decomposed forms are equivalent path
-    /// representations); the normalize step is a no-op on inputs
-    /// that are already NFC (the common case).
+    /// A non-ASCII prefix also matches in its NFC and NFD forms. macOS
+    /// APIs may return `é` decomposed (`e` + combining accent) while an
+    /// env var spells it composed, so a user named `José` still gets the
+    /// rule. The input itself is never normalized: canonically
+    /// equivalent text outside a prefix keeps its bytes, because tools
+    /// copy those bytes into outputs (a SONAME, a debug path) and two
+    /// spellings must not share a key.
     pub fn normalize<S: AsRef<str>>(&self, s: S) -> String {
-        let mut out: String = s.as_ref().nfc().collect();
-        for rule in &self.rules {
-            if rule.prefix.is_empty() || rule.key_sentinel == PROFILE_SENTINEL {
-                continue;
-            }
-            out = if configured_base_dir_index(&rule.key_sentinel).is_some() {
-                replace_configured_path_prefix(&out, &rule.prefix, &rule.key_sentinel)
-            } else {
-                out.replace(&rule.prefix, &rule.key_sentinel)
-            };
+        let mut out = s.as_ref().to_string();
+        for rule in self.key_normalization_rules() {
+            let boundary_checked = configured_base_dir_index(&rule.key_sentinel).is_some()
+                || rule.key_sentinel == "<TARGET>";
+            out = replace_rule_prefix(out, rule, boundary_checked);
         }
         warn_if_path_leaked(&out);
         out
+    }
+
+    /// Rule order for key-input normalization ([`Self::normalize`]).
+    ///
+    /// `self.rules` keeps rustc's semantic precedence (`<WORKSPACE>` ahead of
+    /// `<TARGET>`) for [`Self::remap_args`], [`Self::source_path_identity`],
+    /// and [`Self::depinfo_source_roots`]. Key inputs need the opposite when
+    /// Cargo's target directory sits inside the workspace: a nested `<TARGET>`
+    /// must win over its enclosing `<WORKSPACE>` so default `<workspace>/target`
+    /// and an external `CARGO_TARGET_DIR` produce identical key inputs. When
+    /// `<TARGET>` is an ancestor of `<WORKSPACE>`, `<WORKSPACE>` is more
+    /// specific and stays ahead.
+    fn key_normalization_rules(&self) -> Vec<&Rule> {
+        let mut ordered: Vec<&Rule> = self
+            .rules
+            .iter()
+            .filter(|rule| !rule.prefix.is_empty() && rule.key_sentinel != PROFILE_SENTINEL)
+            .collect();
+        for index in 0..ordered.len() {
+            let rule = ordered[index];
+            if rule.key_sentinel != "<TARGET>" {
+                continue;
+            }
+            if let Some(insert_at) = ordered[..index].iter().position(|earlier| {
+                earlier.key_sentinel == "<WORKSPACE>" && rule.prefix.starts_with(&earlier.prefix)
+            }) {
+                ordered[insert_at..=index].rotate_right(1);
+            }
+        }
+        ordered
     }
 
     /// Render the rule set as `--remap-path-prefix=PREFIX=TARGET` arguments for
@@ -888,6 +931,48 @@ impl PathNormalizer {
         roots.sort_by_key(|(rank, longest, _)| std::cmp::Reverse((*rank, *longest)));
         roots.into_iter().map(|(_, _, root)| root).collect()
     }
+
+    /// This invocation's checkout roots in every spelling the rules match,
+    /// each with a fixed name for [`crate::path_taint`]. Roots inside
+    /// `CARGO_HOME` are left out: every checkout shares a registry package's
+    /// directory. `out_dir` counts only inside another root, since one
+    /// elsewhere may be shared too.
+    pub(crate) fn checkout_roots(&self, out_dir: Option<&Path>) -> Vec<(String, &'static str)> {
+        let shared = |prefix: &str| {
+            self.rules.iter().any(|rule| {
+                rule.key_sentinel == "<CARGO_HOME>" && Path::new(prefix).starts_with(&rule.prefix)
+            })
+        };
+        let mut roots: Vec<(String, &'static str)> = self
+            .rules
+            .iter()
+            .filter_map(|rule| {
+                let name = checkout_root_name(&rule.source_sentinel)?;
+                (!shared(&rule.prefix)).then(|| (rule.prefix.clone(), name))
+            })
+            .collect();
+        if let Some(out_dir) = out_dir.and_then(Path::to_str)
+            && roots
+                .iter()
+                .any(|(root, _)| Path::new(out_dir).starts_with(root))
+        {
+            roots.push((out_dir.to_string(), "out_dir"));
+        }
+        roots
+    }
+}
+
+/// The name [`PathNormalizer::checkout_roots`] gives a rule's root, or `None`
+/// for a root every checkout on the machine shares.
+fn checkout_root_name(source_sentinel: &str) -> Option<&'static str> {
+    match source_sentinel {
+        "<CWD>" => Some("cwd"),
+        "<WORKSPACE>" => Some("workspace"),
+        "<TARGET>" => Some("target_dir"),
+        PROFILE_SENTINEL => Some("profile_dir"),
+        "<BASE_DIR>" => Some("base_dir"),
+        other => configured_base_dir_index(other).map(|_| "base_dir"),
+    }
 }
 
 /// A remap target and one real root it stands for in this invocation.
@@ -898,6 +983,33 @@ pub(crate) struct DiagnosticRoot {
     /// The root depends on the crate being compiled (its cwd or workspace),
     /// so another crate's file can carry the same target.
     pub per_crate: bool,
+}
+
+/// `input` with every spelling of `rule`'s prefix replaced by its sentinel,
+/// only at path boundaries when `boundary_checked`.
+fn replace_rule_prefix(input: String, rule: &Rule, boundary_checked: bool) -> String {
+    let mut out = input;
+    for prefix in unicode_spellings(&rule.prefix) {
+        out = if boundary_checked {
+            replace_configured_path_prefix(&out, &prefix, &rule.key_sentinel)
+        } else {
+            out.replace(prefix.as_ref(), &rule.key_sentinel)
+        };
+    }
+    out
+}
+
+/// `prefix`, then its NFC and NFD forms where they differ. ASCII has one form.
+fn unicode_spellings(prefix: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut spellings = vec![std::borrow::Cow::Borrowed(prefix)];
+    if !prefix.is_ascii() {
+        for form in [prefix.nfc().collect::<String>(), prefix.nfd().collect()] {
+            if !spellings.iter().any(|known| *known == form) {
+                spellings.push(std::borrow::Cow::Owned(form));
+            }
+        }
+    }
+    spellings
 }
 
 /// Whether `text` may hold a path rewritten by [`PathNormalizer::remap_args`].
@@ -1493,6 +1605,12 @@ fn push_path_rule_aliases(
     let lexical = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     source_restore_roots.push((source_sentinel.to_string(), lexical.clone()));
     let mut spellings = os_path_spellings(&lexical);
+    // `absolute` can respell the root: it turns `/` into `\` on Windows and
+    // drops a repeated separator on Unix. Dep-info spells sources under the
+    // root the way Cargo passed it, so that spelling is a rule as well.
+    if path.is_absolute() && path.as_os_str() != lexical.as_os_str() {
+        spellings.extend(os_path_spellings(path));
+    }
     if let Ok(canonical) = path.canonicalize()
         && canonical != lexical
     {
@@ -1706,6 +1824,50 @@ fn short_path_name(path: &str) -> Option<String> {
 #[cfg(not(windows))]
 fn short_path_name(_path: &str) -> Option<String> {
     None
+}
+
+/// What text that names `path` by an 8.3 name (`CHECKO~1`) contains: such a
+/// name on its own, as only some components may be shortened, or the whole
+/// short path, which can differ from `path` in case alone. `None` when
+/// Windows does not say, as for a path that does not exist. Off Windows
+/// there are none.
+#[mutants::skip] // Off Windows it is always empty; `spellings_of_short` stays in scope.
+pub(crate) fn short_spellings(path: &Path) -> Option<Vec<String>> {
+    if !cfg!(windows) || path.as_os_str().is_empty() {
+        return Some(Vec::new());
+    }
+    let long = path.to_str()?;
+    spellings_of_short(long, &short_path_name(long)?)
+}
+
+/// [`short_spellings`] of `long`, whose short path is `short`. `None` when
+/// the two do not have the same number of components.
+fn spellings_of_short(long: &str, short: &str) -> Option<Vec<String>> {
+    if long == short {
+        return Some(Vec::new());
+    }
+    let split = |path: &str| -> Vec<String> {
+        path.split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (long, parts) = (split(long), split(short));
+    if long.len() != parts.len() {
+        return None;
+    }
+    let mut spellings = vec![
+        short.to_owned(),
+        short.replace('\\', "/"),
+        short.replace('\\', r"\\"),
+    ];
+    let shortened = parts.into_iter().zip(long);
+    spellings.extend(
+        shortened
+            .filter(|(short, long)| !short.eq_ignore_ascii_case(long))
+            .map(|(short, _)| short),
+    );
+    Some(spellings)
 }
 
 /// Return `Some(s with first byte lowercased)` if `s` looks like
@@ -2470,6 +2632,52 @@ mod tests {
         assert!(rules.iter().all(|r| r.key_sentinel == "<CARGO_HOME>"));
     }
 
+    #[test]
+    fn a_short_path_is_listed_whole_and_by_its_shortened_components() {
+        let long = r"C:\work\checkout-first\target";
+        let listed = |short: &str| spellings_of_short(long, short).map(|all| all.join(" "));
+        assert_eq!(
+            listed(r"C:\work\CHECKO~1\target").unwrap(),
+            r"C:\work\CHECKO~1\target C:/work/CHECKO~1/target C:\\work\\CHECKO~1\\target CHECKO~1"
+        );
+        assert_eq!(
+            spellings_of_short(r"C:\work\ab", r"C:\WORK\AB").unwrap(),
+            [r"C:\WORK\AB", "C:/WORK/AB", r"C:\\WORK\\AB"],
+            "a change of case alone"
+        );
+        let mixed = spellings_of_short("C:/long parent/checkout-first/", r"C:\LONGPA~1\CHECKO~1");
+        assert_eq!(mixed.unwrap()[3..], ["LONGPA~1", "CHECKO~1"]);
+        assert_eq!(listed(long).unwrap(), "");
+        assert_eq!(listed(r"C:\work\CHECKO~1"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn there_are_no_short_spellings_off_windows() {
+        let dir = TempDir::new().unwrap();
+        for path in [dir.path(), &dir.path().join("missing")] {
+            assert_eq!(short_spellings(path), Some(Vec::new()), "{path:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_spellings_come_from_the_volume() {
+        let dir = TempDir::new().unwrap();
+        let long = dir.path().join("Long Program Dir");
+        assert_eq!(short_spellings(&long), None, "it does not exist");
+        fs::create_dir(&long).unwrap();
+        let short = short_path_name(long.to_str().unwrap()).unwrap();
+        let name = Path::new(&short).file_name().unwrap().to_str().unwrap();
+        let listed = short_spellings(&long).unwrap();
+        // The volume may have short names turned off.
+        assert_eq!(
+            listed.iter().any(|part| part == name),
+            name != "Long Program Dir",
+            "{listed:?}"
+        );
+    }
+
     /// Issue #126: a path's legacy 8.3 short name (`...\LONGPR~1`) must
     /// normalize to the same sentinel as its long form. Windows-only and
     /// dependent on the volume having 8.3 generation enabled, so it
@@ -2660,6 +2868,42 @@ mod tests {
     //   - Idempotency (sentinels themselves don't get re-replaced)
     //   - The known limitation: substring vs. path-component matching
     //   - Realistic OUT_DIR / RUSTFLAGS-shape inputs end-to-end
+
+    #[test]
+    fn checkout_roots_name_each_checkout_rule_and_leave_out_shared_ones() {
+        let n = pn_with_rules(vec![
+            ("/w/base", "<BASE_DIR>"),
+            ("/w/base/app", "<CWD>"),
+            ("/w", "<WORKSPACE>"),
+            ("/w/target", "<TARGET>"),
+            ("/w/target/debug", PROFILE_SENTINEL),
+            ("/srv/shared", "<BASE_DIR_0>"),
+            ("/home/u/.cargo", "<CARGO_HOME>"),
+            ("/home/u/.cargo/registry/src/index/dep-1.0", "<CWD>"),
+            ("/home/u", "<HOME>"),
+            ("/tmp", "<TMPDIR>"),
+        ]);
+        let mut expected: Vec<(String, &str)> = [
+            ("/w/base", "base_dir"),
+            ("/w/base/app", "cwd"),
+            ("/w", "workspace"),
+            ("/w/target", "target_dir"),
+            ("/w/target/debug", "profile_dir"),
+            ("/srv/shared", "base_dir"),
+        ]
+        .into_iter()
+        .map(|(root, name)| (root.to_string(), name))
+        .collect();
+        assert_eq!(n.checkout_roots(None), expected);
+
+        // An OUT_DIR outside every checkout root may be shared.
+        for shared in ["/wide/out", "/home/u/.cargo/registry/src/index/dep-1.0/out"] {
+            assert_eq!(n.checkout_roots(Some(Path::new(shared))), expected);
+        }
+        let out_dir = "/w/target/debug/build/x-1/out";
+        expected.push((out_dir.to_string(), "out_dir"));
+        assert_eq!(n.checkout_roots(Some(Path::new(out_dir))), expected);
+    }
 
     fn pn_with_rules(rules: Vec<(&str, &'static str)>) -> PathNormalizer {
         // Test helper: build a normalizer with explicit rules,
@@ -3063,10 +3307,9 @@ mod tests {
         //   NFC: U+00E9         → 0xC3 0xA9       (2 bytes)
         //   NFD: U+0065 U+0301  → 0x65 0xCC 0x81  (3 bytes)
         // String::replace is byte-literal so the two forms don't
-        // match each other directly. PathNormalizer normalizes both
-        // sides to NFC before matching, so a rule built from a path
-        // returned in NFD (HFS+ legacy / some macOS APIs) still
-        // matches an input string in NFC (typical env-var form).
+        // match each other directly. A non-ASCII rule prefix is tried
+        // in both forms, so an NFC rule still matches a path that a
+        // macOS API returned in NFD, and the reverse.
         let nfc_prefix = "/Users/Jos\u{00E9}/.cargo"; // single codepoint é
         let nfd_input = "/Users/Jos\u{0065}\u{0301}/.cargo/registry/foo"; // e + combining acute
 
@@ -3076,10 +3319,8 @@ mod tests {
             &nfd_input.as_bytes()[..nfc_prefix.len()]
         );
 
-        // Rule prefix in NFC form — `from_env`'s `canonical_string`
-        // would have produced this. Input arrives in NFD; normalize
-        // converts it to NFC before matching, so the substring hit
-        // fires.
+        // Rule prefix in NFC form, as `canonical_string` produces it.
+        // Input arrives in NFD.
         let n = pn_with_rules(vec![(nfc_prefix, "<CARGO_HOME>")]);
         let out = n.normalize(nfd_input);
         assert_eq!(out, "<CARGO_HOME>/registry/foo");
@@ -3147,10 +3388,8 @@ mod tests {
 
     #[test]
     fn canonical_string_normalizes_to_nfc() {
-        // Rule construction must produce NFC-form prefixes so that
-        // the NFC normalization in `normalize` can match. Even if
-        // the underlying path uses non-NFC bytes (which canonicalize
-        // may return on macOS), the stored prefix must be NFC.
+        // Rule prefixes are stored in NFC even when canonicalize
+        // returns other bytes on macOS.
         let dir = TempDir::new().unwrap();
         let nfc_name = "Jos\u{00E9}";
         let subdir = dir.path().join(nfc_name);
@@ -3162,6 +3401,20 @@ mod tests {
         assert_eq!(
             result, renormalized,
             "canonical_string output must be in NFC form, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_keeps_equivalent_spellings_apart_outside_a_prefix() {
+        let n = pn_with_rules(vec![("/Users/Jos\u{0065}\u{0301}", "<HOME>")]);
+        // An NFD rule still matches the NFC spelling of its prefix.
+        assert_eq!(n.normalize("/Users/Jos\u{00E9}/x"), "<HOME>/x");
+        // Text past the prefix keeps its bytes, so a composed and a
+        // decomposed name stay distinct.
+        assert_eq!(n.normalize("-Wl,-soname,\u{00E9}"), "-Wl,-soname,\u{00E9}");
+        assert_eq!(
+            n.normalize("/Users/Jos\u{00E9}/e\u{0301}"),
+            "<HOME>/e\u{0301}"
         );
     }
 
@@ -3415,6 +3668,89 @@ mod tests {
         assert_eq!(identities[0], identities[1]);
     }
 
+    // Cargo passes the profile directory in a spelling that
+    // `std::path::absolute` rewrites: on Windows a `build.build-dir`
+    // written with `/` and joined to Cargo's `\` layout, on Unix a
+    // repeated separator. Dep-info names a generated source in Cargo's
+    // spelling, so the key, rustc's remap and the stored `.d` must all give
+    // it to the profile root.
+    #[test]
+    fn profile_dir_owns_generated_sources_in_cargos_own_spelling() {
+        let dir = TempDir::new().unwrap();
+        let workspace = canonical_string(dir.path()).unwrap();
+        let (target, profile_dir, rest) = if cfg!(windows) {
+            (
+                format!("{workspace}/target/build"),
+                format!(r"{workspace}/target/build\debug"),
+                r"\build\demo-0123456789abcdef\out/gen.rs",
+            )
+        } else {
+            (
+                format!("{workspace}//target/build"),
+                format!("{workspace}//target/build/debug"),
+                "/build/demo-0123456789abcdef/out/gen.rs",
+            )
+        };
+        assert_ne!(
+            std::path::absolute(&profile_dir).unwrap().as_os_str(),
+            profile_dir.as_str(),
+            "the spelling must be one that absolute() rewrites"
+        );
+        let source = format!("{profile_dir}{rest}");
+        fs::create_dir_all(Path::new(&source).parent().unwrap()).unwrap();
+        let normalizer = pn_with_rules(vec![(&workspace, "<WORKSPACE>")])
+            .with_target_dir(Some(Path::new(&target)))
+            .with_profile_dir(Some(Path::new(&profile_dir)));
+
+        assert_eq!(
+            normalizer.source_path_identity(Path::new(&source)),
+            Some(format!("<PROFILE>{}", rest.replacen('\\', "/", 1)).into_bytes())
+        );
+        assert_eq!(
+            apply_last_match(&normalizer.remap_args(), &source),
+            format!("/kache/profile{rest}")
+        );
+
+        let roots = normalizer
+            .depinfo_source_roots()
+            .into_iter()
+            .map(|root| (root.root, root.depinfo_sentinel, root.priority))
+            .collect::<Vec<_>>();
+        let raw = format!(
+            "{profile_dir}/deps/demo.d: {}\n",
+            source.replace(' ', "\\ ")
+        );
+        let stored = crate::link::rewrite_rustc_depinfo_content_with_configured_roots(
+            &raw,
+            Path::new(&target),
+            Path::new(&workspace),
+            Some(Path::new(&workspace)),
+            &roots,
+            crate::link::DepInfoMode::Relativize,
+        );
+        assert!(
+            stored.contains(": __kache_profile__/build/demo-0123456789abcdef/out/gen.rs"),
+            "{stored}"
+        );
+    }
+
+    // A relative root is matched through its absolute spelling only.
+    #[test]
+    fn a_relative_root_adds_no_relative_rule() {
+        let mut rules = Vec::new();
+        push_path_rule_aliases(
+            &mut rules,
+            &mut Vec::new(),
+            Path::new("target/debug"),
+            PROFILE_SENTINEL,
+            PROFILE_SENTINEL,
+        );
+        assert!(!rules.is_empty());
+        for rule in &rules {
+            assert!(Path::new(&rule.prefix).is_absolute(), "{}", rule.prefix);
+        }
+    }
+
     #[test]
     fn legacy_base_dir_is_a_complete_owner_and_rejects_empty_or_root() {
         let dir = TempDir::new().unwrap();
@@ -3594,9 +3930,11 @@ mod tests {
         // preserves rustc's precedence: after every rule that outranks
         // `<TARGET>` and after an equal-ranked peer (`from_env` already
         // installed one when `CARGO_TARGET_DIR` is set), but before anything
-        // that ranks below it. `normalize` applies rules in list order, so
-        // landing on either side of that slot silently changes which root owns
-        // a generated source — and with it the cache key.
+        // that ranks below it. `normalize` keeps equal-ranked `<TARGET>` peers
+        // in list order (only promoting `<TARGET>` rules nested under
+        // `<WORKSPACE>` ahead of that `<WORKSPACE>`), so landing on either side
+        // of that slot silently changes which root owns a generated source —
+        // and with it the cache key.
         let dir = TempDir::new().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let outer_target = base.join("target");
@@ -4234,9 +4572,9 @@ mod tests {
                 prop_assert_eq!(n.normalize(&once), once);
             }
 
-            // Expanding every sentinel back to its one root recovers the NFC input,
-            // so two inputs that differ in more than Unicode form never share an
-            // output (and so never share a key).
+            // Expanding every sentinel back to its one root recovers the input,
+            // so two different inputs never share an output (and so never share
+            // a key), even when they differ only in Unicode form.
             #[test]
             fn normalize_is_injective_when_each_sentinel_has_one_root(input in key_text()) {
                 let n = normalizer();
@@ -4249,12 +4587,12 @@ mod tests {
                 for (sentinel, prefix) in &roots {
                     restored = restored.replace(sentinel.as_str(), prefix);
                 }
-                prop_assert_eq!(restored, input.nfc().collect::<String>());
+                prop_assert_eq!(restored, input);
             }
 
             // Relocating a configured root keeps both normalized text and source
-            // identity equal, and the identity carries the path under the root
-            // byte for byte (no NFC, no `.`/`..` folding).
+            // identity equal, and both carry the path under the root byte for
+            // byte (no NFC, no `.`/`..` folding).
             #[test]
             fn configured_root_relocates_losslessly(
                 parent_a in "[a-z]{1,4}",
@@ -4272,7 +4610,7 @@ mod tests {
                 let path_a = format!("{root_a}/{tail}");
                 let path_b = format!("{root_b}/{tail}");
 
-                let expected_text = format!("<BASE_DIR_0>/{}", tail.nfc().collect::<String>());
+                let expected_text = format!("<BASE_DIR_0>/{tail}");
                 prop_assert_eq!(a.normalize(&path_a), expected_text.clone());
                 prop_assert_eq!(b.normalize(&path_b), expected_text);
 
@@ -4318,5 +4656,243 @@ mod tests {
         let mut rules = Vec::new();
         push_rule_spellings(&mut rules, None, "<HOME>");
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn nested_target_dir_normalizes_under_target_while_preserving_remap_and_source_identity() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let nested_target = workspace.join("target");
+        let nested_native = nested_target.join("debug/build/dep-123/out");
+        let external_target = root.join("external-target");
+        let external_native = external_target.join("debug/build/dep-123/out");
+        let workspace_src = workspace.join("src/lib.rs");
+        fs::create_dir_all(&nested_native).unwrap();
+        fs::create_dir_all(&external_native).unwrap();
+        fs::create_dir_all(workspace_src.parent().unwrap()).unwrap();
+        fs::write(&workspace_src, "pub fn demo() {}").unwrap();
+        let nested_gen = nested_native.join("gen.rs");
+        fs::write(&nested_gen, "pub const X: u8 = 1;").unwrap();
+
+        let unset_env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let nested = PathNormalizer::from_invocation(Some(&workspace), &unset_env)
+            .with_target_dir(Some(&nested_target));
+
+        let nested_env = crate::invocation::InvocationEnv::from_parts(
+            [("CARGO_TARGET_DIR", nested_target.as_os_str())],
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let nested_from_env = PathNormalizer::from_invocation(Some(&workspace), &nested_env)
+            .with_target_dir(Some(&nested_target));
+
+        let external_env = crate::invocation::InvocationEnv::from_parts(
+            [("CARGO_TARGET_DIR", external_target.as_os_str())],
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let external = PathNormalizer::from_invocation(Some(&workspace), &external_env)
+            .with_target_dir(Some(&external_target));
+
+        let expected_native = format!(
+            "<TARGET>{}",
+            nested_native
+                .strip_prefix(&nested_target)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replacen("", std::path::MAIN_SEPARATOR_STR, 1)
+        );
+        assert_eq!(
+            nested.normalize(nested_native.to_str().unwrap()),
+            expected_native
+        );
+        assert_eq!(
+            nested_from_env.normalize(nested_native.to_str().unwrap()),
+            expected_native
+        );
+        assert_eq!(
+            external.normalize(external_native.to_str().unwrap()),
+            expected_native
+        );
+        assert_eq!(
+            nested.normalize(workspace_src.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}src{}lib.rs",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        let sibling_dir = workspace.join("target-utils/lib");
+        assert_eq!(
+            nested.normalize(sibling_dir.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}target-utils{}lib",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+
+        // Rustc remap, source identity, and dep-info precedence stay unchanged:
+        // `<WORKSPACE>` / `<CWD>` still outrank nested `<TARGET>`.
+        let rel_from_ws = nested_gen
+            .strip_prefix(&workspace)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            nested.source_path_identity(&nested_gen).unwrap(),
+            format!("<CWD>/{rel_from_ws}").into_bytes()
+        );
+        assert_eq!(
+            apply_last_match(&nested.remap_args(), nested_gen.to_str().unwrap()),
+            format!(
+                "{}{}{rel_from_ws}",
+                workspace_flag_target(),
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        let depinfo_roots = nested.depinfo_source_roots();
+        assert!(
+            depinfo_roots
+                .iter()
+                .any(|root| root.depinfo_sentinel == "__kache_cwd__/" && root.root == workspace)
+        );
+        assert!(
+            !depinfo_roots
+                .iter()
+                .any(|root| root.depinfo_sentinel == "__kache_target_rule__/")
+        );
+        let external_roots = external.depinfo_source_roots();
+        let cwd_pos = external_roots
+            .iter()
+            .position(|root| root.depinfo_sentinel == "__kache_cwd__/")
+            .expect("cwd root present");
+        let target_pos = external_roots
+            .iter()
+            .position(|root| root.depinfo_sentinel == "__kache_target_rule__/")
+            .expect("target root present");
+        assert!(cwd_pos < target_pos);
+        assert!(external_roots[cwd_pos].priority > external_roots[target_pos].priority);
+    }
+
+    #[test]
+    fn ancestor_target_dir_keeps_workspace_precedence_for_workspace_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let workspace_vendor = workspace.join("vendor/lib");
+        let target_native = root.join("debug/build/dep-123/out");
+        fs::create_dir_all(&workspace_vendor).unwrap();
+        fs::create_dir_all(&target_native).unwrap();
+
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let normalizer =
+            PathNormalizer::from_invocation(Some(&workspace), &env).with_target_dir(Some(&root));
+
+        assert_eq!(
+            normalizer.normalize(workspace_vendor.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}vendor{}lib",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(
+            normalizer.normalize(target_native.to_str().unwrap()),
+            format!(
+                "<TARGET>{}debug{}build{}dep-123{}out",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+            )
+        );
+    }
+
+    #[test]
+    fn nested_target_dir_does_not_outrank_explicit_configured_base_dir() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let target = workspace.join("target");
+        let native = target.join("debug/build/dep-123/out");
+        fs::create_dir_all(&native).unwrap();
+
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let configured = root.to_str().unwrap().to_string();
+        let normalizer = PathNormalizer::from_invocation(Some(&workspace), &env)
+            .with_target_dir(Some(&target))
+            .with_base_dirs(std::slice::from_ref(&configured));
+
+        let rel = native.strip_prefix(&root).unwrap().to_str().unwrap();
+        assert_eq!(
+            normalizer.normalize(native.to_str().unwrap()),
+            format!("<BASE_DIR_0>{}{rel}", std::path::MAIN_SEPARATOR)
+        );
+    }
+
+    #[test]
+    fn nested_target_dir_normalizes_for_workspace_member_while_preserving_cwd_identity() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("repo");
+        let member = workspace.join("crates/member");
+        let target = workspace.join("target");
+        let native = target.join("debug/build/dep-123/out");
+        let member_src = member.join("src/lib.rs");
+        fs::create_dir_all(&native).unwrap();
+        fs::create_dir_all(member_src.parent().unwrap()).unwrap();
+        fs::write(&member_src, "pub fn member() {}").unwrap();
+
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(member.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let normalizer =
+            PathNormalizer::from_invocation(Some(&workspace), &env).with_target_dir(Some(&target));
+
+        assert_eq!(
+            normalizer.normalize(native.to_str().unwrap()),
+            format!(
+                "<TARGET>{}debug{}build{}dep-123{}out",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+            )
+        );
+        assert_eq!(
+            normalizer.normalize(member_src.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}src{}lib.rs",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(
+            normalizer.source_path_identity(&member_src).unwrap(),
+            format!("<CWD>/src{}lib.rs", std::path::MAIN_SEPARATOR).into_bytes()
+        );
     }
 }

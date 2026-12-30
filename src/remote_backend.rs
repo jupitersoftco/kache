@@ -9,6 +9,7 @@ mod download_memory;
 mod oci;
 mod s3_credentials;
 
+use crate::planner_client::ensure_crypto_provider as ensure_rustls_provider;
 use download_memory::{BudgetedBody, DOWNLOAD_MEMORY, DownloadMemory};
 pub(crate) use s3_credentials::CredentialFailure;
 use s3_credentials::{CredentialStatus, KacheCredentialProvider};
@@ -250,13 +251,15 @@ impl OpenDalBackend {
     ///
     /// Without `s3:ListBucket`, S3 answers `403` instead of `404` for a key
     /// that does not exist, so a reader granted only `s3:GetObject` sees every
-    /// miss as a refusal. Credentials S3 rejected outright stay errors. A
-    /// filesystem permission error is a real error.
+    /// miss as a refusal. Credentials S3 rejected outright and signing failures
+    /// (such as a denied S3 Express `CreateSession`) stay errors. A filesystem
+    /// permission error is a real error.
     fn refusal_means_absent(&self, error: &opendal::Error) -> bool {
         if self.is_filesystem()
             || !self.refusal_may_be_absence
             || error.kind() != ErrorKind::PermissionDenied
             || credentials_rejected(error)
+            || signing_failed(error)
         {
             return false;
         }
@@ -829,6 +832,40 @@ pub(crate) fn credentials_rejected(error: &opendal::Error) -> bool {
         .any(|code| message.contains(&format!("\"{code}\"")))
 }
 
+/// Whether `bucket` and `endpoint` target an AWS S3 Express One Zone directory
+/// bucket.
+///
+/// Mirrors OpenDAL's S3 Express detection so Kache sends `CRC32C` whenever
+/// OpenDAL switches to the zonal endpoint (which rejects `Content-MD5`) and
+/// keeps `Content-MD5` for standard S3 and S3-compatible custom endpoints.
+fn is_s3_express_bucket(bucket: &str, endpoint: Option<&str>) -> bool {
+    if !bucket.ends_with("--x-s3") {
+        return false;
+    }
+    let Some(endpoint) = endpoint else {
+        return true;
+    };
+    let url = if endpoint.starts_with("http") {
+        reqwest::Url::parse(endpoint)
+    } else {
+        reqwest::Url::parse(&format!("https://{endpoint}"))
+    };
+    let Ok(url) = url else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let host = host.strip_prefix(&format!("{bucket}.")).unwrap_or(host);
+    host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn")
+}
+
+fn s3_checksum_algorithm(bucket: &str, endpoint: Option<&str>) -> &'static str {
+    if is_s3_express_bucket(bucket, endpoint) {
+        "crc32c"
+    } else {
+        "md5"
+    }
+}
+
 /// The S3 endpoint in use: the configured one, else `AWS_ENDPOINT_URL_S3`.
 pub(crate) fn s3_endpoint(config: &S3RemoteConfig) -> Option<String> {
     config
@@ -896,6 +933,16 @@ fn explain_opendal_failure(error: &opendal::Error, region: Option<&str>) -> Opti
             "the bucket is in {actual}{configured}; set cache.remote.region = \"{actual}\""
         ));
     }
+    if error.kind() == ErrorKind::PermissionDenied
+        && signing_failed(error)
+        && text.contains("S3 Express")
+    {
+        return Some(
+            "S3 Express One Zone rejected CreateSession; grant s3express:CreateSession for this \
+             directory bucket and check the credentials"
+                .into(),
+        );
+    }
     if code("NoSuchBucket") {
         return Some("the bucket does not exist; check cache.remote.bucket".into());
     }
@@ -942,13 +989,6 @@ fn without_retry_layer(operator: Operator) -> Operator {
     // and its backoff slept while callers held scarce concurrency permits.
     // One attempt per admission keeps queue/deadline/breaker accounting exact.
     operator
-}
-
-fn ensure_rustls_provider() {
-    // Kache's reqwest client is compiled with rustls-no-provider. Install ring
-    // before constructing the S3 transport; the operation is process-wide and
-    // idempotent.
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Re-lex reqsign's `credential_process` tokens and execute the result directly.
@@ -1177,14 +1217,19 @@ fn create_s3_operator(
 ) -> Result<Operator> {
     let context = s3_http_context(config, pool_idle_secs, READ_INACTIVITY_TIMEOUT)?;
 
+    let endpoint = s3_endpoint(config);
     let mut builder = S3::default()
         .bucket(&config.bucket)
         .region(&config.region)
-        // Keep transport integrity without requiring a provider to implement
-        // the newer full-object x-amz-checksum-* headers. Content-MD5 is
-        // supported by AWS S3 and common S3-compatible PutObject endpoints.
-        .checksum_algorithm("md5");
-    if let Some(endpoint) = s3_endpoint(config) {
+        // Standard S3 and S3-compatible endpoints broadly accept Content-MD5,
+        // while AWS S3 Express One Zone directory buckets reject Content-MD5
+        // and require a supported checksum header such as CRC32C.
+        .checksum_algorithm(s3_checksum_algorithm(&config.bucket, endpoint.as_deref()));
+    if config.anonymous {
+        // Reads go out unsigned, and the credential chain is never asked.
+        builder = builder.skip_signature();
+    }
+    if let Some(endpoint) = endpoint {
         if plain_http_remote_endpoint(&endpoint) {
             tracing::warn!("{endpoint}: {PLAIN_HTTP_ENDPOINT}");
         }
@@ -1322,7 +1367,7 @@ async fn create_backend_with_upload_timeout(
         RemoteBackendConfig::S3(config) => s3_backend_with_upload_timeout(
             config,
             pool_idle_secs,
-            kache_s3_keys(),
+            (!config.anonymous).then(kache_s3_keys).flatten(),
             upload_timeout_secs,
         )?,
         RemoteBackendConfig::Gcs(config) => {
@@ -1382,14 +1427,59 @@ pub async fn create_backend_for(
 ) -> Result<Arc<dyn RemoteBackend>> {
     let backend =
         create_backend_with_upload_timeout(remote, pool_idle_secs, upload_timeout_secs).await?;
-    Ok(match pull_request_prefix {
-        Some(pull_request) => Arc::new(PullRequestBackend {
-            inner: backend,
-            base: remote.prefix.clone(),
-            pull_request: pull_request.to_string(),
-        }),
-        None => backend,
-    })
+    let Some(prefix) = pull_request_prefix else {
+        return Ok(backend);
+    };
+    let writer: Arc<dyn RemoteBackend> = if let RemoteBackendConfig::S3(base) = &remote.backend
+        && let Some(bucket) = &base.pull_request_bucket
+    {
+        let pr = S3RemoteConfig {
+            bucket: bucket.clone(),
+            ..base.clone()
+        };
+        let keys = pull_request_s3_keys(
+            std::env::var("KACHE_PULL_REQUEST_S3_ACCESS_KEY").ok(),
+            std::env::var("KACHE_PULL_REQUEST_S3_SECRET_KEY").ok(),
+        )?
+        .or_else(kache_s3_keys);
+        Arc::new(s3_backend_with_upload_timeout(
+            &pr,
+            pool_idle_secs,
+            keys,
+            upload_timeout_secs,
+        )?)
+    } else {
+        Arc::clone(&backend)
+    };
+    Ok(Arc::new(PullRequestBackend {
+        reader: backend,
+        writer,
+        base: remote.prefix.clone(),
+        pull_request: prefix.to_owned(),
+    }))
+}
+
+// A partial pair must never silently fall back to a different authority.
+fn pull_request_s3_keys(
+    access: Option<String>,
+    secret: Option<String>,
+) -> Result<Option<Credential>> {
+    match (access, secret) {
+        (None, None) => Ok(None),
+        (Some(access_key_id), Some(secret_access_key))
+            if !access_key_id.is_empty() && !secret_access_key.is_empty() =>
+        {
+            Ok(Some(Credential {
+                access_key_id,
+                secret_access_key,
+                session_token: None,
+                expires_in: None,
+            }))
+        }
+        _ => anyhow::bail!(
+            "set both KACHE_PULL_REQUEST_S3_ACCESS_KEY and KACHE_PULL_REQUEST_S3_SECRET_KEY"
+        ),
+    }
 }
 
 /// The remote as a pull request job sees it. Every key names an object under
@@ -1399,7 +1489,8 @@ pub async fn create_backend_for(
 /// Merged objects (manifests, shards) are read and written under the pull
 /// request prefix only, so their conditional updates stay consistent.
 pub struct PullRequestBackend {
-    inner: Arc<dyn RemoteBackend>,
+    reader: Arc<dyn RemoteBackend>,
+    writer: Arc<dyn RemoteBackend>,
     base: String,
     pull_request: String,
 }
@@ -1427,13 +1518,17 @@ impl PullRequestBackend {
 #[async_trait]
 impl RemoteBackend for PullRequestBackend {
     async fn head(&self, key: &str) -> Result<bool> {
-        Ok(self.inner.head(key).await? || self.inner.head(&self.pull_request_key(key)).await?)
+        Ok(self.reader.head(key).await? || self.writer.head(&self.pull_request_key(key)).await?)
     }
 
     async fn get(&self, key: &str, max_bytes: Option<u64>) -> Result<Option<GetObject>> {
-        match self.inner.get(key, max_bytes).await? {
+        match self.reader.get(key, max_bytes).await? {
             Some(object) => Ok(Some(object)),
-            None => self.inner.get(&self.pull_request_key(key), max_bytes).await,
+            None => {
+                self.writer
+                    .get(&self.pull_request_key(key), max_bytes)
+                    .await
+            }
         }
     }
 
@@ -1445,10 +1540,10 @@ impl RemoteBackend for PullRequestBackend {
     ) -> Result<Option<GetTransfer>> {
         // A missing object is reported before any bytes are written, so the
         // second read starts from an untouched `destination`.
-        match self.inner.get_into(key, max_bytes, destination).await? {
+        match self.reader.get_into(key, max_bytes, destination).await? {
             Some(transfer) => Ok(Some(transfer)),
             None => {
-                self.inner
+                self.writer
                     .get_into(&self.pull_request_key(key), max_bytes, destination)
                     .await
             }
@@ -1460,7 +1555,7 @@ impl RemoteBackend for PullRequestBackend {
         key: &str,
         max_bytes: Option<u64>,
     ) -> Result<Option<(GetObject, Option<String>)>> {
-        self.inner
+        self.writer
             .get_versioned(&self.pull_request_key(key), max_bytes)
             .await
     }
@@ -1472,13 +1567,13 @@ impl RemoteBackend for PullRequestBackend {
         content_type: Option<&str>,
         expected: Option<&str>,
     ) -> Result<ConditionalPut> {
-        self.inner
+        self.writer
             .put_if_match(&self.pull_request_key(key), body, content_type, expected)
             .await
     }
 
     async fn put(&self, key: &str, body: bytes::Bytes, content_type: Option<&str>) -> Result<()> {
-        self.inner
+        self.writer
             .put(&self.pull_request_key(key), body, content_type)
             .await
     }
@@ -1489,14 +1584,14 @@ impl RemoteBackend for PullRequestBackend {
         body: bytes::Bytes,
         content_type: Option<&str>,
     ) -> Result<PutIfAbsentResult> {
-        self.inner
+        self.writer
             .put_if_absent(&self.pull_request_key(key), body, content_type)
             .await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut keys = self.inner.list(prefix).await?;
-        let pull_request = self.inner.list(&self.pull_request_key(prefix)).await?;
+        let mut keys = self.reader.list(prefix).await?;
+        let pull_request = self.writer.list(&self.pull_request_key(prefix)).await?;
         keys.extend(pull_request.iter().map(|key| self.base_key(key)));
         keys.sort();
         keys.dedup();
@@ -1504,7 +1599,7 @@ impl RemoteBackend for PullRequestBackend {
     }
 
     fn describe(&self, key: &str) -> String {
-        self.inner.describe(key)
+        self.reader.describe(key)
     }
 }
 
@@ -1821,10 +1916,128 @@ mod tests {
 
     fn pull_request_view(inner: Arc<dyn RemoteBackend>) -> PullRequestBackend {
         PullRequestBackend {
-            inner,
+            reader: Arc::clone(&inner),
+            writer: inner,
             base: "artifacts".to_string(),
             pull_request: "artifacts-pr".to_string(),
         }
+    }
+
+    #[test]
+    fn pull_request_credentials_require_a_complete_nonempty_pair() {
+        assert!(pull_request_s3_keys(None, None).unwrap().is_none());
+        for (access, secret) in [
+            (Some("key"), None),
+            (None, Some("secret")),
+            (Some(""), Some("secret")),
+            (Some("key"), Some("")),
+        ] {
+            assert!(
+                pull_request_s3_keys(access.map(str::to_owned), secret.map(str::to_owned)).is_err()
+            );
+        }
+        let keys = pull_request_s3_keys(Some("pr-key".into()), Some("pr-secret".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(keys.access_key_id, "pr-key");
+        assert_eq!(keys.secret_access_key, "pr-secret");
+    }
+
+    #[tokio::test]
+    async fn separate_pr_bucket_signs_reads_and_writes_with_their_own_keys() {
+        let (endpoint, requests) = mock_http_server(vec![
+            http_response("404 Not Found", ""),
+            http_response("200 OK", "pr"),
+            http_response("200 OK", ""),
+        ])
+        .await;
+        let remote = RemoteConfig {
+            prefix: "cache".into(),
+            restore_max_size: 1024,
+            backend: RemoteBackendConfig::S3(S3RemoteConfig {
+                bucket: "base-store".into(),
+                pull_request_bucket: Some("pr-store".into()),
+                endpoint: Some(endpoint),
+                region: "us-east-1".into(),
+                profile: None,
+                anonymous: false,
+                user_agent: None,
+            }),
+        };
+        let backend = {
+            let _lock = crate::test_support::process_state_test_lock();
+            let _base = ScopedEnvVar::set("KACHE_S3_ACCESS_KEY", "mock-base-key");
+            let _base_secret = ScopedEnvVar::set("KACHE_S3_SECRET_KEY", "mock-base-secret");
+            let _pr = ScopedEnvVar::set("KACHE_PULL_REQUEST_S3_ACCESS_KEY", "mock-pr-key");
+            let _pr_secret =
+                ScopedEnvVar::set("KACHE_PULL_REQUEST_S3_SECRET_KEY", "mock-pr-secret");
+            futures::executor::block_on(create_backend_for(&remote, Some("cache"), 30, 30)).unwrap()
+        };
+        assert_eq!(
+            backend
+                .get("cache/a", None)
+                .await
+                .unwrap()
+                .unwrap()
+                .body
+                .as_ref(),
+            b"pr"
+        );
+        backend.put("cache/b", "new".into(), None).await.unwrap();
+        let requests = requests.await.unwrap();
+        for (request, (method_path, key)) in requests.iter().zip([
+            ("GET /base-store/cache/a ", "mock-base-key"),
+            ("GET /pr-store/cache/a ", "mock-pr-key"),
+            ("PUT /pr-store/cache/b ", "mock-pr-key"),
+        ]) {
+            assert!(request.starts_with(method_path), "{request}");
+            assert!(request.contains(&format!("Credential={key}/")), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn separate_pull_request_bucket_isolates_writes_even_at_the_same_prefix() {
+        let reader: Arc<dyn RemoteBackend> = Arc::new(memory_backend());
+        let writer: Arc<dyn RemoteBackend> = Arc::new(memory_backend());
+        let view = PullRequestBackend {
+            reader: reader.clone(),
+            writer: writer.clone(),
+            base: "cache".into(),
+            pull_request: "cache".into(),
+        };
+        reader.put("cache/a", "base".into(), None).await.unwrap();
+        view.put("cache/a", "pr".into(), None).await.unwrap();
+        assert_eq!(
+            view.get("cache/a", None)
+                .await
+                .unwrap()
+                .unwrap()
+                .body
+                .as_ref(),
+            b"base"
+        );
+        assert_eq!(
+            view.get_versioned("cache/a", None)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .body
+                .as_ref(),
+            b"pr"
+        );
+        view.put_if_absent("cache/b", "pr-only".into(), None)
+            .await
+            .unwrap();
+        assert!(!reader.head("cache/b").await.unwrap());
+        let mut output = Vec::new();
+        view.get_into("cache/b", None, &mut output)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output, b"pr-only");
+        assert!(view.head("cache/b").await.unwrap());
+        assert_eq!(view.list("cache/").await.unwrap(), ["cache/a", "cache/b"]);
     }
 
     #[tokio::test]
@@ -2262,10 +2475,12 @@ mod tests {
     #[tokio::test]
     async fn s3_operator_builds_with_profile_and_custom_endpoint() {
         let config = S3RemoteConfig {
+            pull_request_bucket: None,
             bucket: "bucket".to_string(),
             endpoint: Some("http://127.0.0.1:9000".to_string()),
             region: "us-east-1".to_string(),
             profile: Some("team".to_string()),
+            anonymous: false,
             user_agent: Some("custom-ua/1.0".to_string()),
         };
         s3_backend(&config, 30, None).expect("S3 backend builds without network I/O");
@@ -3239,10 +3454,12 @@ mod tests {
     /// `KACHE_S3_*` keys read the way `create_backend` reads them.
     fn backend_with_kache_keys(endpoint: String, user_agent: Option<&str>) -> OpenDalBackend {
         let config = S3RemoteConfig {
+            pull_request_bucket: None,
             bucket: "bucket".to_string(),
             endpoint: Some(endpoint),
             region: "us-east-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: user_agent.map(str::to_string),
         };
         let _lock = crate::test_support::process_state_test_lock();
@@ -3299,6 +3516,59 @@ mod tests {
         assert_eq!(memory_backend().credential_source(), None);
     }
 
+    /// Keys in the environment must not reach a bucket configured as anonymous.
+    #[test]
+    fn anonymous_s3_reads_go_out_unsigned() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let _env = [
+            ScopedEnvVar::set("KACHE_S3_ACCESS_KEY", "mock-access-key"),
+            ScopedEnvVar::set("KACHE_S3_SECRET_KEY", "mock-secret-key"),
+            ScopedEnvVar::set("AWS_ACCESS_KEY_ID", "mock-access-key"),
+            ScopedEnvVar::set("AWS_SECRET_ACCESS_KEY", "mock-secret-key"),
+            ScopedEnvVar::set("AWS_SESSION_TOKEN", "mock-token"),
+        ];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (endpoint, requests) =
+                mock_http_server(vec![http_response("200 OK", "hello")]).await;
+            let remote = RemoteConfig {
+                restore_max_size: 1024,
+                prefix: String::new(),
+                backend: RemoteBackendConfig::S3(S3RemoteConfig {
+                    pull_request_bucket: None,
+                    bucket: "bucket".to_string(),
+                    endpoint: Some(endpoint),
+                    region: "us-east-1".to_string(),
+                    profile: None,
+                    anonymous: true,
+                    user_agent: None,
+                }),
+            };
+            let backend = create_backend(&remote, 30).await.unwrap();
+            let object = backend
+                .get("key", Some(1024))
+                .await
+                .unwrap()
+                .expect("the unsigned GET must hit");
+            assert_eq!(&object.body[..], b"hello");
+            assert_eq!(backend.credential_source(), None, "nothing is signed");
+
+            let requests = requests.await.unwrap();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let request = requests[0].to_ascii_lowercase();
+            assert!(
+                request.starts_with("get /bucket/key http/1.1\r\n"),
+                "{request}"
+            );
+            for header in ["authorization:", "x-amz-security-token:"] {
+                assert!(!request.contains(header), "{request}");
+            }
+        });
+    }
+
     fn partial_keys() -> CredentialFailure {
         CredentialFailure::PartialEnvironmentKeys {
             present: "AWS_ACCESS_KEY_ID",
@@ -3332,10 +3602,12 @@ mod tests {
         let (endpoint, _requests) =
             mock_http_server(vec![http_response("404 Not Found", "")]).await;
         let config = S3RemoteConfig {
+            pull_request_bucket: None,
             bucket: "bucket".to_string(),
             endpoint: Some(endpoint),
             region: "us-east-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: None,
         };
         let status = Arc::new(CredentialStatus::default());
@@ -3362,6 +3634,28 @@ mod tests {
             explain_remote_failure(&error, Some("us-east-1")).as_deref(),
             Some("set both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or neither")
         );
+    }
+
+    /// An anonymous operator never asks the chain, which here would stop it.
+    #[tokio::test]
+    async fn an_anonymous_operator_does_not_ask_the_credential_chain() {
+        let (endpoint, requests) = mock_http_server(vec![http_response("200 OK", "hello")]).await;
+        let config = S3RemoteConfig {
+            pull_request_bucket: None,
+            bucket: "bucket".to_string(),
+            endpoint: Some(endpoint),
+            region: "us-east-1".to_string(),
+            profile: None,
+            anonymous: true,
+            user_agent: None,
+        };
+        let status = Arc::new(CredentialStatus::default());
+        let operator = create_s3_operator(&config, 30, StoppedChain(Arc::clone(&status))).unwrap();
+        let backend = OpenDalBackend::new(operator, "s3://bucket".to_string());
+
+        assert!(backend.get("key", Some(1024)).await.unwrap().is_some());
+        assert_eq!(status.failure(), None);
+        assert_eq!(requests.await.unwrap().len(), 1);
     }
 
     /// A failure the chain recorded is not blamed for an error that did not
@@ -3434,10 +3728,12 @@ mod tests {
     async fn s3_upload_response_timeout_is_configurable_and_does_not_change_reads() {
         let (endpoint, server) = delayed_upload_response_server(Duration::from_millis(200)).await;
         let config = S3RemoteConfig {
+            pull_request_bucket: None,
             bucket: "test".into(),
             endpoint: Some(endpoint),
             region: "us-east-1".into(),
             profile: None,
+            anonymous: false,
             user_agent: Some("kache-upload-timeout-test".into()),
         };
         let mut backend = s3_backend_with_upload_timeout(
@@ -3496,5 +3792,288 @@ mod tests {
         );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn s3_express_directory_bucket_detection_and_checksum_selection() {
+        let bucket = "kache-cache--use1-az4--x-s3";
+        for endpoint in [
+            None,
+            Some("https://s3.amazonaws.com"),
+            Some("https://s3.us-east-1.amazonaws.com"),
+            Some("s3.us-east-1.amazonaws.com"),
+            Some("https://kache-cache--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"),
+            Some("https://s3.cn-north-1.amazonaws.com.cn"),
+        ] {
+            assert!(is_s3_express_bucket(bucket, endpoint), "{endpoint:?}");
+            assert_eq!(s3_checksum_algorithm(bucket, endpoint), "crc32c");
+        }
+        for (candidate, endpoint) in [
+            ("my-build-cache", None),
+            ("my-build-cache", Some("https://s3.us-east-1.amazonaws.com")),
+            (bucket, Some("http://127.0.0.1:9000")),
+            (bucket, Some("https://s3.internal.example.com")),
+            (bucket, Some("https://acct.r2.cloudflarestorage.com")),
+            (
+                bucket,
+                Some("https://kache-cache--use1-az4--x-s3.amazonaws.com"),
+            ),
+            (bucket, Some("http://[::1")),
+        ] {
+            assert!(
+                !is_s3_express_bucket(candidate, endpoint),
+                "{candidate} @ {endpoint:?}"
+            );
+            assert_eq!(s3_checksum_algorithm(candidate, endpoint), "md5");
+        }
+    }
+
+    #[test]
+    fn s3_express_create_session_denial_is_not_a_miss_and_is_explained() {
+        let s3 = anonymous_s3_backend("http://127.0.0.1:1");
+        let denied = opendal::Error::new(
+            ErrorKind::PermissionDenied,
+            "failed to sign S3 Express request",
+        )
+        .set_source(reqsign_core::Error::permission_denied(
+            "S3 Express CreateSession was not authorized for the source AWS credential",
+        ));
+        assert!(!s3.refusal_means_absent(&denied));
+        assert!(
+            explain_opendal_failure(&denied, Some("us-east-1"))
+                .expect("CreateSession denial should produce a fix")
+                .contains("s3express:CreateSession")
+        );
+
+        let unexpected =
+            opendal::Error::new(ErrorKind::Unexpected, "failed to sign S3 Express request")
+                .set_source(reqsign_core::Error::unexpected(
+                    "S3 Express CreateSession request failed",
+                ));
+        assert_eq!(explain_opendal_failure(&unexpected, None), None);
+
+        let without_signing = opendal::Error::new(
+            ErrorKind::PermissionDenied,
+            "S3 Express object access denied",
+        );
+        assert_eq!(explain_opendal_failure(&without_signing, None), None);
+
+        let other_signing = opendal::Error::new(ErrorKind::PermissionDenied, "signing failed")
+            .set_source(reqsign_core::Error::permission_denied("denied"));
+        assert!(!s3.refusal_means_absent(&other_signing));
+        assert_eq!(explain_opendal_failure(&other_signing, None), None);
+    }
+
+    #[test]
+    fn s3_express_operator_rejects_mismatched_region() {
+        let config = S3RemoteConfig {
+            pull_request_bucket: None,
+            bucket: "kache-cache--use1-az4--x-s3".to_string(),
+            endpoint: None,
+            region: "eu-west-1".to_string(),
+            profile: None,
+            anonymous: false,
+            user_agent: None,
+        };
+        let error = s3_backend(&config, 30, None)
+            .err()
+            .expect("directory bucket zone ID must match configured region");
+        assert!(
+            format!("{error:#}").contains("Zone ID does not match"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_express_operator_uses_crc32c_zonal_session_and_delimited_list() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct RecordedRequest {
+            method: String,
+            uri: String,
+            headers: Vec<(String, String)>,
+        }
+
+        struct ScriptedTransport {
+            responses: Mutex<VecDeque<(u16, String)>>,
+            requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        }
+
+        impl opendal::HttpTransport for ScriptedTransport {
+            async fn fetch(
+                &self,
+                req: axum::http::Request<opendal::Buffer>,
+            ) -> opendal::Result<axum::http::Response<opendal::HttpBody>> {
+                let headers = req
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().to_ascii_lowercase(),
+                            v.to_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect();
+                self.requests.lock().unwrap().push(RecordedRequest {
+                    method: req.method().as_str().to_string(),
+                    uri: req.uri().to_string(),
+                    headers,
+                });
+                let (status, body) = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted response");
+                let bytes = Bytes::from(body);
+                let len = bytes.len();
+                let resp = axum::http::Response::builder()
+                    .status(status)
+                    .header("content-length", len.to_string())
+                    .body(opendal::HttpBody::new(
+                        futures::stream::iter([Ok(opendal::Buffer::from(bytes))]),
+                        Some(len as u64),
+                    ))
+                    .unwrap();
+                Ok(resp)
+            }
+        }
+
+        let create_session_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <CreateSessionResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Credentials>\
+            <AccessKeyId>ASIAEXPRESSKEY</AccessKeyId>\
+            <SecretAccessKey>express-secret</SecretAccessKey>\
+            <SessionToken>express-session-token</SessionToken>\
+            <Expiration>2099-01-01T00:00:00Z</Expiration>\
+            </Credentials>\
+            </CreateSessionResult>";
+        let list_root_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Name>kache-cache--use1-az4--x-s3</Name><Prefix>artifacts/</Prefix>\
+            <Delimiter>/</Delimiter><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>\
+            <IsTruncated>false</IsTruncated>\
+            <CommonPrefixes><Prefix>artifacts/v3/</Prefix></CommonPrefixes>\
+            </ListBucketResult>";
+        let list_leaf_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Name>kache-cache--use1-az4--x-s3</Name><Prefix>artifacts/v3/</Prefix>\
+            <Delimiter>/</Delimiter><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>\
+            <IsTruncated>false</IsTruncated>\
+            <Contents><Key>artifacts/v3/entry.json</Key><Size>2</Size>\
+            <LastModified>2026-07-24T00:00:00.000Z</LastModified></Contents>\
+            </ListBucketResult>";
+
+        let config = S3RemoteConfig {
+            pull_request_bucket: None,
+            bucket: "kache-cache--use1-az4--x-s3".to_string(),
+            endpoint: None,
+            region: "us-east-1".to_string(),
+            profile: None,
+            anonymous: false,
+            user_agent: None,
+        };
+        let static_creds = || {
+            Some(Credential {
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                session_token: None,
+                expires_in: None,
+            })
+        };
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([
+                (200, create_session_xml.to_string()),
+                (200, String::new()),
+                (200, list_root_xml.to_string()),
+                (200, list_leaf_xml.to_string()),
+            ])),
+            requests: Arc::clone(&requests),
+        };
+        let mut backend = s3_backend(&config, 30, static_creds()).unwrap();
+        let ctx = OperationContext::new().with_http_transport(HttpTransporter::new(transport));
+        backend.operator = backend.operator.clone().with_context(ctx.clone());
+        backend.write_operator = Some(backend.operator.clone().with_context(ctx));
+
+        backend
+            .put("artifacts/v3/entry.json", Bytes::from_static(b"{}"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.list("artifacts/").await.unwrap(),
+            ["artifacts/v3/entry.json"]
+        );
+
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[0].method, "GET");
+            assert_eq!(
+                recorded[0].uri,
+                "https://kache-cache--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/?session"
+            );
+            assert_eq!(recorded[1].method, "PUT");
+            assert_eq!(
+                recorded[1].uri,
+                "https://kache-cache--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/artifacts/v3/entry.json"
+            );
+            assert!(
+                recorded[1]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "x-amz-s3session-token" && v == "express-session-token"),
+                "{:?}",
+                recorded[1].headers
+            );
+            assert!(
+                recorded[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k == "x-amz-checksum-crc32c"),
+                "{:?}",
+                recorded[1].headers
+            );
+            assert!(
+                !recorded[1].headers.iter().any(|(k, _)| k == "content-md5"),
+                "S3 Express rejects Content-MD5: {:?}",
+                recorded[1].headers
+            );
+            assert!(
+                recorded[2].uri.contains("delimiter=/"),
+                "{}",
+                recorded[2].uri
+            );
+            assert!(
+                recorded[3].uri.contains("prefix=artifacts/v3/"),
+                "{}",
+                recorded[3].uri
+            );
+        }
+
+        // A CreateSession 403 must surface as an error rather than a cache miss.
+        let denied_transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([(403, String::new())])),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut denied_backend = s3_backend(&config, 30, static_creds()).unwrap();
+        let denied_ctx =
+            OperationContext::new().with_http_transport(HttpTransporter::new(denied_transport));
+        denied_backend.operator = denied_backend.operator.clone().with_context(denied_ctx);
+        let err = denied_backend
+            .get("artifacts/kache-doctor-probe", Some(1024))
+            .await
+            .expect_err("denied CreateSession must not look like a cache miss");
+        assert!(
+            explain_remote_failure(&err, Some("us-east-1"))
+                .expect("CreateSession failure should have a fix")
+                .contains("s3express:CreateSession"),
+            "{err:#}"
+        );
     }
 }

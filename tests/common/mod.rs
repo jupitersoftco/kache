@@ -23,15 +23,79 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// `<target>/kache-test-bootstrap`, derived from the running test binary at
-/// `<target>/<profile>/deps/<test-bin>` so it follows `CARGO_TARGET_DIR`
-/// (including `cargo llvm-cov`'s).
+/// `<target>/kache-test-bootstrap`, shared by all test binaries in the same
+/// build directory. Cargo 1.100 puts test binaries under `build/<pkg>/<hash>/out`.
 fn bootstrap_target_dir() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test binary path");
-    dir.pop(); // test binary
-    dir.pop(); // deps/
-    dir.pop(); // <profile>/
-    dir.join("kache-test-bootstrap")
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = exe.parent().expect("test output directory");
+    let levels = if out.file_name() == Some(OsStr::new("out"))
+        && out.ancestors().nth(3).and_then(Path::file_name) == Some(OsStr::new("build"))
+    {
+        5 // out, hash, package, build, profile, then the build directory
+    } else {
+        2 // deps, profile, then the build directory
+    };
+    out.ancestors()
+        .nth(levels)
+        .expect("test build directory")
+        .join("kache-test-bootstrap")
+}
+
+#[allow(dead_code)]
+pub fn dir_entries(path: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("reading {}: {error}", path.display()),
+    };
+    entries
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+}
+
+/// Internal rustc outputs, before Cargo copies or links them to the profile root.
+#[allow(dead_code)]
+pub fn cargo_unit_outputs(profile: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    dir_entries(&profile.join("deps")).chain(
+        dir_entries(&profile.join("build"))
+            .filter(|path| path.is_dir())
+            .flat_map(|package| dir_entries(&package))
+            .filter(|path| path.is_dir())
+            .flat_map(|unit| dir_entries(&unit.join("out"))),
+    )
+}
+
+#[allow(dead_code)]
+pub fn cargo_fingerprints(profile: &Path, package: &str) -> impl Iterator<Item = PathBuf> + use<> {
+    let prefix = format!("{package}-");
+    dir_entries(&profile.join(".fingerprint"))
+        .filter(move |path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .chain(
+            dir_entries(&profile.join("build").join(package)).map(|unit| unit.join("fingerprint")),
+        )
+        .filter(|path| path.is_dir())
+}
+
+#[allow(dead_code)]
+pub fn cargo_build_script_out_dirs(
+    profile: &Path,
+    package: &str,
+) -> impl Iterator<Item = PathBuf> + use<> {
+    let build = profile.join("build");
+    let prefix = format!("{package}-");
+    dir_entries(&build)
+        .filter(move |path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .filter(|unit| unit.join("output").is_file())
+        .chain(dir_entries(&build.join(package)).filter(|unit| unit.join("run/stdout").is_file()))
+        .map(|unit| unit.join("out"))
+        .filter(|path| path.is_dir())
 }
 
 /// `KACHE_TEST_USE_CARGO_BIN_EXE=1` skips the bootstrap build and uses the
@@ -80,6 +144,7 @@ fn bootstrap_kache() -> Result<PathBuf, String> {
             target_dir.to_str().expect("bootstrap target dir is utf-8"),
             "--config",
             "build.rustc-wrapper=\"\"",
+            "--message-format=json-render-diagnostics",
         ])
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
@@ -96,17 +161,59 @@ fn bootstrap_kache() -> Result<PathBuf, String> {
         ));
     }
 
-    let mut bin = target_dir.join("debug").join("kache");
-    if cfg!(windows) {
-        bin.set_extension("exe");
-    }
-    if !bin.is_file() {
-        return Err(format!(
-            "kache build reported success but {} is missing",
-            bin.display()
-        ));
-    }
-    Ok(bin)
+    // Cargo says where the binary is: a `build.target` in the developer's
+    // config adds a directory for the triple.
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|message| message["target"]["name"] == "kache" && message["executable"].is_string())
+        .and_then(|message| message["executable"].as_str().map(PathBuf::from))
+        .filter(|bin| bin.is_file())
+        .ok_or_else(|| {
+            format!(
+                "kache build reported success but no kache binary in {}",
+                target_dir.display()
+            )
+        })
+}
+
+/// The last directory a child searches for `.cargo/config.toml`, read by both
+/// Cargo and Kache. [`isolate_cargo`] sets it to the temporary directory. A
+/// test whose project is elsewhere overrides it with a directory above it.
+pub const CARGO_SEARCH_ROOT: &str = "__CARGO_TEST_ROOT";
+
+/// Keep the developer's Cargo settings away from a child `cargo` or `kache`.
+///
+/// `CARGO_HOME` is an empty directory. The search through the parents of the
+/// working directory needs its own limit, because the temporary directory is
+/// inside the home directory on Windows.
+pub fn isolate_cargo(command: &mut Command) -> &mut Command {
+    let home = bootstrap_target_dir().with_file_name("kache-test-cargo-home");
+    std::fs::create_dir_all(&home).expect("creating the test Cargo home");
+    let temp = std::env::temp_dir();
+    // A child sees its working directory without symlinks on Unix.
+    let root = if cfg!(unix) {
+        temp.canonicalize().unwrap_or(temp)
+    } else {
+        temp
+    };
+    command
+        .env("CARGO_HOME", home)
+        .env(CARGO_SEARCH_ROOT, root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET")
+}
+
+/// `cargo` without Kache or the developer's Cargo settings.
+#[allow(dead_code)]
+pub fn plain_cargo() -> Command {
+    let mut command = Command::new("cargo");
+    isolate_cargo(&mut command)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+    command
 }
 
 /// A proc macro that lists `$CARGO_MANIFEST_DIR/assets`, which may be
@@ -168,6 +275,8 @@ pub fn cc_published_crate_name(source: &str) -> String {
 /// overrides; a later `env` call on the same key wins.
 /// Remote selectors are cleared so a cold daemon cannot inherit runner settings.
 ///
+/// Cargo's own settings are isolated too, see [`isolate_cargo`].
+///
 /// `config` pins `KACHE_CONFIG`. `None` unsets it so the child discovers its
 /// configuration the way a real build would.
 ///
@@ -184,7 +293,7 @@ pub fn hermetic_command(
     config: Option<&Path>,
 ) -> Command {
     let mut command = Command::new(program);
-    command
+    isolate_cargo(&mut command)
         .env("KACHE_CACHE_DIR", cache_dir)
         .env("KACHE_RUNTIME_DIR", cache_dir)
         // Cache-contract fixtures require the first native compile to store.
@@ -199,10 +308,17 @@ pub fn hermetic_command(
         .env_remove("KACHE_ACTIVE")
         // Left behind when the suite itself runs through kache's Cargo shim.
         .env_remove("KACHE_CARGO_SHIM_DEPTH")
+        .env_remove("KACHE_CARGO_COMMAND")
         .env_remove("KACHE_UNSTABLE")
+        .env_remove("KACHE_SCHEDULER_TEST_MEMORY_PRESSURE")
+        .env_remove("KACHE_SCHEDULER_WAIT_TIMEOUT_SECS")
+        .env_remove("KACHE_SCHEDULER_RECOVERY")
         .env_remove("KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME")
+        .env_remove("KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME")
+        .env_remove("KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE")
         .env_remove("KACHE_OUT_DIR_ALIAS_ROOT")
         .env_remove("KACHE_INCREMENTAL_SEED_FROM")
+        .env_remove("KACHE_INCREMENTAL_SEED_MAX_SIZE")
         .env_remove("KACHE_S3_BUCKET")
         .env_remove("KACHE_S3_ENDPOINT")
         .env_remove("KACHE_S3_REGION")
@@ -222,6 +338,38 @@ pub fn hermetic_command(
         None => command.env_remove("KACHE_CONFIG"),
     };
     command
+}
+
+/// The C compiler the tests drive: `cc`, or on Windows the first `cc` or
+/// `clang` on `PATH` that takes GCC-style arguments.
+#[allow(dead_code)]
+pub fn selected_cc_compiler() -> String {
+    #[cfg(not(windows))]
+    {
+        "cc".to_owned()
+    }
+    #[cfg(windows)]
+    {
+        for name in ["cc.exe", "clang.exe"] {
+            for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+                let path = dir.join(name);
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(probe) = std::process::Command::new(&path)
+                    .args(["-x", "c", "-E", "-"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                else {
+                    continue;
+                };
+                if probe.status.success() {
+                    return path.to_string_lossy().into_owned();
+                }
+            }
+        }
+        panic!("these C integration tests require a gcc/clang-style C compiler on PATH");
+    }
 }
 
 /// A scratch directory on the *repository's* filesystem, for tests whose
@@ -304,7 +452,18 @@ pub fn settle_writes(dirs: &[&Path]) {
 /// It is released only after the daemon's shutdown drain, so it is the one
 /// signal that works for Unix sockets and Windows named pipes alike.
 fn daemon_run_lock_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("daemon.run.lock")
+    let nested = runtime_dir.join("ipc/d.run.lock");
+    if nested.exists() {
+        nested
+    } else {
+        runtime_dir.join("daemon.run.lock")
+    }
+}
+
+/// Whether a daemon still runs for `runtime_dir`.
+#[allow(dead_code)]
+pub fn daemon_is_running(runtime_dir: &Path) -> bool {
+    daemon_run_lock_is_held(&daemon_run_lock_path(runtime_dir))
 }
 
 /// Whether a daemon currently holds `lock_path`. The probe
@@ -440,4 +599,131 @@ pub fn stop_daemon(stop: &mut Command, runtime_dir: &Path) {
     // On Windows the daemon can keep handles into the runtime dir during
     // teardown; wait for it before the fixture removes that directory.
     let _ = wait_for_daemon_lock_release(&lock_path, Duration::from_secs(45));
+}
+
+/// The lock a command shares while it uses `dir`, and that cleanup takes
+/// exclusively while it removes a target in or around `dir`.
+#[allow(dead_code)]
+pub fn target_use_lock(cache_dir: &Path, dir: &Path) -> PathBuf {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return cache_dir.join("target-use.lock");
+    }
+    let dir = dir.canonicalize().unwrap();
+    let hash = blake3::hash(dir.as_os_str().to_ascii_lowercase().as_encoded_bytes()).to_hex();
+    cache_dir
+        .join("target-use.d")
+        .join(format!("u-{}.lock", &hash.as_str()[..32]))
+}
+
+/// Lock every permit slot file in `range` that is free, as a compile would.
+#[allow(dead_code)]
+pub fn lock_slots(cache: &Path, range: std::ops::Range<u32>) -> Vec<std::fs::File> {
+    let permits = cache.join("scheduler/permits");
+    std::fs::create_dir_all(&permits).unwrap();
+    range
+        .filter_map(|index| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(permits.join(index.to_string()))
+                .unwrap();
+            file.try_lock().ok().map(|()| file)
+        })
+        .collect()
+}
+
+/// How many tickets wait in `cache`'s scheduler queue: entries shaped like
+/// queue tickets, four `-`-separated fields with a numeric first one (a looser
+/// check than the scheduler's own parser). 0 when the queue directory does not
+/// exist.
+#[allow(dead_code)]
+pub fn queue_tickets(cache: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache.join("scheduler/queue")) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let fields: Vec<&str> = name.to_str().map_or(Vec::new(), |n| n.split('-').collect());
+            fields.len() == 4 && fields[0].parse::<u64>().is_ok()
+        })
+        .count()
+}
+
+/// `runner` as the background job of a shell that waits for it, in the
+/// shell's own process group. Killing the shell orphans the runner, which
+/// keeps the shell's stdout pipe open until it and its children exit.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn behind_a_shell(runner: &Command) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(r#""$0" "$@" & wait"#)
+        .arg(runner.get_program())
+        .args(runner.get_args());
+    for (name, value) in runner.get_envs() {
+        match value {
+            Some(value) => shell.env(name, value),
+            None => shell.env_remove(name),
+        };
+    }
+    shell
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+/// SIGKILL the process group `child` leads. Only meaningful for a child
+/// spawned with `process_group(0)`, as [`behind_a_shell`] does; otherwise
+/// there is no such group and nothing is signalled.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn kill_group(child: &std::process::Child) {
+    // SAFETY: signals the process group `child` leads, which holds only its
+    // own descendants.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+}
+
+/// Wait up to 30 s for a ticket to appear in `cache`'s scheduler queue. On the
+/// deadline, kill `shell`'s process group and panic with `message`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn wait_until_queued(shell: &std::process::Child, cache: &Path, message: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while queue_tickets(cache) == 0 {
+        if Instant::now() >= deadline {
+            kill_group(shell);
+            panic!("{message}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Kill `shell` and wait up to 30 s for its stdout pipe to close, which
+/// happens once the orphaned runner behind it has exited. On the deadline,
+/// kill the shell's process group and panic with `message`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn wait_for_orphan_exit(shell: &mut std::process::Child, message: &str) {
+    use std::io::Read;
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    let mut stdout = shell.stdout.take().unwrap();
+    let (closed, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout.read_to_end(&mut Vec::new());
+        let _ = closed.send(());
+    });
+    if exited.recv_timeout(Duration::from_secs(30)).is_err() {
+        kill_group(shell);
+        panic!("{message}");
+    }
 }

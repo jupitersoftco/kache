@@ -92,6 +92,7 @@ fn refused_double_dash_invocation_is_exact_passthrough() {
         .env("KACHE_CACHE_DIR", &cache_dir)
         .env("KACHE_CONFIG", &config)
         .env("KACHE_BASE_DIR", dir.path())
+        .env("KACHE_PHASE_TRACE_DIR", dir.path().join("trace"))
         .env("KACHE_LOG", "kache=debug")
         .output()
         .expect("failed to run kache as a cc wrapper");
@@ -111,6 +112,23 @@ fn refused_double_dash_invocation_is_exact_passthrough() {
         ["-c", "-o", "windows.o", "--", source.to_str().unwrap()],
         "refused passthrough must preserve the original argv without cache-only flags"
     );
+
+    let spans: Vec<serde_json::Value> = fs::read_dir(dir.path().join("trace"))
+        .unwrap()
+        .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+        .flat_map(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["traceEvents"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let span = |name: &str| spans.iter().find(|s| s["name"] == name).unwrap();
+    let preflight = span("cc_preflight");
+    let compiler = span("cc_passthrough_compiler");
+    let preflight_end = preflight["ts"].as_u64().unwrap() + preflight["dur"].as_u64().unwrap();
+    assert!(compiler["ts"].as_u64().unwrap() >= preflight_end);
+    assert!(compiler["dur"].as_u64().unwrap() > 0);
 }
 
 /// Compile-first misses retain their initial store and parsed policy through
@@ -306,6 +324,74 @@ fn exchanged_header_contents_compile_current_output_and_keep_checkout_hits() {
             assert_eq!(event["result"], result, "{phase}: {event}");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_cpp_translation_unit_produces_portable_debug_objects_and_archives() {
+    let dir = FixtureDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::create_dir(root.join("home")).unwrap();
+    fs::write(root.join("kache.toml"), "").unwrap();
+
+    for checkout in [&left, &right] {
+        fs::create_dir(checkout).unwrap();
+        fs::write(checkout.join("kache.toml"), "").unwrap();
+        fs::write(
+            checkout.join("hbm.cpp"),
+            "#ifdef FEATURE_HBM\nint hbm() { return 1; }\n#endif\n",
+        )
+        .unwrap();
+        let compiled = cacheable_cc_command(checkout)
+            .args(["g++", "-O2", "-g", "-c"])
+            .arg(checkout.join("hbm.cpp"))
+            .args(["-o", "hbm.o"])
+            .env("HOME", root.join("home"))
+            .env("KACHE_DEFERRED_DISCOVERY", "0")
+            .env("KACHE_DAEMON_PUBLISH", "0")
+            .env("KACHE_MIN_STORE_COMPILE_MS", "0")
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
+        let event = last_cc_event(checkout);
+        assert_eq!(event["result"], "miss", "{event}");
+        assert_eq!(event["preprocessor_runs"], 2, "{event}");
+        let archived = common::hermetic_command("ar", &checkout.join("cache"), None)
+            .current_dir(checkout)
+            .args(["rcsD", "libhbm.a", "hbm.o"])
+            .output()
+            .unwrap();
+        assert!(archived.status.success(), "{archived:?}");
+    }
+    for output in ["hbm.o", "libhbm.a"] {
+        let a = fs::read(left.join(output)).unwrap();
+        let b = fs::read(right.join(output)).unwrap();
+        assert!(
+            a == b,
+            "{output} must have the same bytes in both checkouts"
+        );
+    }
+
+    // Separate stores above force two compiles. Share the first store now
+    // so the second checkout must find the first checkout's object.
+    fs::remove_file(right.join("hbm.o")).unwrap();
+    let hit = cacheable_cc_command(&right)
+        .args(["g++", "-O2", "-g", "-c"])
+        .arg(right.join("hbm.cpp"))
+        .args(["-o", "hbm.o"])
+        .env("HOME", root.join("home"))
+        .env("KACHE_CACHE_DIR", left.join("cache"))
+        .env("KACHE_RUNTIME_DIR", left.join("cache"))
+        .env("KACHE_DEFERRED_DISCOVERY", "0")
+        .env("KACHE_DAEMON_PUBLISH", "0")
+        .env("KACHE_MIN_STORE_COMPILE_MS", "0")
+        .output()
+        .unwrap();
+    assert!(hit.status.success(), "{hit:?}");
+    let event = last_cc_event(&left);
+    assert_eq!(event["result"], "local_hit", "{event}");
 }
 
 #[test]
@@ -1275,6 +1361,134 @@ fn deferred_cc_records_its_memo_when_the_entry_already_exists() {
     let next = compile("1");
     assert_eq!(next["result"], "local_hit", "{next}");
     assert_eq!(next["compiler_runs"], 0, "{next}");
+}
+
+/// A build directory beside the sources (CMake's `build/`, an objdir) is the
+/// working directory, so it takes the build sentinel. The checkout root
+/// covers it too, so the unit compiles before it is keyed, and a second
+/// checkout laid out the same way finds the memo that compile left.
+#[test]
+fn a_build_directory_beside_the_sources_compiles_before_its_key() {
+    let dir = FixtureDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("kache.toml"), "").unwrap();
+    for checkout in ["one", "two"] {
+        let tree = root.join(checkout);
+        for sub in ["src", "include", "build"] {
+            fs::create_dir_all(tree.join(sub)).unwrap();
+        }
+        fs::write(tree.join("include/value.h"), "#define VALUE 42\n").unwrap();
+        fs::write(
+            tree.join("src/unit.c"),
+            "#include <value.h>\nint value(void) { return VALUE; }\n",
+        )
+        .unwrap();
+    }
+    let compile = |checkout: &str| {
+        let tree = root.join(checkout);
+        let build = tree.join("build");
+        let _ = fs::remove_file(build.join("unit.o"));
+        // Absolute, as CMake and Firefox spell a source outside the build
+        // directory. `../src/unit.c` would read as nested under it.
+        let include = format!("-I{}", tree.join("include").display());
+        let source = tree.join("src/unit.c");
+        let output = cacheable_cc_command(&root)
+            .current_dir(&build)
+            .args([
+                "cc",
+                &include,
+                "-c",
+                source.to_str().unwrap(),
+                "-o",
+                "unit.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{checkout}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(build.join("unit.o").is_file(), "{checkout}");
+        last_cc_event(&root)
+    };
+
+    let cold = compile("one");
+    assert_eq!(cold["result"], "miss", "{cold}");
+    assert_eq!(cold["compiler_runs"], 1, "{cold}");
+    assert_eq!(cold["preprocessor_runs"], 0, "{cold}");
+
+    for checkout in ["one", "two"] {
+        let warm = compile(checkout);
+        assert_eq!(warm["result"], "local_hit", "{checkout}: {warm}");
+        assert_eq!(warm["preprocessor_runs"], 0, "{checkout}: {warm}");
+        assert_eq!(warm["cache_key"], cold["cache_key"], "{checkout}");
+    }
+
+    // A change in the second checkout is still seen there.
+    fs::write(root.join("two/include/value.h"), "#define VALUE 7\n").unwrap();
+    let changed = compile("two");
+    assert_eq!(changed["result"], "miss", "{changed}");
+    assert_ne!(changed["cache_key"], cold["cache_key"]);
+    let unchanged = compile("one");
+    assert_eq!(unchanged["result"], "local_hit", "{unchanged}");
+}
+
+/// pkg-config points `-I` at directories under the sysroot, outside every
+/// checkout. They belong to the toolchain the command names, so the unit
+/// still compiles before it is keyed, and a header there is still an input.
+#[test]
+fn an_include_directory_under_the_sysroot_compiles_before_its_key() {
+    let dir = FixtureDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("kache.toml"), "").unwrap();
+    fs::write(
+        root.join("unit.c"),
+        "#include <pkg.h>\nint value(void) { return PKG; }\n",
+    )
+    .unwrap();
+    let toolchain = tempfile::tempdir().unwrap();
+    let sysroot = toolchain.path().canonicalize().unwrap();
+    let include = sysroot.join("usr/include/pkg");
+    fs::create_dir_all(&include).unwrap();
+    fs::write(include.join("pkg.h"), "#define PKG 42\n").unwrap();
+
+    let compile = || {
+        let _ = fs::remove_file(root.join("unit.o"));
+        common::settle_writes(&[&sysroot]);
+        let output = cacheable_cc_command(&root)
+            .args([
+                "cc",
+                &format!("--sysroot={}", sysroot.display()),
+                &format!("-I{}", include.display()),
+                "-c",
+                "unit.c",
+                "-o",
+                "unit.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join("unit.o").is_file());
+        last_cc_event(&root)
+    };
+
+    let cold = compile();
+    assert_eq!(cold["result"], "miss", "{cold}");
+    assert_eq!(cold["compiler_runs"], 1, "{cold}");
+    assert_eq!(cold["preprocessor_runs"], 0, "{cold}");
+    let warm = compile();
+    assert_eq!(warm["result"], "local_hit", "{warm}");
+    assert_eq!(warm["cache_key"], cold["cache_key"]);
+
+    fs::write(include.join("pkg.h"), "#define PKG 7\n").unwrap();
+    let changed = compile();
+    assert_eq!(changed["result"], "miss", "{changed}");
+    assert_ne!(changed["cache_key"], cold["cache_key"]);
 }
 
 /// Two byte-identical sources are still two translation units: each object

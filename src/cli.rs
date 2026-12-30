@@ -18,6 +18,7 @@ use crate::since::SinceWindow;
 use crate::store::{STAGING_SWEEP_GRACE, Store, StoreLock};
 
 mod doctor_daemon;
+mod doctor_keys;
 mod doctor_probe;
 mod doctor_storage;
 pub mod login;
@@ -281,7 +282,7 @@ pub(crate) fn snapshot_from_direct_reads(
 ) -> StatsSnapshot {
     let inventory = crate::store_view::read(config, include_entries, sort_by).unwrap_or_default();
 
-    let since = window.cutoff(chrono::Utc::now());
+    let since = window.cutoff(jiff::Timestamp::now());
     let es = events::event_stats_since(&config.event_log_path(), since).unwrap_or_default();
 
     let recent_summaries = if include_summaries {
@@ -883,6 +884,7 @@ pub fn stats(
     let host_config = host_config_in_effect(&crate::config::host_config_status());
     let machine = machine_snapshot(config);
     let lifetime = crate::savings::lifetime(config);
+    let seed_bytes = crate::incremental_policy::seed_store_bytes(&config.cache_dir);
 
     if json {
         #[derive(serde::Serialize)]
@@ -904,6 +906,10 @@ pub fn stats(
             index_wal_bytes: Option<u64>,
             #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
             index_rowid_high_water: std::collections::BTreeMap<&'static str, u64>,
+            /// Incremental sessions kept for seeding, in `incremental-seeds/`.
+            /// Outside `cache.local_max_size`. Absent when there are none.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            incremental_seed_bytes: Option<u64>,
             /// The last GC run, from `gc_stats.json`.
             #[serde(skip_serializing_if = "Option::is_none")]
             gc: Option<crate::report::GcStatsPersisted>,
@@ -961,6 +967,7 @@ pub fn stats(
                 index_bytes: machine.index_bytes,
                 index_wal_bytes: machine.wal_bytes,
                 index_rowid_high_water: machine.rowid_high_water.iter().copied().collect(),
+                incremental_seed_bytes: seed_bytes,
                 gc: machine.gc.clone(),
                 lifetime,
                 entries: snap.entry_count,
@@ -997,7 +1004,7 @@ pub fn stats(
     }
 
     let mut extras = StatsExtras {
-        lifetime: lifetime_rows(lifetime.as_ref(), chrono::Local::now().date_naive()),
+        lifetime: lifetime_rows(lifetime.as_ref(), jiff::Zoned::now().date()),
         ..Default::default()
     };
     extras.cache.extend(cloned_targets_row(&disk));
@@ -1005,6 +1012,7 @@ pub fn stats(
     let mut compact_machine = machine.clone();
     compact_machine.rowid_high_water.clear();
     extras.cache.extend(machine_rows(&compact_machine));
+    extras.cache.extend(seed_bytes.map(seed_store_row));
     if let Some(path) = &host_config {
         extras
             .service
@@ -1023,7 +1031,31 @@ pub fn stats(
     }
     println!();
     println!("Details: `kache stats --full`");
+    suggest_github_star(snap.event_stats.hit_compile_time_ms);
     Ok(())
+}
+
+/// Offer the link once per user configuration directory, after a cache win.
+fn suggest_github_star(time_saved_ms: u64) {
+    if time_saved_ms == 0
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || crate::policy::running_in_ci_with(|name| std::env::var(name).ok())
+    {
+        return;
+    }
+
+    let marker = crate::config::config_file_path().with_file_name("github-star-prompt-shown");
+    let Some(dir) = marker.parent() else {
+        return;
+    };
+    // Exclusive creation prevents concurrent reports from both showing it.
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::File::create_new(marker).is_ok() {
+        println!(
+            "\nDid Kache help? Star it on GitHub.\n{}",
+            env!("CARGO_PKG_REPOSITORY")
+        );
+    }
 }
 
 /// Lines for the recent prefetch sessions, including the heading.
@@ -1039,8 +1071,8 @@ fn prefetch_session_lines(summaries: &[crate::events::BuildSummaryEvent]) -> Vec
         .take(5)
         .map(|s| {
             vec![
-                s.ts.with_timezone(&chrono::Local)
-                    .format("%m-%d %H:%M")
+                s.ts.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%m-%d %H:%M")
                     .to_string(),
                 if s.session_id.is_empty() {
                     "legacy".to_string()
@@ -1112,13 +1144,13 @@ fn machine_rows(machine: &crate::otel::MachineSnapshot) -> Vec<StatsRow> {
         } else {
             gc.source.as_str()
         };
-        let when = chrono::DateTime::parse_from_rfc3339(&gc.last_run)
+        let when = kache_protocol::time::parse_rfc3339(&gc.last_run)
             .map(|at| {
-                at.with_timezone(&chrono::Local)
-                    .format("%b %d %H:%M")
+                at.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%b %d %H:%M")
                     .to_string()
             })
-            .unwrap_or_else(|_| gc.last_run.clone());
+            .unwrap_or_else(|| gc.last_run.clone());
         let mut note = format!(
             "{source}, {} evicted",
             term::count(gc.entries_evicted as u64)
@@ -1135,6 +1167,15 @@ fn machine_rows(machine: &crate::otel::MachineSnapshot) -> Vec<StatsRow> {
         rows.push(("Last GC", when, note));
     }
     rows
+}
+
+/// The incremental sessions kept for seeding, which the cache limit leaves out.
+fn seed_store_row(bytes: u64) -> StatsRow {
+    (
+        "Incremental seeds",
+        term::bytes(bytes),
+        "incremental-seeds/, outside the cache limit".to_string(),
+    )
 }
 
 /// One `label   value   note` row of `kache stats`.
@@ -1188,7 +1229,7 @@ pub(crate) fn render_stats_with(
 /// every total is. Dates are local, like the `Last GC` row.
 fn lifetime_rows(
     totals: Option<&crate::savings::Totals>,
-    today: chrono::NaiveDate,
+    today: jiff::civil::Date,
 ) -> Vec<StatsRow> {
     let Some(totals) = totals else {
         return Vec::new();
@@ -1229,18 +1270,17 @@ fn lifetime_rows(
     if rows.is_empty() {
         return rows;
     }
-    let since = totals.since.with_timezone(&chrono::Local).date_naive();
+    let since = totals.since.to_zoned(jiff::tz::TimeZone::system()).date();
     rows.insert(0, ("Since", since_label(since, today), String::new()));
     rows
 }
 
 /// `Sep 12`, with the year when it is not this year's.
-fn since_label(since: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
-    use chrono::Datelike;
+fn since_label(since: jiff::civil::Date, today: jiff::civil::Date) -> String {
     if since.year() == today.year() {
-        since.format("%b %d").to_string()
+        since.strftime("%b %d").to_string()
     } else {
-        since.format("%b %d %Y").to_string()
+        since.strftime("%b %d %Y").to_string()
     }
 }
 
@@ -1324,16 +1364,21 @@ fn build_rows(snap: &StatsSnapshot) -> Vec<StatsRow> {
 /// One store whose cap equals that budget says `5% of <disk>, floor 5.0 GiB,
 /// cap 100.0 GiB`, or `default; disk size unknown` when the probe failed. Any
 /// other cap, and a summary that covers more than one store, stays unlabeled.
-fn cache_limit_note(store_count: usize, max_size: u64, filesystem_bytes: Option<u64>) -> String {
+fn cache_limit_note(
+    store_count: usize,
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> String {
     if store_count > 1 {
         return String::new();
     }
-    let derived = crate::config::disk_share_budget(filesystem_bytes);
+    let derived = crate::config::disk_share_budget_with(filesystem_bytes, share);
     if max_size != derived {
         return String::new();
     }
     match filesystem_bytes.filter(|&bytes| bytes > 0) {
-        Some(total) => format!(" ({})", crate::config::disk_share_note(total)),
+        Some(total) => format!(" ({})", crate::config::disk_share_note_with(total, share)),
         None => " (default; disk size unknown)".to_string(),
     }
 }
@@ -1344,6 +1389,7 @@ fn cache_rows(snap: &StatsSnapshot, config: &Config) -> Vec<StatsRow> {
         snap.stores.len(),
         snap.max_size,
         crate::cache_fs::probe(&config.cache_dir).total_bytes,
+        config.max_share,
     );
     let mut rows = vec![
         (
@@ -1842,9 +1888,9 @@ fn format_epoch_ms_utc(ms: u64) -> String {
     if ms == 0 {
         return "unknown time".to_string();
     }
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms as i64)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "unknown time".to_string())
+    jiff::Timestamp::from_millisecond(ms as i64)
+        .map(|dt| dt.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|_| "unknown time".to_string())
 }
 
 // ── kache report ──────────────────────────────────────────────────────────
@@ -1876,6 +1922,7 @@ pub fn stats_last_build(
         crate::machine::emit("stats", Body { report }, Vec::new())
     } else {
         println!("{}", crate::report::format_text(&report));
+        suggest_github_star(report.summary.time_saved_ms);
         Ok(())
     };
     if let Err(error) = recorded {
@@ -1991,6 +2038,9 @@ pub fn report(
         crate::machine::emit(crate::machine::command(), body, Vec::new())?;
     } else {
         println!("{text}");
+        if crate::machine::command() == "stats" && matches!(format, ReportFormat::Text) && !redact {
+            suggest_github_star(report.summary.time_saved_ms);
+        }
     }
 
     if let Err(e) = recorded {
@@ -2005,16 +2055,15 @@ pub fn report(
 /// Format a SQLite datetime string (e.g. "2024-03-12 10:30:00") as a
 /// human-readable relative time like "2h ago", "3d ago", etc.
 fn format_relative_time(sqlite_dt: &str) -> String {
-    let parsed = chrono::NaiveDateTime::parse_from_str(sqlite_dt, "%Y-%m-%d %H:%M:%S")
+    let parsed = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", sqlite_dt)
         .ok()
-        .map(|naive| {
-            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc)
-        });
+        .and_then(|civil| civil.to_zoned(jiff::tz::TimeZone::UTC).ok())
+        .map(|zoned| zoned.timestamp());
 
     match parsed {
         Some(dt) => {
-            let dur = chrono::Utc::now().signed_duration_since(dt);
-            let secs = dur.num_seconds().max(0);
+            let dur = jiff::Timestamp::now().duration_since(dt);
+            let secs = dur.as_secs().max(0);
             if secs < 60 {
                 "just now".to_string()
             } else if secs < 3600 {
@@ -2230,6 +2279,44 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
     if let Some(index) = miss_index {
         diagnosis.hints =
             miss_diagnosis::env_hints(&crate::miss_chain::changed_env_inputs(&all_events, index));
+        diagnosis.hints.extend(
+            crate::miss_chain::renamed_unit(&all_events, index)
+                .as_ref()
+                .map(miss_diagnosis::file_name_hint),
+        );
+        if !diagnosis.names_a_cause() {
+            diagnosis.hints.extend(miss_diagnosis::cause_hint(
+                &crate::tui_sessions::miss_cause(&all_events, index),
+            ));
+        }
+    }
+    diagnosis
+        .hints
+        .extend(crate::explain::checkout_hint(std::iter::once(*miss)));
+    diagnosis.cause_known = diagnosis.names_a_cause() || crate::tui_sessions::is_c_compile(miss);
+    diagnosis
+        .hints
+        .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));
+    let mut link_crates = std::collections::BTreeSet::new();
+    if miss
+        .key_diff
+        .iter()
+        .chain(diagnosis.checkout.iter().flat_map(|c| &c.groups))
+        .any(|group| group == "link")
+    {
+        link_crates.insert(crate_name);
+    }
+    if let Some(chain) = &diagnosis.dependency_chain {
+        for root in &chain.roots {
+            if let crate::miss_chain::RootKind::Groups(groups) = &root.kind
+                && groups.iter().any(|group| group == "link")
+            {
+                link_crates.insert(&root.crate_name);
+            }
+        }
+    }
+    for name in link_crates {
+        diagnosis.hints.push(format!("Compare recorded link inputs with `kache key diff --link-trace {name} first.log second.log`. For each build, set KACHE_SEED_NEW_TARGETS=0, KACHE_LOG_FILE=kache::cache_key=trace and KACHE_LOG_FILE_PATH to a fresh absolute log path."));
     }
     if json {
         return why_miss_json(
@@ -2464,6 +2551,9 @@ fn stored_entry_row(
             details.push(format!("features [{}]", meta.features.join(", ")));
         }
     }
+    if kache_format::is_checkout_key(&entry.cache_key) {
+        details.push("local only (artifact contains a checkout path)".to_string());
+    }
     if missed == Some(entry.cache_key.as_str()) {
         details.push("the missed key, stored after the compile".to_string());
     }
@@ -2571,7 +2661,7 @@ fn checkout_comparison_lines(checkout: &crate::miss_chain::CheckoutComparison) -
             "own inputs match after path normalization; dependencies differ: {dependencies}"
         )),
         CheckoutVerdict::Untraced => lines.push(
-            "no input group or dependency differs, but the keys do (key salt or extra inputs?)"
+            "the keys differ, but no recorded input group or dependency explains the difference"
                 .to_string(),
         ),
     }
@@ -2615,7 +2705,7 @@ fn extern_chain_lines(diagnosis: &MissDiagnosis) -> Vec<String> {
         lines.push(match &root.kind {
             crate::miss_chain::RootKind::Groups(groups) => format!(
                 "  root: {name}{via}, its own inputs changed: {}",
-                groups.join(", ")
+                crate::tui_sessions::group_names(groups)
             ),
             crate::miss_chain::RootKind::PathOnly => format!(
                 "  root: {name}{via}, same key in both build trees but its artifact differs \
@@ -2718,7 +2808,7 @@ fn miss_diagnosis_lines(
                         ))
                     })
                     .collect();
-                lines.extend(difference_lines(miss_meta, &others));
+                lines.extend(difference_lines(miss_meta, &others, diagnosis.cause_known));
             }
         }
     }
@@ -2730,10 +2820,12 @@ fn miss_diagnosis_lines(
 fn difference_lines(
     miss_meta: &crate::store::EntryMeta,
     others: &[(String, crate::store::EntryMeta)],
+    cause_known: bool,
 ) -> Vec<String> {
     let (diffs, extra) = why_miss_diff_messages(
         miss_meta,
         others.iter().map(|(key, meta)| (key.as_str(), meta)),
+        cause_known,
         5,
     );
     let mut lines: Vec<String> = diffs.iter().map(|diff| format!("    - {diff}")).collect();
@@ -2814,7 +2906,7 @@ impl<'a> UncachedCompile<'a> {
             &event.passthrough_reason
         };
         Self {
-            ts: event.ts.to_rfc3339(),
+            ts: kache_protocol::time::rfc3339(event.ts),
             result: event.result.to_string(),
             cache_key: &event.cache_key,
             reason,
@@ -2932,10 +3024,12 @@ fn uncached_compile_lines(
 
 /// What differs between the missed key's configuration and each other
 /// stored entry's (target, profile, features, crate types), at most `limit`
-/// lines and how many more there were.
+/// lines and how many more there were. Entries with the same configuration get
+/// a guess at the reason unless `cause_known`.
 fn why_miss_diff_messages<'a, I>(
     miss_meta: &crate::store::EntryMeta,
     other_entries: I,
+    cause_known: bool,
     limit: usize,
 ) -> (Vec<String>, usize)
 where
@@ -2996,10 +3090,12 @@ where
             && miss_meta.features == other.features
             && miss_meta.crate_types == other.crate_types
         {
-            push(
-                Some("same config"),
-                format!("same config as {ek}: likely a source, dependency or rustc version change"),
-            );
+            let guess = if cause_known {
+                ""
+            } else {
+                ": likely a source, dependency or rustc version change"
+            };
+            push(Some("same config"), format!("same config as {ek}{guess}"));
         }
     }
 
@@ -4419,6 +4515,7 @@ fn shard_store_lines(config: &Config) -> Vec<String> {
                 &store,
                 shard.max_size,
                 crate::volume_gc::filesystem_bytes(&shard.cache_dir),
+                shard.max_share,
             )?
         ))
     })
@@ -4550,11 +4647,16 @@ fn human_gc_output(json: bool) -> bool {
     !json
 }
 
-fn gc_store_usage(store: &Store, max_size: u64, filesystem_bytes: Option<u64>) -> Result<String> {
+fn gc_store_usage(
+    store: &Store,
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> Result<String> {
     Ok(format!(
         "{} / {} · {}",
         ByteSize(store.physical_size()?),
-        crate::config::describe_max_size(max_size, filesystem_bytes),
+        crate::config::describe_max_size_with(max_size, filesystem_bytes, share),
         term::counted(store.entry_count()? as u64, "entry", "entries")
     ))
 }
@@ -4783,6 +4885,7 @@ pub fn gc(
             &store,
             config.max_size,
             crate::cache_fs::probe(&config.cache_dir).total_bytes,
+            config.max_share,
         )?
     );
     for line in shard_store_lines(config) {
@@ -4793,6 +4896,11 @@ pub fn gc(
 }
 
 /// Wipe the entire cache or entries for a specific crate.
+/// What `kache clean --cache` says about seeds a running compile kept.
+fn held_seeds_message(held: usize) -> Option<String> {
+    (held > 0).then(|| format!("Kept {held} incremental seed(s) a running compile is using."))
+}
+
 pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
     let store = Store::open(config)?;
 
@@ -4832,6 +4940,11 @@ pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
     } else {
         store.clear()?;
         println!("Cleared entire local store.");
+        let held = crate::incremental_policy::clear_seed_store(&config.cache_dir)
+            .context("removing incremental seeds")?;
+        if let Some(message) = held_seeds_message(held) {
+            println!("{message}");
+        }
         // Runs a target directory still links to stay: removing them would
         // break its next build.
         let sweep = crate::build_script::sweep_hermetic_out_dirs(
@@ -5112,8 +5225,36 @@ fn can_widen(selection: TrackedSelection) -> bool {
 enum PlanEnd {
     /// `--dry-run`: names the command that removes what it selected.
     DryRun,
+    /// Only previously interrupted deletions finished.
+    Recovered,
     /// A clean that found nothing to remove.
     NothingRemoved,
+}
+
+fn plan_end(dry_run: bool, recovered: &[std::path::PathBuf]) -> PlanEnd {
+    if dry_run {
+        PlanEnd::DryRun
+    } else if recovered.is_empty() {
+        PlanEnd::NothingRemoved
+    } else {
+        PlanEnd::Recovered
+    }
+}
+
+/// The text for interrupted removals. JSON output lists them itself.
+fn interrupted_lines(json: bool, preview: bool, paths: &[std::path::PathBuf]) -> Vec<String> {
+    if json {
+        return Vec::new();
+    }
+    let action = if preview {
+        "Would finish removing"
+    } else {
+        "Finished removing"
+    };
+    paths
+        .iter()
+        .map(|path| format!("{action} {}", path.display()))
+        .collect()
 }
 
 /// Whether a tracked clean reads every target kache knows. A preview, or a
@@ -5163,9 +5304,13 @@ pub fn clean_cache(
     json: bool,
 ) -> Result<()> {
     let (entries, bytes) = cache_counts(&Store::open(config)?, &what)?;
-    let quarantine_notice = cache_quarantine_notice(config, &what)?;
+    let seed_notice = matches!(what, CacheClean::All)
+        .then(|| crate::incremental_policy::seed_store_bytes(&config.cache_dir))
+        .flatten()
+        .map(seed_store_notice);
+    let notice = join_notices(cache_quarantine_notice(config, &what)?, seed_notice);
     let action = cache_action(what, entries, bytes, dry_run, json)?;
-    if let Some(notice) = quarantine_notice.as_ref().filter(|_| !json) {
+    if let Some(notice) = notice.as_ref().filter(|_| !json) {
         println!("{notice}");
     }
     match action {
@@ -5186,7 +5331,7 @@ pub fn clean_cache(
                     entries,
                     bytes,
                     message,
-                    notice: quarantine_notice,
+                    notice,
                 },
                 Vec::new(),
             )
@@ -5212,6 +5357,23 @@ pub fn clean_cache(
             }
             purge(config, crate_name.as_deref())
         }
+    }
+}
+
+/// Full cache removal also deletes the incremental sessions kept for seeding,
+/// which the entry count and size leave out.
+fn seed_store_notice(bytes: u64) -> String {
+    format!(
+        "Full cache removal also deletes {} of incremental sessions kept for seeding, except any a running compile is using.",
+        term::bytes(bytes)
+    )
+}
+
+/// One notice from two, on separate lines.
+fn join_notices(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}\n{second}")),
+        (first, second) => first.or(second),
     }
 }
 
@@ -5434,6 +5596,9 @@ struct UnitCleanRow {
     path: String,
     workspace: String,
     plan: crate::target_liveness::Plan,
+    /// Units of dependency versions the workspace's `Cargo.lock` no longer
+    /// lists, and units built on them ([`crate::unit_outdated`]).
+    outdated: crate::unit_prune::Pruned,
     removed: crate::unit_prune::Pruned,
 }
 
@@ -5492,7 +5657,28 @@ fn render_unit_plan(path: &str, plan: &crate::target_liveness::Plan) -> String {
     }
 }
 
-/// Remove only units excluded by an intact receipt for the recorded Cargo command.
+/// Whether a confirmed clean removes `root`'s outdated units: some were
+/// found, and the target is still the one recorded.
+fn outdated_cleanup_ready(
+    root: &crate::store::TrackedTargetRoot,
+    outdated: &crate::unit_prune::Pruned,
+) -> bool {
+    outdated.units > 0 && unit_target_intact(root)
+}
+
+/// What the outdated-unit check found in one target, `None` when nothing.
+fn render_outdated_units(path: &str, outdated: &crate::unit_prune::Pruned) -> Option<String> {
+    (outdated.units > 0).then(|| {
+        format!(
+            "{path}: {} ({}) of dependency versions Cargo.lock no longer lists",
+            term::counted(outdated.units as u64, "outdated unit", "outdated units"),
+            ByteSize(outdated.bytes)
+        )
+    })
+}
+
+/// Remove units excluded by an intact receipt for the recorded Cargo command,
+/// and units of dependency versions the workspace's lockfile no longer lists.
 pub(crate) fn clean_units(
     config: &Config,
     path: Option<std::path::PathBuf>,
@@ -5527,10 +5713,14 @@ fn clean_units_with_output(
             path: root.path.display().to_string(),
             workspace: root.workspace_root.display().to_string(),
             plan: crate::target_liveness::preview(config, &root.path, &root.workspace_root),
+            outdated: crate::unit_outdated::preview(&root.path, &root.workspace_root),
             removed: Default::default(),
         })
         .collect();
-    let units: usize = rows.iter().map(|row| row.plan.units).sum();
+    let units: usize = rows
+        .iter()
+        .map(|row| row.plan.units + row.outdated.units)
+        .sum();
     let preview = unit_preview(dry_run, yes, json);
     if !json {
         if rows.is_empty() {
@@ -5538,6 +5728,9 @@ fn clean_units_with_output(
         }
         for row in &rows {
             human_output(render_unit_plan(&row.path, &row.plan));
+            if let Some(line) = render_outdated_units(&row.path, &row.outdated) {
+                human_output(line);
+            }
         }
     }
     let answer = if unit_cleanup_needs_confirmation(preview, units) {
@@ -5560,6 +5753,16 @@ fn clean_units_with_output(
                     None,
                     std::time::SystemTime::now(),
                 )?;
+            }
+            // After the receipt's cleanup, which checks the target is as it
+            // recorded it.
+            if outdated_cleanup_ready(root, &row.outdated) {
+                row.removed = row.removed
+                    + crate::unit_outdated::prune(
+                        &config.cache_dir,
+                        &root.path,
+                        &root.workspace_root,
+                    );
             }
         }
     }
@@ -5647,6 +5850,15 @@ fn clean_with_terminal(
         CleanScope::Tracked(selection) => (std::env::current_dir()?, Some(*selection)),
     };
     let preview = dry_run || (json && !yes);
+    let interrupted =
+        if matches!(selection, Some(TrackedSelection::StaleOrOrphaned(_))) && (preview || yes) {
+            crate::target_cleanup::pending::finish(&config.cache_dir, preview)
+        } else {
+            Vec::new()
+        };
+    for line in interrupted_lines(json, preview, &interrupted) {
+        println!("{line}");
+    }
     let (mut targets, skipped, orphans) = {
         let _ticker = term::Ticker::start("Measuring target directories");
         if let Some(selection) = selection {
@@ -5670,11 +5882,7 @@ fn clean_with_terminal(
         .as_ref()
         .filter(|_| prints_plan(json, dry_run, targets.len()))
     {
-        let end = if dry_run {
-            PlanEnd::DryRun
-        } else {
-            PlanEnd::NothingRemoved
-        };
+        let end = plan_end(dry_run, &interrupted);
         let notes = if dry_run {
             let paths: Vec<&std::path::Path> = plan
                 .removed
@@ -5713,6 +5921,8 @@ fn clean_with_terminal(
         #[derive(serde::Serialize)]
         struct Body<'a> {
             targets: Vec<TargetBody>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            interrupted_removals: Vec<String>,
             /// Tracked targets this clean leaves, in a preview or when it
             /// removes nothing: the rows the text shows under Keep.
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -5735,6 +5945,10 @@ fn clean_with_terminal(
         }
         let now = kache_store::markers::now_epoch_secs();
         let body = Body {
+            interrupted_removals: interrupted
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
             kept: plan.as_ref().map(|plan| plan.kept.as_slice()),
             targets: targets
                 .iter()
@@ -5770,7 +5984,8 @@ fn clean_with_terminal(
     // `--json` without `--yes`, or with `--dry-run`, is a preview. Agents
     // should not enter the TUI.
     if json && preview {
-        let waiting = crate::target_use::blockers(&config.cache_dir).unwrap_or_default();
+        let paths: Vec<&std::path::Path> = targets.iter().map(|t| t.path.as_path()).collect();
+        let waiting = waiting_for(&config.cache_dir, &paths);
         return emit_clean_json(&targets, &skipped, &waiting, &[], Vec::new(), 0);
     }
 
@@ -5807,6 +6022,7 @@ fn clean_with_terminal(
         );
         let removed_paths: Vec<String> = deleted_targets(&to_remove, &failed, &skipped)
             .map(|target| target.path.display().to_string())
+            .chain(interrupted.iter().map(|path| path.display().to_string()))
             .collect();
         forget_removed_targets(config, &to_remove, &failed, &skipped)?;
         if json {
@@ -5987,18 +6203,15 @@ fn remove_targets(
     let programs = crate::target_processes::ActivePrograms::default();
     let mut apparent_gap = 0u64;
     let mut removed = 0usize;
-    let reservation = crate::target_use::try_exclusive(cache_dir).unwrap_or_else(|error| {
-        tracing::warn!("cannot check running Cargo commands before clean: {error}");
-        None
-    });
-    // Without the reservation nothing can go, whatever each target's state:
-    // say once what clean waits for, rather than blame every target.
-    let held = reservation.is_none().then(|| {
-        *waiting = crate::target_use::holders(cache_dir);
-        held_reason(waiting, kache_store::markers::now_epoch_secs())
-    });
+    // Each distinct wait, said once for all the targets it holds back.
+    let mut held = std::collections::BTreeSet::new();
     for target in to_remove {
         let rel = target.path.strip_prefix(root).unwrap_or(&target.path);
+        let reservation =
+            crate::target_use::try_exclusive(cache_dir, &target.path).unwrap_or_else(|error| {
+                tracing::warn!("cannot check running Cargo commands before clean: {error}");
+                None
+            });
         let current_identity = directory_identity(&target.path);
         if target.scanned_identity.is_none() || current_identity != target.scanned_identity {
             const CHANGED: &str = "directory changed since scan; refusing to remove";
@@ -6008,14 +6221,22 @@ fn remove_targets(
             failed.push(CleanFailed::new(&target.path, CHANGED));
             continue;
         }
-        if let Some(reason) = &held {
+        let Some(_reservation) = reservation else {
+            let holders = crate::target_use::holders_covering(cache_dir, &target.path);
+            let reason = held_reason(&holders, kache_store::markers::now_epoch_secs());
+            for holder in holders {
+                if !waiting.contains(&holder) {
+                    waiting.push(holder);
+                }
+            }
+            held.insert(reason.clone());
             skipped.push(CleanSkipped {
                 path: target.path.display().to_string(),
-                reason: reason.clone(),
+                reason,
                 missing: false,
             });
             continue;
-        }
+        };
         if target_in_use(&target.path) || programs.uses(&target.path) {
             if human_clean_output(quiet) {
                 println!("  skipped {} — {TARGET_IN_USE}", rel.display());
@@ -6050,24 +6271,28 @@ fn remove_targets(
             }
         }
     }
-    if let Some(line) = held_summary(held.as_deref(), skipped).filter(|_| human_clean_output(quiet))
-    {
-        println!("{line}");
+    for reason in &held {
+        if let Some(line) =
+            held_summary(Some(reason), skipped).filter(|_| human_clean_output(quiet))
+        {
+            println!("{line}");
+        }
     }
+    crate::target_use::prune_locks(cache_dir);
     (removed, estimated_reclaimed, apparent_gap)
 }
 
-/// The one line `--yes` prints for the targets it skipped because a running
-/// command held the lock: those in `skipped` with `held` as their reason.
+/// The line `--yes` prints for the targets it skipped because running
+/// commands held their locks: those in `skipped` with `held` as their reason.
 fn held_summary(held: Option<&str>, skipped: &[CleanSkipped]) -> Option<String> {
     let held = held?;
     let count = skipped.iter().filter(|item| item.reason == held).count();
     (count > 0).then(|| format!("  skipped {} — {held}", target_count(count)))
 }
 
-/// Why clean skips every target now: the commands holding Kache's target
-/// lock, by name and how long they have run, or a plain reason when none
-/// left a record.
+/// Why clean skips a target now: the commands whose leases cover it, by
+/// name and how long they have run, or a plain reason when none left a
+/// record.
 fn held_reason(holders: &[crate::target_use::Holder], now: u64) -> String {
     let named: Vec<String> = holders
         .iter()
@@ -6096,24 +6321,59 @@ fn removal_notes(cache_dir: &std::path::Path, paths: &[&std::path::Path]) -> Vec
     if paths.is_empty() {
         return Vec::new();
     }
-    if let Some(holders) = crate::target_use::blockers(cache_dir) {
-        let reason = held_reason(&holders, kache_store::markers::now_epoch_secs());
-        return vec![format!(
-            "Not now: {reason}; until then `kache clean --yes` skips them."
-        )];
+    let now = kache_store::markers::now_epoch_secs();
+    let mut held: Vec<(String, usize)> = Vec::new();
+    let mut free = Vec::new();
+    for path in paths {
+        let Some(holders) = crate::target_use::blockers(cache_dir, path) else {
+            free.push(*path);
+            continue;
+        };
+        let reason = held_reason(&holders, now);
+        match held.iter_mut().find(|(known, _)| *known == reason) {
+            Some((_, count)) => *count += 1,
+            None => held.push((reason, 1)),
+        }
     }
+    let mut notes: Vec<String> = held
+        .into_iter()
+        .map(|(reason, count)| {
+            format!(
+                "Not now: {reason}; until then `kache clean --yes` skips {}.",
+                target_count(count)
+            )
+        })
+        .collect();
     let programs = crate::target_processes::ActivePrograms::default();
-    let in_use = paths
+    let in_use = free
         .iter()
         .filter(|path| target_in_use(path) || programs.uses(path))
         .count();
-    if in_use == 0 {
-        return Vec::new();
+    if in_use > 0 {
+        notes.push(format!(
+            "Not now: {} {TARGET_IN_USE}.",
+            target_count(in_use)
+        ));
     }
-    vec![format!(
-        "Not now: {} {TARGET_IN_USE}.",
-        target_count(in_use)
-    )]
+    notes
+}
+
+/// Every command that keeps clean from removing one of `paths` now.
+fn waiting_for(
+    cache_dir: &std::path::Path,
+    paths: &[&std::path::Path],
+) -> Vec<crate::target_use::Holder> {
+    let mut waiting = Vec::new();
+    for holder in paths
+        .iter()
+        .filter_map(|path| crate::target_use::blockers(cache_dir, path))
+        .flatten()
+    {
+        if !waiting.contains(&holder) {
+            waiting.push(holder);
+        }
+    }
+    waiting
 }
 
 fn human_clean_output(quiet: bool) -> bool {
@@ -6122,10 +6382,9 @@ fn human_clean_output(quiet: bool) -> bool {
 
 const TARGET_IN_USE: &str = "in use by a running command or program";
 
-/// Whether a Cargo process holds one of `target`'s build locks. Cargo takes
-/// an exclusive lock on `<profile>/.cargo-lock` (and
-/// `<triple>/<profile>/.cargo-lock`) for the length of a build, so failing to
-/// take it here means a build is writing into this directory now.
+/// Whether a profile's `.cargo-lock` is held. The exclusive probe detects
+/// both older Cargo's exclusive lock and Cargo 1.100's shared lock. Cargo
+/// 1.100 takes `.cargo-build-lock` and `.cargo-artifact-lock` exclusively.
 pub(crate) fn target_in_use(target: &std::path::Path) -> bool {
     cargo_lock_files(target, 3)
         .iter()
@@ -6724,7 +6983,7 @@ fn plan_lines(
         lines.push(String::new());
         lines.push(match end {
             PlanEnd::DryRun => format!("Forget   {entries} (`kache clean` forgets them)"),
-            PlanEnd::NothingRemoved => format!("Forgot   {entries}"),
+            PlanEnd::Recovered | PlanEnd::NothingRemoved => format!("Forgot   {entries}"),
         });
     }
     lines.push(String::new());
@@ -6737,6 +6996,7 @@ fn plan_lines(
     lines.push(String::new());
     lines.push(match end {
         PlanEnd::DryRun => "Dry run, nothing removed.".to_string(),
+        PlanEnd::Recovered => "No other targets removed.".to_string(),
         PlanEnd::NothingRemoved => "Nothing removed.".to_string(),
     });
     for action in &plan.next {
@@ -7445,8 +7705,8 @@ fn host_config_in_effect(status: &crate::config::HostConfigStatus) -> Option<Str
     }
 }
 
-/// Wording for the "Host config" check, as `(pass, detail, fix hint)`. Pure,
-/// so each state is testable without a host file on the machine.
+/// Wording for the "Host config" and "User config" checks, as `(pass, detail,
+/// fix hint)`. Pure, so each state is testable without either file.
 fn doctor_host_config_check(
     status: &crate::config::HostConfigStatus,
 ) -> (bool, String, Option<String>) {
@@ -7491,6 +7751,8 @@ fn doctor_check_is_optional(label: &str, daemon_optional: bool, probe_no_compile
         || label == "Install path"
         || label == "Compiler execution"
         || label == OTHER_CHECKOUTS
+        || label == doctor_keys::FILE_HASH_MEMO
+        || label == doctor_keys::KEY_TIME
         || label == "Store warning history"
         || label == "Store file limits"
         || label == "Store volume probe"
@@ -7591,9 +7853,7 @@ fn checkout_check(root: &str, count: usize, baseline: Option<&str>) -> Check {
             crate::term::home_path(std::path::Path::new(root)),
             if count == 1 { "s" } else { "" },
         ),
-        fix: Some(
-            "`kache explain` says what to set, often `KACHE_BASE_DIR` or C/C++ prefix maps".into(),
-        ),
+        fix: Some("`kache explain` says what differs and what can help".into()),
     }
 }
 
@@ -7706,6 +7966,15 @@ pub(crate) struct Check {
     fix: Option<String>,
 }
 
+/// Why this process cannot upload, when more than a read-only setting says so.
+/// An anonymous remote comes first: no CI event makes it writable.
+fn readonly_reason(remote: &crate::config::RemoteConfig, forced: Option<String>) -> Option<String> {
+    if remote.is_anonymous() {
+        return Some("cache.remote.anonymous = true sends unsigned requests".to_string());
+    }
+    forced
+}
+
 /// Doctor's "Remote writes" check. A daemon keeps the write mode it started
 /// with, so it can skip the uploads of a writable process; the daemon is asked
 /// only when this process could upload.
@@ -7805,16 +8074,7 @@ pub(crate) fn doctor_shards(config: &Config) -> Vec<Check> {
 /// working directory reports EXDEV for a project whose `build.target-dir` sits
 /// on the store's mount, and a pass for one whose artifacts get copied.
 fn cargo_output_dir() -> Option<std::path::PathBuf> {
-    cargo_output_dir_from(
-        &std::env::current_dir().ok()?,
-        &CargoEnvironment {
-            target_dir: std::env::var_os("CARGO_TARGET_DIR"),
-            build_target_dir: std::env::var_os("CARGO_BUILD_TARGET_DIR"),
-            build_dir: std::env::var_os("CARGO_BUILD_BUILD_DIR"),
-            cargo_home: std::env::var_os("CARGO_HOME"),
-            home: dirs::home_dir().unwrap_or_default(),
-        },
-    )
+    cargo_output_dir_from(&std::env::current_dir().ok()?, &CargoEnvironment::capture())
 }
 
 /// The environment Cargo resolves the output directory from, passed in so the
@@ -7833,6 +8093,18 @@ struct CargoEnvironment {
     home: std::path::PathBuf,
 }
 
+impl CargoEnvironment {
+    fn capture() -> Self {
+        Self {
+            target_dir: std::env::var_os("CARGO_TARGET_DIR"),
+            build_target_dir: std::env::var_os("CARGO_BUILD_TARGET_DIR"),
+            build_dir: std::env::var_os("CARGO_BUILD_BUILD_DIR"),
+            cargo_home: std::env::var_os("CARGO_HOME"),
+            home: dirs::home_dir().unwrap_or_default(),
+        }
+    }
+}
+
 /// [`cargo_output_dir`] with the environment passed in, so the search can be
 /// tested without mutating the one the suite shares.
 fn cargo_output_dir_from(
@@ -7849,8 +8121,25 @@ fn cargo_output_dir_from(
             .as_deref()
             .or(env.build_target_dir.as_deref()),
         env.build_dir.as_deref(),
+        &crate::invocation::InvocationEnv::capture(),
     )?;
     closest_existing(output)
+}
+
+/// Where a Rust build's key inputs live: the workspace, Cargo's registry
+/// sources, and the output directory dependencies are read from.
+fn doctor_memo_roots(
+    cwd: &std::path::Path,
+    env: &CargoEnvironment,
+    output_dir: Option<std::path::PathBuf>,
+) -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut roots: Vec<_> = cargo_workspace_root(cwd)
+        .map(|path| ("workspace", path))
+        .into_iter()
+        .collect();
+    roots.push(("Cargo home", cargo_home_dir_from(env, cwd)));
+    roots.extend(output_dir.map(|path| ("target directory", path)));
+    roots
 }
 
 /// `$CARGO_HOME`, falling back to the platform's home directory (cargo's
@@ -8165,6 +8454,18 @@ pub fn doctor(
         });
     }
 
+    // 3c. The user config, when the project file inherits it
+    let invocation = crate::invocation::InvocationEnv::capture();
+    if let Some(status) = crate::config::inherited_config_status(&invocation) {
+        let (pass, detail, fix) = doctor_host_config_check(&status);
+        checks.push(Check {
+            label: "User config",
+            pass,
+            detail,
+            fix,
+        });
+    }
+
     // 4. Cache directory
     if let Some(ref cfg) = config {
         let exists = cfg.cache_dir.exists();
@@ -8234,18 +8535,26 @@ pub fn doctor(
             }),
         }
 
+        let output_dir = cargo_output_dir();
         checks.extend(doctor_storage::checks(cfg));
         checks.extend(doctor_storage::disk_checks(
             cfg,
-            cargo_output_dir().as_deref(),
+            output_dir.as_deref(),
             &std::env::temp_dir(),
         ));
         checks.push(doctor_index_quarantines(cfg));
         checks.extend(doctor_storage::unit_pruning_check(
             cfg.auto_clean_unused_units_days,
             cfg.target_liveness,
-            cargo_output_dir().as_deref(),
+            output_dir.as_deref(),
         ));
+        if cfg!(windows) {
+            checks.push(doctor_keys::memo_volume_check(&doctor_memo_roots(
+                &std::env::current_dir().unwrap_or_default(),
+                &CargoEnvironment::capture(),
+                output_dir.clone(),
+            )));
+        }
 
         if let Ok(view) = crate::store_view::read(cfg, false, "name") {
             checks.push(Check {
@@ -8265,7 +8574,7 @@ pub fn doctor(
             });
         }
         checks.extend(doctor_shards(cfg));
-        checks.push(match cargo_output_dir() {
+        checks.push(match output_dir {
             Some(build_dir) => doctor_link_layout(cfg, &build_dir),
             None => Check {
                 label: "Link layout",
@@ -8290,7 +8599,10 @@ pub fn doctor(
             fix: None,
         });
         checks.push(remote_writes_check(
-            crate::policy::forced_remote_readonly().map(|forced| forced.reason),
+            readonly_reason(
+                remote,
+                crate::policy::forced_remote_readonly().map(|forced| forced.reason),
+            ),
             cfg.remote_readonly,
             || crate::daemon::daemon_remote_readonly(cfg),
         ));
@@ -8513,6 +8825,11 @@ pub fn doctor(
 
     if let Some(ref cfg) = config
         && let Some(check) = doctor_checkout_check(&cfg.event_log_path())
+    {
+        checks.push(check);
+    }
+    if let Some(ref cfg) = config
+        && let Some(check) = doctor_keys::key_time_check(&cfg.event_log_path())
     {
         checks.push(check);
     }
@@ -8762,7 +9079,12 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
                 probe
             })
         });
-    remote_access_from(result, region.as_deref(), credentials.as_deref())
+    remote_access_from(
+        result,
+        region.as_deref(),
+        credentials.as_deref(),
+        remote.is_anonymous(),
+    )
 }
 
 async fn probe_remote(
@@ -8777,16 +9099,21 @@ async fn probe_remote(
 }
 
 /// `credentials` names where the probe's credentials came from, when the
-/// backend knows.
+/// backend knows. An `anonymous` probe carried none.
 fn remote_access_from(
     result: Result<()>,
     region: Option<&str>,
     credentials: Option<&str>,
+    anonymous: bool,
 ) -> RemoteAccess {
     match result {
         Ok(()) => RemoteAccess {
             pass: true,
             detail: match credentials {
+                _ if anonymous => {
+                    "reachable; requests are unsigned, and a refused read counts as a miss"
+                        .to_string()
+                }
                 Some(source) => format!("reachable; credentials from {source} accepted"),
                 None => "reachable; credentials accepted".to_string(),
             },
@@ -8802,7 +9129,13 @@ fn remote_access_from(
             },
             fix: Some(
                 crate::remote_backend::explain_remote_failure(&error, region).unwrap_or_else(
-                    || "check the endpoint, bucket, region and credentials".to_string(),
+                    || {
+                        if anonymous {
+                            "check the endpoint, bucket and region".to_string()
+                        } else {
+                            "check the endpoint, bucket, region and credentials".to_string()
+                        }
+                    },
                 ),
             ),
         },
@@ -8993,6 +9326,7 @@ fn migration_summary(
 ///
 /// Works directly against the remote (no daemon required). Safe to run alongside the daemon —
 /// downloads use atomic extraction, imports use INSERT OR REPLACE, and uploads are idempotent.
+#[allow(clippy::too_many_arguments)]
 pub fn sync(
     config: &Config,
     manifest_path: Option<&str>,
@@ -9002,6 +9336,7 @@ pub fn sync(
     pull_all: bool,
     pull_workspace: bool,
     allow_partial: bool,
+    prefer_manifest: bool,
 ) -> Result<()> {
     let remote = config.require_remote()?;
 
@@ -9013,9 +9348,14 @@ pub fn sync(
         sync_scope::Scope {
             workspace: None,
             pull: None,
+            lock: None,
         }
     } else {
-        sync_scope::resolve(manifest_path, !pull_all && !pull_workspace && !push_only)?
+        sync_scope::resolve(
+            manifest_path,
+            !pull_all && !pull_workspace && !push_only,
+            config.build_script_image.as_deref(),
+        )?
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -9035,6 +9375,7 @@ pub fn sync(
         scope.pull.as_ref(),
         pull_workspace,
         allow_partial,
+        scope.lock.as_deref().filter(|_| prefer_manifest),
     ))
 }
 
@@ -9051,6 +9392,7 @@ async fn sync_inner(
     lock_crates: Option<&std::collections::HashSet<String>>,
     pull_workspace: bool,
     allow_partial: bool,
+    lock_path: Option<&std::path::Path>,
 ) -> Result<()> {
     // Validate `--workspace` BEFORE connecting: `create_backend` resolves
     // credentials, which can launch a `credential_process` or block on an SSO
@@ -9071,11 +9413,23 @@ async fn sync_inner(
     )
     .await
     .context("connecting to the remote — check its configuration and access")?;
-    let remote_cache: Arc<dyn crate::cache_remote::CacheRemote> = Arc::new(
+    let v3 = Arc::new(
         crate::cache_remote::V3Remote::new(backend, remote.clone())
             .with_upload_memory(config.remote_upload_memory_bytes),
     );
-    sync_with_client(
+    let manifest = match lock_path {
+        Some(lock_path) => {
+            pull_build_manifest(
+                v3.as_ref(),
+                lock_path,
+                crate::identity::profile_from_env().as_deref(),
+            )
+            .await
+        }
+        None => None,
+    };
+    let remote_cache: Arc<dyn crate::cache_remote::CacheRemote> = v3;
+    sync_with_client_planned(
         remote_cache.as_ref(),
         config,
         store,
@@ -9087,8 +9441,66 @@ async fn sync_inner(
         lock_crates,
         pull_workspace,
         allow_partial,
+        manifest,
     )
     .await
+}
+
+/// Consult git history only after a miss for the current lockfile.
+async fn pull_build_manifest(
+    remote: &dyn crate::cache_remote::V3Prefetch,
+    lock_path: &std::path::Path,
+    profile: Option<&str>,
+) -> Option<(String, crate::remote::BuildManifest)> {
+    let identity =
+        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), profile?)?;
+    if let Some(found) = first_build_manifest(remote, std::slice::from_ref(&identity)).await {
+        return Some(found);
+    }
+    let previous = crate::identity::previous_identity_keys(lock_path, &identity).await;
+    first_build_manifest(remote, &previous).await
+}
+
+/// The keys a manifest-driven pull fetches: the manifest's entries for crates
+/// in `Cargo.lock`, as `cache key -> crate name`.
+fn manifest_pull_keys(
+    manifest: crate::remote::BuildManifest,
+    lock_crates: Option<&std::collections::HashSet<String>>,
+) -> std::collections::HashMap<String, String> {
+    manifest
+        .entries
+        .into_iter()
+        .filter(|entry| lock_crates.is_none_or(|crates| crates.contains(&entry.crate_name)))
+        .map(|entry| (entry.cache_key, entry.crate_name))
+        .collect()
+}
+
+fn usable_pull_manifest(key: &str, manifest: &crate::remote::BuildManifest) -> bool {
+    manifest.version == 3
+        && manifest.manifest_key == key
+        && !manifest.entries.is_empty()
+        && manifest.entries.iter().all(|entry| {
+            crate::cache_key::is_valid_cache_key(&entry.cache_key)
+                && crate::cache_key::is_valid_crate_name(&entry.crate_name)
+        })
+}
+
+/// The first of `keys` with a build manifest on the remote. A failed read
+/// counts as absent: the caller then lists the remote as before.
+async fn first_build_manifest(
+    remote_cache: &dyn crate::cache_remote::V3Prefetch,
+    keys: &[String],
+) -> Option<(String, crate::remote::BuildManifest)> {
+    for key in keys {
+        match remote_cache.get_build_manifest(key).await {
+            Ok(Some(manifest)) if usable_pull_manifest(key, &manifest) => {
+                return Some((key.clone(), manifest));
+            }
+            Ok(_) => {}
+            Err(error) => tracing::debug!("sync: build manifest '{key}': {error:#}"),
+        }
+    }
+    None
 }
 
 /// In-flight sync transfers. The daemon's `s3_concurrency` permit pool is a
@@ -9124,6 +9536,58 @@ async fn list_remote_crates(
     .await
 }
 
+/// Whether the remote can list one crate without reading every key. An OCI
+/// registry walks its whole tag list for each prefix.
+fn lists_by_prefix(backend: &crate::config::RemoteBackendConfig) -> bool {
+    use crate::config::RemoteBackendConfig as Backend;
+    match backend {
+        Backend::S3(_) | Backend::Gcs(_) | Backend::Filesystem(_) => true,
+        Backend::Oci(_) => false,
+    }
+}
+
+/// The `candidates` of a push-only sync that the remote lacks. With no
+/// candidates it sends no request.
+///
+/// A push `scoped` to a workspace lists only its candidates' crates, on a
+/// remote that can. Any other push lists every key once.
+async fn missing_from_remote(
+    remote_cache: &dyn crate::cache_remote::CacheRemote,
+    config: &Config,
+    store: &Store,
+    scoped: bool,
+    mut candidates: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let by_prefix = config
+        .remote
+        .as_ref()
+        .is_some_and(|remote| lists_by_prefix(&remote.backend));
+    let keys = if scoped && by_prefix {
+        let crates: std::collections::HashSet<String> =
+            candidates.iter().map(|(_, name)| name.clone()).collect();
+        eprint!(
+            "Listing remote keys for {}...",
+            term::counted(crates.len() as u64, "crate", "crates")
+        );
+        list_remote_crates(remote_cache, &crates, config.s3_concurrency)
+            .await
+            .context("listing remote keys for crates to push")?
+    } else {
+        eprint!("Listing remote keys...");
+        remote_cache
+            .list_keys()
+            .await
+            .context("listing remote keys")?
+    };
+    eprintln!(" {}", term::counted(keys.len() as u64, "key", "keys"));
+    // The listing can take a while. An entry evicted meanwhile is not a failed upload.
+    candidates.retain(|(key, _)| !keys.contains_key(key) && store.entry_dir(key).exists());
+    Ok(candidates)
+}
+
 fn flush_standalone_sync(config: &Config, store: &Store) {
     if crate::transport::is_reachable(&config.socket_path()) {
         return;
@@ -9139,9 +9603,8 @@ fn flush_standalone_sync(config: &Config, store: &Store) {
     }
 }
 
-/// The remote-driven body of `sync`, with the backend injected so tests can
-/// drive it against a mock. Lists remote keys, diffs against the local store,
-/// then (unless `dry_run`) pulls missing artifacts and pushes local-only ones.
+/// [`sync_with_client_planned`] without build manifests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_client(
     remote_cache: &dyn crate::cache_remote::CacheRemote,
@@ -9156,11 +9619,102 @@ async fn sync_with_client(
     pull_workspace: bool,
     allow_partial: bool,
 ) -> Result<()> {
+    sync_with_client_planned(
+        remote_cache,
+        config,
+        store,
+        workspace_crates,
+        pull_only,
+        push_only,
+        dry_run,
+        pull_all,
+        lock_crates,
+        pull_workspace,
+        allow_partial,
+        None,
+    )
+    .await
+}
+
+/// The remote-driven body of `sync`, with the backend injected so tests can
+/// drive it against a mock. Lists remote keys, diffs against the local store,
+/// then (unless `dry_run`) pulls missing artifacts and pushes local-only ones.
+///
+/// A pull-only sync scoped to `Cargo.lock` follows `manifest`, the build
+/// manifest found for it, instead of listing each crate. A push-only sync
+/// reads the local store first and lists through [`missing_from_remote`].
+#[allow(clippy::too_many_arguments)]
+async fn sync_with_client_planned(
+    remote_cache: &dyn crate::cache_remote::CacheRemote,
+    config: &Config,
+    store: &Store,
+    workspace_crates: Option<&std::collections::HashSet<String>>,
+    pull_only: bool,
+    push_only: bool,
+    dry_run: bool,
+    pull_all: bool,
+    lock_crates: Option<&std::collections::HashSet<String>>,
+    pull_workspace: bool,
+    allow_partial: bool,
+    manifest: Option<(String, crate::remote::BuildManifest)>,
+) -> Result<()> {
     // For pull: scope the remote key listing to crate prefixes when possible (one
     // LIST per crate). `--workspace` narrows that to workspace members only;
     // otherwise it's the Cargo.lock dep set; `--all` (or no filter) lists the
     // whole bucket.
-    let s3_keys = if !push_only {
+    let image_namespace = config
+        .build_script_image
+        .as_deref()
+        .map(crate::build_script::image::namespace);
+    let allowed = |name: &str| {
+        name != crate::build_script::CRATE_NAME
+            && (!crate::build_script::image::reserved(name)
+                || image_namespace
+                    .as_deref()
+                    .is_some_and(|prefix| name.starts_with(prefix)))
+    };
+    let manifest = manifest.filter(|(_, manifest)| {
+        pull_only
+            && !pull_all
+            && !pull_workspace
+            && manifest
+                .entries
+                .iter()
+                .any(|entry| lock_crates.is_some_and(|names| names.contains(&entry.crate_name)))
+    });
+    let s3_keys = if let Some((manifest_key, manifest)) = manifest {
+        // A manifest lists one build's keys for this lockfile, target and
+        // profile. Listing each crate instead finds every key any build
+        // stored under it, for every target and commit.
+        let mut keys = manifest_pull_keys(manifest, lock_crates);
+        eprintln!(
+            "Following build manifest {manifest_key}: {}",
+            term::counted(keys.len() as u64, "key", "keys")
+        );
+        // Build-script runs are not in manifests. Image-scoped runs are found
+        // by listing their own names only.
+        let image_crates: std::collections::HashSet<String> = match &image_namespace {
+            Some(prefix) => lock_crates
+                .into_iter()
+                .flatten()
+                .filter(|name| name.starts_with(prefix.as_str()))
+                .cloned()
+                .collect(),
+            None => std::collections::HashSet::new(),
+        };
+        if !image_crates.is_empty() {
+            eprint!(
+                "Listing remote build-script runs for {}...",
+                term::counted(image_crates.len() as u64, "package", "packages")
+            );
+            let listed = list_remote_crates(remote_cache, &image_crates, config.s3_concurrency)
+                .await
+                .context("listing remote build-script runs")?;
+            eprintln!(" {}", term::counted(listed.len() as u64, "key", "keys"));
+            keys.extend(listed);
+        }
+        keys
+    } else if !push_only {
         if pull_workspace {
             // `--workspace` must resolve to a non-empty workspace set. If cargo
             // metadata failed or this isn't a Cargo workspace, refuse to fall
@@ -9205,14 +9759,8 @@ async fn sync_with_client(
             keys
         }
     } else {
-        // Push-only mode still lists remote keys to find what's already uploaded.
-        eprint!("Listing remote keys...");
-        let keys = remote_cache
-            .list_keys()
-            .await
-            .context("listing remote keys")?;
-        eprintln!(" {}", term::counted(keys.len() as u64, "key", "keys"));
-        keys
+        // A push-only sync lists below, once it knows what it could upload.
+        std::collections::HashMap::new()
     };
 
     let local_entries = store.list_entries("name")?;
@@ -9221,7 +9769,7 @@ async fn sync_with_client(
     let to_pull: Vec<(String, String)> = if !push_only {
         s3_keys
             .iter()
-            .filter(|(k, _)| !store.contains(k))
+            .filter(|(key, name)| allowed(name) && !store.contains(key))
             .map(|(k, cn)| (k.clone(), cn.clone()))
             .collect()
     } else {
@@ -9233,23 +9781,32 @@ async fn sync_with_client(
     let to_push: Vec<(String, String)> = if !pull_only && !config.remote_readonly {
         local_entries
             .iter()
-            // Build-script runs describe one host's probes; they never leave it.
-            .filter(|e| e.crate_name != crate::build_script::CRATE_NAME)
+            // Host probes and outputs that name this checkout stay local.
+            .filter(|e| allowed(&e.crate_name) && !kache_format::is_checkout_key(&e.cache_key))
             .filter(|e| {
                 if let Some(ws) = workspace_crates {
                     ws.contains(&e.crate_name)
+                        || (crate::build_script::image::reserved(&e.crate_name)
+                            && !pull_workspace
+                            && lock_crates.is_some_and(|packages| packages.contains(&e.crate_name)))
                 } else {
                     true
                 }
             })
             .filter(|e| {
-                let entry_dir = config.store_dir().join(&e.cache_key);
+                let entry_dir = store.entry_dir(&e.cache_key);
                 entry_dir.exists() && !s3_keys.contains_key(&e.cache_key)
             })
             .map(|e| (e.cache_key.clone(), e.crate_name.clone()))
             .collect()
     } else {
         Vec::new()
+    };
+    let to_push = if push_only {
+        let scoped = workspace_crates.is_some();
+        missing_from_remote(remote_cache, config, store, scoped, to_push).await?
+    } else {
+        to_push
     };
 
     if to_pull.is_empty() && to_push.is_empty() {
@@ -9323,7 +9880,16 @@ async fn sync_with_client(
                         // INSERT OR REPLACE is idempotent if daemon also imported.
                         let mut imported = false;
                         match Store::open(&cfg) {
-                            Ok(s) => match s.import_restored_entry(&key) {
+                            Ok(s) => match if crate::build_script::image::reserved(&crate_name) {
+                                cfg.build_script_image
+                                    .as_deref()
+                                    .context("missing build-script image")
+                                    .and_then(|image| {
+                                        crate::build_script::image::import(&s, &key, image)
+                                    })
+                            } else {
+                                s.import_restored_entry(&key)
+                            } {
                                 Ok(_) => {
                                     imported = true;
                                 }
@@ -9660,9 +10226,11 @@ fn manifest_entries_from_events(
         if session_id.is_some_and(|session_id| e.session_id != session_id) {
             continue;
         }
-        // Build-script runs stay in the local store (see `sync`), so a plan
-        // that names one asks the remote for a key it cannot have.
-        if e.cache_key.is_empty() || e.crate_name == crate::build_script::CRATE_NAME {
+        // Omit keys that sync leaves in the local store.
+        if e.cache_key.is_empty()
+            || e.crate_name == crate::build_script::CRATE_NAME
+            || kache_format::is_checkout_key(&e.cache_key)
+        {
             continue;
         }
         match e.result {
@@ -9713,7 +10281,7 @@ async fn upload_manifest_and_shards(
 ) -> Result<()> {
     let manifest = crate::remote::BuildManifest {
         version: 3,
-        created: chrono::Utc::now().to_rfc3339(),
+        created: kache_protocol::time::rfc3339(jiff::Timestamp::now()),
         manifest_key: key.to_string(),
         entries: entries.clone(),
     };
@@ -10043,7 +10611,7 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
         entry_keys.push(entry.cache_key.clone());
         entry_ok_flags.push(true);
 
-        let entry_dir = store_dir.join(&entry.cache_key);
+        let entry_dir = store.entry_dir(&entry.cache_key);
         let meta_path = entry_dir.join("meta.json");
 
         // Check metadata file exists and parses
@@ -10275,6 +10843,10 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
             "Repairing: reclaimed {} stale staging files ({})",
             swept_staging.removed,
             ByteSize(swept_staging.bytes_reclaimed)
+        );
+        println!(
+            "Repairing: removed {} items left in the eviction trash",
+            store.sweep_evicted_trash()
         );
         let handoffs = crate::daemon_publish::sweep_orphaned_handoffs(config, STAGING_SWEEP_GRACE);
         println!(
