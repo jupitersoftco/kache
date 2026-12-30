@@ -16096,3 +16096,65 @@ fn only_an_automatic_donor_search_reads_the_seed_store() {
     assert!(!reads_seed_store(false, false));
     assert!(!reads_seed_store(false, true));
 }
+
+#[test]
+fn primary_units_and_dependency_cleanup_independently_require_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    let mut args = eligible_incremental_args(&dir, "client");
+    args.is_primary = false;
+    config.clean_incremental = true;
+    assert!(needs_rustc_store(&config, &args));
+    config.clean_incremental = false;
+    assert!(!needs_rustc_store(&config, &args));
+    config.clean_incremental = true;
+    args.incremental = None;
+    assert!(!needs_rustc_store(&config, &args));
+    args.is_primary = true;
+    assert!(needs_rustc_store(&config, &args));
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_rustc_identity_comes_from_the_inner_compiler_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let rustc = dir.path().join("rustc");
+    kache_fs::testutil::write_executable(
+        &rustc,
+        "#!/bin/sh\necho 'rustc 1.100.0 (fixture 2026-12-30)'\necho 'binary: rustc'\n",
+    );
+    let mut args = rustc_args(&["rustc", "--crate-name", "fixture", "src/main.rs"]);
+    args.rustc = dir.path().join("missing");
+    assert_eq!(rustc_identity_for(&args), None);
+    args.inner_rustc = Some(rustc.clone());
+    let expected = "1.100.0 (fixture 2026-12-30)";
+    assert_eq!(rustc_identity_for(&args).as_deref(), Some(expected));
+    args.inner_rustc = None;
+    args.rustc = rustc;
+    assert_eq!(rustc_identity_for(&args).as_deref(), Some(expected));
+}
+
+#[test]
+fn active_dependency_lookup_hashes_the_actual_artifact_within_budget_and_reuses_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let mut args = eligible_incremental_args(&dir, "client");
+    let dep = dir.path().join("libdemo.rlib");
+    std::fs::write(&dep, b"one").unwrap();
+    args.externs = vec![crate::args::ExternDep {
+        name: "demo".into(),
+        path: Some(dep.clone()),
+    }];
+    let mut opened = None;
+    assert_eq!(current_externs_field(&config, &args, &mut opened, 0), None);
+    let first = current_externs_field(&config, &args, &mut opened, 1024).unwrap();
+    let (store, _) = opened.take().unwrap().unwrap();
+    let hasher = store.file_hasher_for(args.invocation_env());
+    assert_eq!(
+        crate::cache_key::externs_key_field(&args.externs, &hasher, 1024),
+        Some(first.clone())
+    );
+    std::fs::write(dep, b"a different dependency").unwrap();
+    let next = current_externs_field(&config, &args, &mut opened, 1024).unwrap();
+    assert_ne!(first, next);
+}

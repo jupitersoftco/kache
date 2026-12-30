@@ -4390,7 +4390,7 @@ fn run_parsed_rustc(
     let rustc_route = volume_route_path_rustc(args);
     let mut fallback_stores = Vec::new();
     let trace_store_open = crate::phase_trace::phase("store_open");
-    let store = if args.is_primary || (config.clean_incremental && args.incremental.is_some()) {
+    let store = if needs_rustc_store(config, args) {
         match opened_store.take().unwrap_or_else(|| {
             open_primary_and_fallback_for(config, &rustc_route, args.invocation_env())
         }) {
@@ -5708,6 +5708,12 @@ fn run_parsed_rustc(
 
     drop(lock);
     Ok(result.exit_code)
+}
+
+/// Primary crates use the store even without incremental cleanup.
+/// Dependency crates also need it when tracking incremental directories.
+fn needs_rustc_store(config: &Config, args: &RustcArgs) -> bool {
+    args.is_primary || (config.clean_incremental && args.incremental.is_some())
 }
 
 /// The rustc release an entry records: `1.95.0 (abc 2026-01-01)` from the

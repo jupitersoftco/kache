@@ -1573,6 +1573,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transfer_receipts_survive_an_append_and_a_fresh_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("logs/transfers.jsonl");
+        let build = |name: &str| TransferEvent {
+            crate_name: name.to_owned(),
+            ..TransferEvent::default()
+        };
+        log_transfer(&path, &build("first")).unwrap();
+        log_transfer(&path, &build("second")).unwrap();
+        assert_eq!(
+            read_transfers(&path).unwrap(),
+            [build("first"), build("second")]
+        );
+    }
+
+    #[test]
     fn a_log_lock_is_released_while_a_copy_of_its_descriptor_is_open() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.jsonl");
