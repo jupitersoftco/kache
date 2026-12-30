@@ -321,18 +321,14 @@ impl RustcCompiler {
     ) -> Result<CompileResult> {
         let path_normalizer = self.path_normalizer(parsed);
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
-        let prefix = macos_oso_prefix_flag(parsed, all_args, lane);
         let mut compiler_args = Cow::Borrowed(all_args);
-        #[cfg(any(test, target_os = "macos"))]
-        if let Some(flag) = &prefix {
-            align_debug_output(parsed, &mut compiler_args, flag);
+        if let Some(prefix) = macos_oso_prefix_flag(parsed, all_args, lane) {
+            #[cfg(any(test, target_os = "macos"))]
+            align_debug_output(parsed, &mut compiler_args, &prefix);
+            compiler_args.to_mut().push(prefix);
         }
-        let injected: Vec<String> = [prefix, macos_install_name_flag(parsed, all_args, lane)]
-            .into_iter()
-            .flatten()
-            .collect();
-        if !injected.is_empty() {
-            compiler_args.to_mut().extend(injected);
+        if let Some(install_name) = macos_install_name_flag(parsed, all_args, lane) {
+            compiler_args.to_mut().push(install_name);
         }
         // The wrapper clears stale dep-info before injecting bootstrap. A
         // reported, readable dep-info file can then prove this attempt did
@@ -2186,6 +2182,14 @@ fi
         let i = expected.iter().position(|a| a == "--out-dir").unwrap();
         expected[i + 1] = target.join("debug/deps").display().to_string();
         assert_eq!(aligned.as_ref(), expected);
+        // Only the actual output argument may change. A search path can
+        // mention the same directory, and callers can supply alternate args.
+        let mut other = args.clone();
+        other[i + 1] = root.join("elsewhere").display().to_string();
+        other.extend(["-L".to_owned(), args[i + 1].clone()]);
+        let mut different = Cow::Borrowed(other.as_slice());
+        align_debug_output(&parsed, &mut different, &flag);
+        assert_eq!(different.as_ref(), other);
         let mut unchanged = Cow::Borrowed(args.as_slice());
         align_debug_output(&parsed, &mut unchanged, "-Cother");
         assert_eq!(unchanged.as_ref(), args);
