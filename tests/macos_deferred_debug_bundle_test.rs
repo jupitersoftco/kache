@@ -229,3 +229,52 @@ fn by_default_the_daemon_builds_stores_installs_and_restores_the_bundle() {
     common::wait_for_daemon_exit(&project.cache, Duration::from_secs(10))
         .expect("the test leaves no daemon running");
 }
+
+#[test]
+fn a_symlinked_cargo_target_stores_and_restores_a_link_with_an_rlib() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = Project::new(&root);
+    let profile = root.join("physical");
+    fs::create_dir(&profile).unwrap();
+    std::os::unix::fs::symlink(&profile, &project.target).unwrap();
+    let dep = root.join("support");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='support'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.rs"),
+        "#[inline(never)]\npub fn answer() -> u8 { 42 }\n",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[dependencies]\nsupport = { path = 'support' }\n");
+    fs::write(manifest, text).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() { assert_eq!(support::answer(), 42); }\n",
+    )
+    .unwrap();
+    settle_writes(&[&root]);
+    let _daemon = DaemonGuard::new(kache_binary(), &project.cache);
+    project.start_daemon();
+    project.build();
+    wait_for("the deferred link result", Duration::from_secs(60), || {
+        !project.events().is_empty()
+    });
+    let event = project.events().pop().unwrap();
+    assert_eq!(event["result"], "miss", "{event}");
+    assert_eq!(event["store_handed_off"], true);
+    assert_matching_bundle(&project.executable());
+    fs::remove_dir_all(profile.join("debug")).unwrap();
+    project.build();
+    let restored = project.events().pop().unwrap();
+    assert_eq!(restored["result"], "local_hit", "{restored}");
+    let binary = project.executable();
+    assert_matching_bundle(&binary);
+    assert!(Command::new(binary).status().unwrap().success());
+}

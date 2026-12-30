@@ -321,18 +321,19 @@ impl RustcCompiler {
     ) -> Result<CompileResult> {
         let path_normalizer = self.path_normalizer(parsed);
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
-        let injected: Vec<String> = [
-            macos_oso_prefix_flag(parsed, all_args, lane),
-            macos_install_name_flag(parsed, all_args, lane),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let compiler_args = if injected.is_empty() {
-            Cow::Borrowed(all_args)
-        } else {
-            Cow::Owned([all_args, injected.as_slice()].concat())
-        };
+        let prefix = macos_oso_prefix_flag(parsed, all_args, lane);
+        let mut compiler_args = Cow::Borrowed(all_args);
+        #[cfg(any(test, target_os = "macos"))]
+        if let Some(flag) = &prefix {
+            align_debug_output(parsed, &mut compiler_args, flag);
+        }
+        let injected: Vec<String> = [prefix, macos_install_name_flag(parsed, all_args, lane)]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !injected.is_empty() {
+            compiler_args.to_mut().extend(injected);
+        }
         // The wrapper clears stale dep-info before injecting bootstrap. A
         // reported, readable dep-info file can then prove this attempt did
         // not observe it and therefore will not be discarded for a retry.
@@ -826,7 +827,7 @@ fn macos_oso_prefix_flag_inner(
     if !prefix.ends_with(['/', '\\']) {
         prefix.push('/');
     }
-    Some(format!("-Clink-arg=-Wl,-oso_prefix,{prefix}"))
+    Some(format!("{OSO_OPTION}{prefix}"))
 }
 
 /// The directory every OSO path in this link sits under: Cargo's profile
@@ -848,7 +849,45 @@ use super::platform::cargo_profile_dir;
 #[cfg(any(test, target_os = "macos"))]
 fn macos_oso_prefix_root(parsed: &RustcArgs) -> Option<PathBuf> {
     let out_dir = parsed.out_dir.as_ref()?;
-    Some(cargo_profile_dir(out_dir).unwrap_or_else(|| out_dir.clone()))
+    let Some(root) = cargo_profile_dir(out_dir) else {
+        return Some(out_dir.clone());
+    };
+    Some(physical_profile(parsed, &root).unwrap_or(root))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+const OSO_OPTION: &str = "-Clink-arg=-Wl,-oso_prefix,";
+
+#[cfg(any(test, target_os = "macos"))]
+fn physical_profile(parsed: &RustcArgs, root: &std::path::Path) -> Option<PathBuf> {
+    if !root.is_absolute() || parsed.output.is_some() {
+        return None;
+    }
+    let resolved = root.canonicalize().ok()?;
+    // A comma in a -Wl argument would start another linker option.
+    if resolved == root || resolved.to_str()?.contains(',') {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// ld64 sees dependencies under the physical Cargo profile, but rustc's
+/// own object files use its literal output directory. A symlinked target
+/// needs both to share the one prefix we inject into the link.
+#[cfg(any(test, target_os = "macos"))]
+fn align_debug_output(parsed: &RustcArgs, args: &mut Cow<'_, [String]>, flag: &str) {
+    if let Some(out) = &parsed.out_dir
+        && let Some(profile) = cargo_profile_dir(out)
+        && let Some(prefix) = flag.strip_prefix(OSO_OPTION)
+        && std::path::Path::new(prefix) != profile
+        && let Ok(tail) = out.strip_prefix(profile)
+        && let Some(path) = std::path::Path::new(prefix).join(tail).to_str()
+        && let Some(i) = args
+            .windows(2)
+            .position(|a| a[0] == "--out-dir" && std::path::Path::new(&a[1]) == out)
+    {
+        args.to_mut()[i + 1] = path.to_owned();
+    }
 }
 
 /// The directory a cached link strips from its `N_OSO` paths through the
@@ -2120,6 +2159,47 @@ fi
                 assert!(info.contains(unit), "{layout}: dSYM lacks {unit}: {info}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_target_keeps_objects_and_archives_under_one_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("physical");
+        let alias = root.join("linked");
+        std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let (mut parsed, args) = debug_bin_args(&alias.join("debug/deps"), &[]);
+        let flag = macos_oso_prefix_flag_inner(&parsed, &args, LinkLane::Cache).unwrap();
+        assert_eq!(
+            flag,
+            format!("-Clink-arg=-Wl,-oso_prefix,{}/debug/", target.display())
+        );
+        assert_eq!(
+            oso_prefix_root_for_key_inner(&parsed),
+            Some(target.join("debug"))
+        );
+        let mut aligned = Cow::Borrowed(args.as_slice());
+        align_debug_output(&parsed, &mut aligned, &flag);
+        let mut expected = args.clone();
+        let i = expected.iter().position(|a| a == "--out-dir").unwrap();
+        expected[i + 1] = target.join("debug/deps").display().to_string();
+        assert_eq!(aligned.as_ref(), expected);
+        let mut unchanged = Cow::Borrowed(args.as_slice());
+        align_debug_output(&parsed, &mut unchanged, "-Cother");
+        assert_eq!(unchanged.as_ref(), args);
+        parsed.output = Some(root.join("explicit"));
+        assert_eq!(macos_oso_prefix_root(&parsed), Some(alias.join("debug")));
+        assert_eq!(physical_profile(&parsed, &target), None);
+        parsed.output = None;
+        assert_eq!(physical_profile(&parsed, &target), None);
+        assert_eq!(physical_profile(&parsed, Path::new(".")), None);
+        let comma = root.join("target,with,comma");
+        std::fs::create_dir(&comma).unwrap();
+        let unsafe_alias = root.join("another");
+        std::os::unix::fs::symlink(&comma, &unsafe_alias).unwrap();
+        assert_eq!(physical_profile(&parsed, &unsafe_alias), None);
     }
 
     #[test]
