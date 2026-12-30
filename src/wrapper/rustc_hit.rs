@@ -55,6 +55,9 @@ impl RustcHitContext<'_> {
             meta,
             self.extra_inputs,
         )?;
+        if self.args.hermetic_macro_free {
+            crate::build_script::macro_deps::record(self.args);
+        }
         let restore_ms = restore_start.elapsed().as_millis() as u64;
         let shown;
         let meta = match self
@@ -71,7 +74,7 @@ impl RustcHitContext<'_> {
             }
         };
         let mut key_record = key_record.clone();
-        key_record.note_entry_key(key);
+        key_record.note_entry_key(key, self.args);
         HitCompletion {
             event_root: self.event_root,
             crate_name: self.crate_name,

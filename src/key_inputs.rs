@@ -2,6 +2,8 @@
 //!
 //! The strings are the ones the cache key hashes. This path does not run rustc.
 
+pub(crate) mod link_trace;
+
 use crate::args::RustcArgs;
 use crate::cache_key;
 use crate::invocation::InvocationEnv;
@@ -39,6 +41,8 @@ pub(crate) struct KeyInputs {
     pub link_search: Vec<String>,
     pub link_libs: Vec<String>,
     pub remap_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remap_scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rustflags: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,6 +57,8 @@ pub(crate) struct KeyInputs {
     pub diagnostic_flags: Vec<String>,
     pub outcome_lint_flags: Vec<String>,
     pub cargo_cfgs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_metadata: Vec<String>,
 }
 
 /// `rustc -vV` text from the flag or the file. Does not run rustc.
@@ -144,19 +150,24 @@ pub(crate) fn key_inputs_for(
             .iter()
             .map(|value| cache_key::normalize_direct_remap_value(value, path_normalizer))
             .collect(),
+        remap_scopes: args.remap_path_scopes.clone(),
         rustflags: normalized_rustflags(env, path_normalizer),
         cargo_encoded_rustflags: normalized_encoded_rustflags(env, path_normalizer),
         rustc_bootstrap: env.var("RUSTC_BOOTSTRAP").filter(|value| !value.is_empty()),
         sysroot: args
             .sysroot
             .as_ref()
-            .map(|path| path_normalizer.normalize(path.to_string_lossy())),
+            .map(|path| path_normalizer.normalize_path_only(path.to_string_lossy())),
         unstable_flags: unstable_key_flags(args),
         frontend_jobs: args.frontend_jobs.clone(),
         residual_args: residual_inputs(args, path_normalizer),
         diagnostic_flags: args.cache_key_diagnostic_flags().cloned().collect(),
         outcome_lint_flags: args.outcome_lint_flags.clone(),
         cargo_cfgs: cargo_cfg_inputs(env),
+        package_metadata: cache_key::package_metadata(args, env)
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", value.to_string_lossy()))
+            .collect(),
         rustc_version,
     })
 }
@@ -253,14 +264,10 @@ fn link_search_inputs(
     env: &KeyEnv,
     path_normalizer: &PathNormalizer,
 ) -> Vec<String> {
-    const KNOWN_L_KINDS: [&str; 5] = ["dependency", "crate", "native", "framework", "all"];
     let out_dir = env.var_os("OUT_DIR");
     let mut values = Vec::new();
     for spec in &args.link_search {
-        let (kind, path) = match spec.split_once('=') {
-            Some((kind, path)) if KNOWN_L_KINDS.contains(&kind) => (Some(kind), path),
-            _ => (None, spec.as_str()),
-        };
+        let (kind, path) = cache_key::link_search_kind(spec);
         if matches!(kind, Some("dependency" | "crate")) {
             continue;
         }
@@ -271,7 +278,7 @@ fn link_search_inputs(
             values.push(text_from_os_key_bytes(&identity));
             continue;
         }
-        let normalized = path_normalizer.normalize(path);
+        let normalized = cache_key::link_search_spelling(args, path, path_normalizer);
         values.push(match kind {
             Some(kind) => format!("{kind}={normalized}"),
             None => normalized,
@@ -310,7 +317,7 @@ fn residual_inputs(args: &RustcArgs, path_normalizer: &PathNormalizer) -> Vec<St
     let mut residual: Vec<String> = args
         .residual_args
         .iter()
-        .map(|token| path_normalizer.normalize(token))
+        .map(|token| path_normalizer.normalize_path_only(token))
         .collect();
     residual.sort();
     residual
@@ -368,6 +375,30 @@ mod tests {
 
     fn value(inputs: &KeyInputs) -> Value {
         serde_json::to_value(inputs).unwrap()
+    }
+
+    #[test]
+    fn path_only_inputs_keep_a_nested_target_dirs_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            std::path::PathBuf::from(crate::path_normalizer::canonical_string(dir.path()).unwrap());
+        let target = workspace.join("target-a");
+        std::fs::create_dir_all(&target).unwrap();
+        let env = fixture_env(&workspace, &[]);
+        let normalizer =
+            PathNormalizer::from_invocation(Some(&workspace), &env).with_target_dir(Some(&target));
+        let file = target.join("file");
+        let file = file.to_str().unwrap();
+        let sysroot = format!("--sysroot={file}");
+        let unmodeled = format!("--kache-unmodeled={file}");
+        let inputs = sample(&env, &normalizer, &["rustc", &sysroot, &unmodeled], None);
+        let separator = std::path::MAIN_SEPARATOR;
+        let expected = format!("<WORKSPACE>{separator}target-a{separator}file");
+        assert_eq!(inputs.sysroot.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            inputs.residual_args,
+            [format!("--kache-unmodeled={expected}")]
+        );
     }
 
     #[test]
@@ -459,6 +490,52 @@ mod tests {
         assert!(
             diff_key_input_documents(&gnu_doc, &gnu_doc).is_empty(),
             "equal documents"
+        );
+    }
+
+    /// A report without the flag has no `remap_scopes`, like one from a version
+    /// that did not know the field, so `kache key diff` finds them equal.
+    #[test]
+    fn remap_scope_difference_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let env = fixture_env(root.path(), &[]);
+        let document = |extra: &[&str]| {
+            let mut argv = vec!["rustc", "--crate-name=demo", "--crate-type=lib"];
+            argv.extend(extra);
+            value(&sample(&env, &PathNormalizer::empty(), &argv, None))
+        };
+        let plain = document(&[]);
+        let scoped = document(&["--remap-path-scope=object"]);
+        assert!(plain.get("remap_scopes").is_none());
+        assert_eq!(scoped["remap_scopes"], json!(["object"]));
+        assert_eq!(
+            diff_key_input_documents(&plain, &scoped),
+            vec!["remap_scopes".to_string()]
+        );
+    }
+
+    #[test]
+    fn manifest_fields_show_as_the_key_holds_them() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        let document = |vars: &[(&str, &str)]| {
+            let env = fixture_env(root.path(), vars);
+            let argv = ["rustc", "--crate-name=demo", "--crate-type=lib"];
+            value(&sample(&env, &PathNormalizer::empty(), &argv, None))
+        };
+        let plain = document(&[("CARGO_MANIFEST_DIR", dir)]);
+        let described = document(&[
+            ("CARGO_MANIFEST_DIR", dir),
+            ("CARGO_PKG_DESCRIPTION", "a tool"),
+        ]);
+        assert!(plain.get("package_metadata").is_none());
+        assert_eq!(
+            described["package_metadata"],
+            json!(["CARGO_PKG_DESCRIPTION=a tool"])
+        );
+        assert_eq!(
+            diff_key_input_documents(&plain, &described),
+            vec!["package_metadata".to_string()]
         );
     }
 
@@ -606,6 +683,7 @@ mod tests {
                 "-Zcodegen-backend=cranelift",
                 "-Zcodegen-backend=plugin.so",
                 "--jobs-frontend=8",
+                "--remap-path-scope=object",
                 "--cap-lints=allow",
                 "--diagnostic-width=80",
                 "--color=never",
@@ -659,6 +737,7 @@ mod tests {
             ["sanitizer=address", "codegen-backend=cranelift"]
         );
         assert_eq!(inputs.frontend_jobs, ["8"]);
+        assert_eq!(inputs.remap_scopes, ["object"]);
         assert_eq!(inputs.residual_args, ["--aaa", "--zzz"]);
         assert_eq!(inputs.diagnostic_flags, ["--color=never"]);
         assert_eq!(inputs.outcome_lint_flags, ["--cap-lints=allow"]);
@@ -857,5 +936,186 @@ mod tests {
 
     fn utf16_le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn nested_default_target_dir_matches_external_cargo_target_dir_key_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let src = workspace.join("src/lib.rs");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "pub fn demo() {}").unwrap();
+
+        let run = |target_dir: &Path, cargo_target_dir: Option<&Path>| {
+            let out_dir = target_dir.join("debug/deps");
+            let own_out_dir = target_dir.join("debug/build/demo-111/out");
+            let own_native = own_out_dir.join("lib");
+            let dep_native = target_dir.join("debug/build/dep-222/out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(&own_native).unwrap();
+            std::fs::create_dir_all(&dep_native).unwrap();
+            let rustflags = format!("-L native={}", dep_native.display());
+            let mut vars = vec![
+                ("OUT_DIR", own_out_dir.to_str().unwrap()),
+                ("RUSTFLAGS", rustflags.as_str()),
+            ];
+            if let Some(env_target) = cargo_target_dir {
+                vars.push(("CARGO_TARGET_DIR", env_target.to_str().unwrap()));
+            }
+            let env = fixture_env(&workspace, &vars);
+            invocation_inputs(
+                &[
+                    "rustc".to_string(),
+                    "--crate-name=demo".to_string(),
+                    "--crate-type=lib".to_string(),
+                    "--out-dir".to_string(),
+                    out_dir.to_str().unwrap().to_string(),
+                    "-L".to_string(),
+                    format!("native={}", dep_native.display()),
+                    "-L".to_string(),
+                    format!("native={}", own_native.display()),
+                    src.to_str().unwrap().to_string(),
+                ],
+                &env,
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+
+        let default_nested = run(&workspace.join("target"), None);
+        let external_env = run(&root.join("ext-target"), Some(&root.join("ext-target")));
+        let config_nested = run(&workspace.join("config-target"), None);
+        let cli_external = run(&root.join("cli-target"), None);
+
+        let expected_dep = format!(
+            "native=<TARGET>{}debug{}build{}dep-222{}out",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+        );
+        assert_eq!(default_nested.link_search[0], expected_dep);
+        assert_eq!(
+            default_nested.rustflags.as_deref(),
+            Some(format!("-L {expected_dep}").as_str())
+        );
+
+        let baseline = value(&default_nested);
+        for candidate in [external_env, config_nested, cli_external] {
+            assert_eq!(
+                diff_key_input_documents(&baseline, &value(&candidate)),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_member_and_cross_target_triple_normalize_target_dir_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let member = workspace.join("crates/member");
+        let src = member.join("src/lib.rs");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "pub fn member() {}").unwrap();
+
+        let run = |target_dir: &Path, cargo_target_dir: Option<&Path>| {
+            let out_dir = target_dir.join("wasm32-unknown-unknown/debug/deps");
+            let dep_native = target_dir.join("wasm32-unknown-unknown/debug/build/dep-222/out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(&dep_native).unwrap();
+            let mut vars = Vec::new();
+            if let Some(env_target) = cargo_target_dir {
+                vars.push(("CARGO_TARGET_DIR", env_target.to_str().unwrap()));
+            }
+            let env = fixture_env(&member, &vars);
+            invocation_inputs(
+                &[
+                    "rustc".to_string(),
+                    "--crate-name=member".to_string(),
+                    "--crate-type=lib".to_string(),
+                    "--target=wasm32-unknown-unknown".to_string(),
+                    "--out-dir".to_string(),
+                    out_dir.to_str().unwrap().to_string(),
+                    "-L".to_string(),
+                    format!("native={}", dep_native.display()),
+                    src.to_str().unwrap().to_string(),
+                ],
+                &env,
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+
+        let nested = run(&workspace.join("target"), None);
+        let external = run(&root.join("ext-target"), Some(&root.join("ext-target")));
+        assert_eq!(
+            nested.link_search,
+            vec![format!(
+                "native=<TARGET>{}wasm32-unknown-unknown{}debug{}build{}dep-222{}out",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+            )]
+        );
+        assert_eq!(
+            diff_key_input_documents(&value(&nested), &value(&external)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn ancestor_target_dir_preserves_workspace_key_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let vendor = workspace.join("vendor/lib");
+        let out_dir = root.join("debug/deps");
+        let dep_native = root.join("debug/build/dep-222/out");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&dep_native).unwrap();
+
+        let env = fixture_env(&workspace, &[]);
+        let inputs = invocation_inputs(
+            &[
+                "rustc".to_string(),
+                "--crate-name=demo".to_string(),
+                "--crate-type=lib".to_string(),
+                "--out-dir".to_string(),
+                out_dir.to_str().unwrap().to_string(),
+                "-L".to_string(),
+                format!("native={}", vendor.display()),
+                "-L".to_string(),
+                format!("native={}", dep_native.display()),
+            ],
+            &env,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            inputs.link_search,
+            vec![
+                format!(
+                    "native=<WORKSPACE>{}vendor{}lib",
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                ),
+                format!(
+                    "native=<TARGET>{}debug{}build{}dep-222{}out",
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                ),
+            ]
+        );
     }
 }

@@ -170,6 +170,10 @@ impl<'a> RemoteLayout<'a> {
         deadline: Option<Instant>,
         mut observer: Option<&mut dyn DownloadObserver>,
     ) -> Result<DownloadResult> {
+        anyhow::ensure!(
+            !kache_format::is_checkout_key(cache_key),
+            "checkout-bound entry is local"
+        );
         let object_key = v3_pack_key(&self.remote.prefix, cache_key, crate_name);
 
         tracing::debug!("downloading v3 pack {}", self.backend.describe(&object_key));
@@ -230,17 +234,19 @@ impl<'a> RemoteLayout<'a> {
         decoder
             .window_log_max(MAX_ZSTD_WINDOW_LOG)
             .context("setting v3 zstd window-log cap")?;
-        let extracted = extract_entry_pack_until(
-            decoder,
-            entry_dir,
-            deadline,
-            Some(ExpectedEntryBinding {
-                cache_key,
-                crate_name,
-                meta_digest: None,
-            }),
-            self.remote.restore_max_size,
-        )?;
+        let extracted = off_runtime_workers(|| {
+            extract_entry_pack_until(
+                decoder,
+                entry_dir,
+                deadline,
+                Some(ExpectedEntryBinding {
+                    cache_key,
+                    crate_name,
+                    meta_digest: None,
+                }),
+                self.remote.restore_max_size,
+            )
+        })?;
         let extract_ms = extract_start.elapsed().as_millis() as u64;
 
         Ok(DownloadResult {
@@ -272,6 +278,10 @@ impl<'a> RemoteLayout<'a> {
         compression_level: i32,
         deadline: Option<Instant>,
     ) -> Result<RemoteUploadResult> {
+        anyhow::ensure!(
+            !kache_format::is_checkout_key(cache_key),
+            "checkout-bound entry is local"
+        );
         deadline_io_check(deadline, "upload preparation")?;
         let meta_path = entry_dir.join("meta.json");
         let meta_content = std::fs::read_to_string(&meta_path).context("reading meta.json")?;
@@ -484,17 +494,19 @@ pub(crate) fn extract_verified_prefetch_entry(
     decoder
         .window_log_max(MAX_ZSTD_WINDOW_LOG)
         .context("setting packed-prefetch zstd window-log cap")?;
-    let extracted = extract_entry_pack_until(
-        decoder,
-        entry_dir,
-        deadline,
-        Some(ExpectedEntryBinding {
-            cache_key,
-            crate_name,
-            meta_digest: Some(meta_digest),
-        }),
-        max_bytes,
-    )?;
+    let extracted = off_runtime_workers(|| {
+        extract_entry_pack_until(
+            decoder,
+            entry_dir,
+            deadline,
+            Some(ExpectedEntryBinding {
+                cache_key,
+                crate_name,
+                meta_digest: Some(meta_digest),
+            }),
+            max_bytes,
+        )
+    })?;
     Ok(VerifiedPackEntry {
         restored: VerifiedRestoredEntry {
             cache_key: cache_key.to_string(),
@@ -503,6 +515,20 @@ pub(crate) fn extract_verified_prefetch_entry(
         original_bytes: extracted.original_bytes,
         extract_ms: extract_start.elapsed().as_millis() as u64,
     })
+}
+
+/// Run synchronous decompression and extraction from async code without
+/// parking a runtime worker. On the daemon's multi-thread runtime the worker
+/// hands its other tasks (deadline timers, status requests, the accept loop)
+/// to the rest of the pool first. Elsewhere (current-thread runtimes, plain
+/// threads) the closure runs in place.
+fn off_runtime_workers<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
 }
 
 fn v3_manifest_key(prefix: &str, cache_key: &str, crate_name: &str) -> String {
@@ -925,6 +951,46 @@ fn copy_dir_all_until(src: &Path, dst: &Path, deadline: Option<Instant>) -> Resu
 }
 
 #[cfg(test)]
+mod runtime_worker_tests {
+    use super::off_runtime_workers;
+    use std::time::Duration;
+
+    /// On the daemon's multi-thread runtime, extraction releases its worker:
+    /// a task queued on that same single worker still runs meanwhile.
+    #[test]
+    fn extraction_hands_the_runtime_worker_to_other_tasks() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ran_beside = runtime.block_on(async {
+            tokio::spawn(async {
+                let (started, observed) = std::sync::mpsc::channel();
+                let beside = tokio::spawn(async move {
+                    let _ = started.send(());
+                });
+                let ran =
+                    off_runtime_workers(|| observed.recv_timeout(Duration::from_secs(10)).is_ok());
+                beside.await.unwrap();
+                ran
+            })
+            .await
+            .unwrap()
+        });
+        assert!(ran_beside, "the queued task waited for the extraction");
+    }
+
+    /// A current-thread runtime cannot lend its only thread: run in place.
+    #[tokio::test]
+    async fn extraction_runs_in_place_on_a_current_thread_runtime() {
+        let caller = std::thread::current().id();
+        assert_eq!(off_runtime_workers(|| std::thread::current().id()), caller);
+        assert_eq!(off_runtime_workers(|| 7), 7);
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::{
         DeadlineReader, DeadlineWriter, DownloadObserver, EntryNotFound, HashingWriter,
@@ -1211,17 +1277,27 @@ pub(crate) mod tests {
             restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
             auto_recover_targets: false,
             scheduler_memory_pressure: true,
+            scheduler_test_memory_pressure: false,
             auto_clean_unused_units_days: 0,
+            auto_clean_superseded_executables: 0,
+            auto_clean_outdated_units: false,
+            max_share: None,
             target_liveness: false,
             seed_new_targets: false,
             build_script_hermetic: false,
+            build_script_image: None,
             build_script_omit_cargo_source_dir_mtime: false,
+            build_script_omit_checkout_mtime: false,
+            build_script_out_dir_max_size:
+                kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
             gc_evict_shared: false,
             held_bytes_budget: Default::default(),
             storage_layout_advice: true,
             heartbeat_secs: 30,
             explain_miss: false,
             scheduler: true,
+            scheduler_wait_timeout_secs: 1800,
+            scheduler_recovery: true,
             test_lease: None,
             path_only_env_vars: Vec::new(),
             incremental_crates: Vec::new(),
@@ -1233,6 +1309,7 @@ pub(crate) mod tests {
             remote: None,
             remote_error: None,
             socket_path_override: None,
+            shared_store_socket: Ok(None),
             disabled: false,
             cache_executables: false,
             cache_cc_links: false,
@@ -1243,6 +1320,7 @@ pub(crate) mod tests {
             adaptive_incremental_profiles: None,
             seed_incremental: true,
             incremental_seed_from: None,
+            incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -1252,6 +1330,7 @@ pub(crate) mod tests {
             s3_concurrency: 16,
             prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
             remote_key_listing: false,
+            prefetch_catalog_head: false,
             remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
             prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
             prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -1345,17 +1424,27 @@ pub(crate) mod tests {
             restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
             auto_recover_targets: false,
             scheduler_memory_pressure: true,
+            scheduler_test_memory_pressure: false,
             auto_clean_unused_units_days: 0,
+            auto_clean_superseded_executables: 0,
+            auto_clean_outdated_units: false,
+            max_share: None,
             target_liveness: false,
             seed_new_targets: false,
             build_script_hermetic: false,
+            build_script_image: None,
             build_script_omit_cargo_source_dir_mtime: false,
+            build_script_omit_checkout_mtime: false,
+            build_script_out_dir_max_size:
+                kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
             gc_evict_shared: false,
             held_bytes_budget: Default::default(),
             storage_layout_advice: true,
             heartbeat_secs: 30,
             explain_miss: false,
             scheduler: true,
+            scheduler_wait_timeout_secs: 1800,
+            scheduler_recovery: true,
             test_lease: None,
             path_only_env_vars: Vec::new(),
             incremental_crates: Vec::new(),
@@ -1367,6 +1456,7 @@ pub(crate) mod tests {
             remote: None,
             remote_error: None,
             socket_path_override: None,
+            shared_store_socket: Ok(None),
             disabled: false,
             cache_executables: false,
             cache_cc_links: false,
@@ -1377,6 +1467,7 @@ pub(crate) mod tests {
             adaptive_incremental_profiles: None,
             seed_incremental: true,
             incremental_seed_from: None,
+            incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -1386,6 +1477,7 @@ pub(crate) mod tests {
             s3_concurrency: 16,
             prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
             remote_key_listing: false,
+            prefetch_catalog_head: false,
             remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
             prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
             prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -1688,17 +1780,27 @@ pub(crate) mod tests {
             restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
             auto_recover_targets: false,
             scheduler_memory_pressure: true,
+            scheduler_test_memory_pressure: false,
             auto_clean_unused_units_days: 0,
+            auto_clean_superseded_executables: 0,
+            auto_clean_outdated_units: false,
+            max_share: None,
             target_liveness: false,
             seed_new_targets: false,
             build_script_hermetic: false,
+            build_script_image: None,
             build_script_omit_cargo_source_dir_mtime: false,
+            build_script_omit_checkout_mtime: false,
+            build_script_out_dir_max_size:
+                kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
             gc_evict_shared: false,
             held_bytes_budget: Default::default(),
             storage_layout_advice: true,
             heartbeat_secs: 30,
             explain_miss: false,
             scheduler: true,
+            scheduler_wait_timeout_secs: 1800,
+            scheduler_recovery: true,
             test_lease: None,
             path_only_env_vars: Vec::new(),
             incremental_crates: Vec::new(),
@@ -1710,6 +1812,7 @@ pub(crate) mod tests {
             remote: None,
             remote_error: None,
             socket_path_override: None,
+            shared_store_socket: Ok(None),
             disabled: false,
             cache_executables: false,
             cache_cc_links: false,
@@ -1720,6 +1823,7 @@ pub(crate) mod tests {
             adaptive_incremental_profiles: None,
             seed_incremental: true,
             incremental_seed_from: None,
+            incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -1729,6 +1833,7 @@ pub(crate) mod tests {
             s3_concurrency: 16,
             prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
             remote_key_listing: false,
+            prefetch_catalog_head: false,
             remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
             prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
             prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -1879,17 +1984,27 @@ pub(crate) mod tests {
             restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
             auto_recover_targets: false,
             scheduler_memory_pressure: true,
+            scheduler_test_memory_pressure: false,
             auto_clean_unused_units_days: 0,
+            auto_clean_superseded_executables: 0,
+            auto_clean_outdated_units: false,
+            max_share: None,
             target_liveness: false,
             seed_new_targets: false,
             build_script_hermetic: false,
+            build_script_image: None,
             build_script_omit_cargo_source_dir_mtime: false,
+            build_script_omit_checkout_mtime: false,
+            build_script_out_dir_max_size:
+                kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
             gc_evict_shared: false,
             held_bytes_budget: Default::default(),
             storage_layout_advice: true,
             heartbeat_secs: 30,
             explain_miss: false,
             scheduler: true,
+            scheduler_wait_timeout_secs: 1800,
+            scheduler_recovery: true,
             test_lease: None,
             path_only_env_vars: Vec::new(),
             incremental_crates: Vec::new(),
@@ -1901,6 +2016,7 @@ pub(crate) mod tests {
             remote: None,
             remote_error: None,
             socket_path_override: None,
+            shared_store_socket: Ok(None),
             disabled: false,
             cache_executables: false,
             cache_cc_links: false,
@@ -1911,6 +2027,7 @@ pub(crate) mod tests {
             adaptive_incremental_profiles: None,
             seed_incremental: true,
             incremental_seed_from: None,
+            incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -1920,6 +2037,7 @@ pub(crate) mod tests {
             s3_concurrency: 16,
             prefetch_enabled: crate::config::DEFAULT_PREFETCH_ENABLED,
             remote_key_listing: false,
+            prefetch_catalog_head: false,
             remote_key_cache_refresh_secs: crate::config::DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS,
             prefetch_max_keys: crate::config::DEFAULT_PREFETCH_MAX_KEYS,
             prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
@@ -2285,6 +2403,7 @@ pub(crate) mod tests {
                 "",
                 "",
                 0,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         let entry_dir = store.entry_dir(cache_key);
@@ -2348,6 +2467,35 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(dest.join("libfoo.rlib")).unwrap(),
             b"hello world"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_entries_never_transfer() {
+        let (_tmp, store, entry_dir) = populated_entry();
+        let remote = test_remote();
+        let backend = memory_backend();
+        let layout = RemoteLayout::new(&backend, &remote);
+        let key = format!("checkout-{}", "a".repeat(64));
+        let upload = layout
+            .upload_entry_until(&key, "foo", &entry_dir, &store.blobs_dir(), 3, None)
+            .await;
+        assert!(upload.err().unwrap().to_string().contains("checkout-bound"));
+        assert!(
+            !backend
+                .head(&v3_pack_key(&remote.prefix, &key, "foo"))
+                .await
+                .unwrap()
+        );
+        let download = layout
+            .download_entry_until(&key, "foo", &entry_dir, &store.blobs_dir(), None)
+            .await;
+        assert!(
+            download
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("checkout-bound")
         );
     }
 
@@ -2583,10 +2731,12 @@ pub(crate) mod tests {
             restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
             prefix: String::new(),
             backend: crate::config::RemoteBackendConfig::S3(crate::config::S3RemoteConfig {
+                pull_request_bucket: None,
                 bucket: "bucket".to_string(),
                 endpoint: None,
                 region: "us-east-1".to_string(),
                 profile: None,
+                anonymous: false,
                 user_agent: None,
             }),
         };

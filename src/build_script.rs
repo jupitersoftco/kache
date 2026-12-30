@@ -9,7 +9,8 @@
 //!
 //! The rustc wrapper, after producing a `build_script_*` binary, moves it aside
 //! and installs a launcher at Cargo's expected path. Cargo runs the launcher;
-//! it execs kache in build-script mode with the preserved binary beside it.
+//! it starts kache in build-script mode with the preserved binary beside it.
+//! On Windows this happens only with executable caching enabled.
 //! The launcher is a native program (`launcher/build_script.rs`, compiled by
 //! kache's build script), not a shell script: a shell drops environment
 //! variables whose names are not shell identifiers, and Cargo's `DEP_*`
@@ -25,8 +26,8 @@
 //! its previous run. A script that declares nothing depends on its whole
 //! package directory, exactly as in Cargo. Named link inputs outside target
 //! also key the run: a fresh home can lack libraries the previous run found
-//! or downloaded. A run is recorded in the local store
-//! and is never published to a remote. A local miss is restored from
+//! or downloaded. Runs stay local unless the operator configures an immutable build image
+//! and syncs eligible runs to a remote. A local miss is restored from
 //! `readonly_store` when that store has the run; the read-only store is not
 //! written.
 //!
@@ -55,13 +56,17 @@ pub(crate) mod declarations;
 mod external;
 mod git;
 mod hermetic;
+pub(crate) mod image;
 pub(crate) mod inputs;
+pub(crate) mod leftovers;
+pub(crate) mod macro_deps;
 mod outside;
 #[cfg(unix)]
 pub(crate) mod repair;
 mod restore;
 mod rooted_links;
 
+pub(crate) use hermetic::ConsumerOutDir;
 use rooted_links::RootedSymlink;
 
 use declarations::parse_declarations;
@@ -84,19 +89,23 @@ const ACTION_SUFFIX: &str = ".kache-real.action";
 /// up to the profile directory (`../../`, or `../../../../` in Cargo's
 /// per-unit layout), each NUL-terminated. The launcher reads it instead of
 /// listing the directory.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const LAUNCH_RECORD: &str = ".kache-launch";
 /// Beside the launcher: held while one install runs, so two wrappers that
 /// restore the same build script at once install its launcher one at a time.
-#[cfg(unix)]
 const INSTALL_LOCK: &str = ".kache-launch.lock";
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const SHIM_DIR: &str = ".kache-build-script-shims";
-/// The launcher binary for this target, built from `launcher/build_script.rs`.
-#[cfg(unix)]
+/// The pinned kache's file name in its directory under [`SHIM_DIR`].
+#[cfg(windows)]
+pub(crate) const PINNED_KACHE: &str = "kache.exe";
+#[cfg(not(windows))]
+pub(crate) const PINNED_KACHE: &str = "kache";
+/// The launcher binary for this target, built from `launcher/build_script.rs`
+/// or, for Windows, `launcher/build_script_windows.rs`.
 const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/build-script-launcher"));
-// Version 1 could omit whitespace-padded Cargo declarations.
-const PREDICTION_SCHEMA: u32 = 2;
+// Version 1 could omit whitespace-padded Cargo declarations. Version 2 could
+// call a run portable whose output named the checkout beside the package, or
+// a root with its separators escaped.
+const PREDICTION_SCHEMA: u32 = 3;
 const PREDICTION_PREFIX: &str = "build-script:";
 /// A v2 key could replay a search path in a sibling Cargo build unit without
 /// restoring its library. Version 3 refuses those runs unless a dependency
@@ -109,10 +118,6 @@ const UNSETTLED_PREFIX: &str = "unsettled:";
 const MANIFEST_NAME: &str = "kache-build-script.json";
 const OUT_PREFIX: &str = "out/";
 pub(crate) const CRATE_NAME: &str = "build_script_run";
-/// Above this an `OUT_DIR` is left uncached: a directory this size is a build
-/// tree, not a build-script product, and restoring it would not be cheaper
-/// than the run.
-const MAX_OUT_DIR_BYTES: u64 = 1 << 30;
 /// Non-empty files and symlinks together: each costs a manifest entry and a
 /// restore.
 const MAX_OUT_DIR_FILES: usize = 50_000;
@@ -145,7 +150,9 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
 /// Build-script outputs that can receive a native launcher on this host.
 /// Recognition uses the invocation snapshot and does not require an output yet.
 pub(crate) fn is_launcher_compilation(args: &RustcArgs) -> bool {
-    cfg!(unix)
+    // With executable caching off, Windows link jobs bypass keying and storage.
+    cfg!(any(unix, windows))
+        && (!cfg!(windows) || args.emits_link())
         && build_script_output_for(
             args,
             args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
@@ -170,15 +177,20 @@ fn build_script_output_for(args: &RustcArgs, cargo_bin: bool) -> Option<PathBuf>
         crate_name,
         args.extra_filename.as_deref().unwrap_or(""),
     );
-    Some(out_dir.join(stem))
+    Some(out_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// Replace a freshly produced build-script binary with the launcher.
+fn launcher_allowed(unix: bool, windows: bool, cache_executables: bool) -> bool {
+    unix || (windows && cache_executables)
+}
+
+/// Install the launcher on Unix regardless of executable caching.
+/// Windows requires executable caching.
 ///
 /// Best-effort: any failure leaves the real binary where Cargo expects it and
 /// the script simply runs uncached.
-pub fn install_shim(args: &RustcArgs) {
-    if !enabled() || !cfg!(unix) {
+pub fn install_shim(args: &RustcArgs, cache_executables: bool) {
+    if !enabled() || !launcher_allowed(cfg!(unix), cfg!(windows), cache_executables) {
         return;
     }
     let Some(executable) = compiled_build_script(args) else {
@@ -189,11 +201,7 @@ pub fn install_shim(args: &RustcArgs) {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn install(executable: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-
     let directory = executable
         .parent()
         .context("build script has no parent directory")?;
@@ -236,9 +244,9 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
         std::fs::write(
             &record,
             [
-                real_name.as_bytes(),
+                launch_record_field(real_name)?,
                 b"\0",
-                relative.as_os_str().as_bytes(),
+                launch_record_field(relative.as_os_str())?,
                 b"\0",
                 to_profile.as_bytes(),
                 b"\0",
@@ -247,7 +255,7 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
         )?;
         let temporary = with_suffix(executable, ".kache-launcher");
         std::fs::write(&temporary, LAUNCHER)?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
+        kache_fs::set_writable_permissions(&temporary, true)?;
         // Cargo compares this path's mtime with its inputs when deciding
         // whether the compilation is fresh; keep the binary's.
         std::fs::OpenOptions::new()
@@ -267,9 +275,20 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A name or path as the launcher reads it from its record. The Unix launcher
+/// takes any bytes; the Windows one reads text.
+fn launch_record_field(field: &OsStr) -> Result<&[u8]> {
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStrExt::as_bytes(field));
+    #[cfg(not(unix))]
+    field
+        .to_str()
+        .map(str::as_bytes)
+        .context("the build-script launcher cannot read a path that is not Unicode")
+}
+
 /// Serialize installs before reading or replacing either executable.
 /// An unavailable lock leaves the compiler's output untouched.
-#[cfg(unix)]
 fn lock_unit_directory(directory: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -319,25 +338,11 @@ pub(crate) fn stage_compiled_script(
 /// Whether `path` holds this kache's launcher. The length is checked first,
 /// so a build script, usually far larger, is never read.
 fn is_launcher(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == LAUNCHER.len() as u64)
-            && std::fs::read(path).is_ok_and(|bytes| bytes == LAUNCHER)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-#[cfg(not(unix))]
-fn install(_executable: &Path) -> Result<()> {
-    anyhow::bail!("build-script launchers are only installed on Unix")
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == LAUNCHER.len() as u64)
+        && std::fs::read(path).is_ok_and(|bytes| bytes == LAUNCHER)
 }
 
 /// `../` once for each level `ancestor` sits above `directory`.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn relative_to_ancestor(directory: &Path, ancestor: &Path) -> Option<String> {
     let depth = directory.strip_prefix(ancestor).ok()?.components().count();
     Some("../".repeat(depth))
@@ -346,10 +351,7 @@ fn relative_to_ancestor(directory: &Path, ancestor: &Path) -> Option<String> {
 /// One independent copy of the running kache per profile directory, addressed
 /// by the binary's identity so an upgrade pins a new copy and old launchers keep
 /// working until the target directory is cleaned.
-#[cfg(unix)]
 fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
     // macOS current_exe can name a relative symlink. Copy its target.
     let kache = kache
         .canonicalize()
@@ -367,23 +369,59 @@ fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
     let directory = profile
         .join(SHIM_DIR)
         .join(&identity.finalize().to_hex()[..32]);
-    let pinned = directory.join("kache");
-    if std::fs::symlink_metadata(&pinned)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
-    {
+    let pinned = directory.join(PINNED_KACHE);
+    if independent_file(&pinned) {
         return Ok(pinned);
     }
     std::fs::create_dir_all(&directory)?;
     let temporary = tempfile::TempDir::new_in(&directory)?;
-    let staged = temporary.path().join("kache");
+    let staged = temporary.path().join(PINNED_KACHE);
     if kache_fs::try_reflink(&kache, &staged).is_err() {
         kache_fs::copy_writable(&kache, &staged, true)?;
     }
     kache_fs::set_writable_permissions(&staged, true)?;
     wait_for_no_writers(&staged);
     // Replace old symlink pins atomically. Concurrent installers pin the same bytes.
-    std::fs::rename(&staged, &pinned)?;
+    publish_pin(&staged, &pinned)?;
     Ok(pinned)
+}
+
+/// Move a staged pin into place.
+#[cfg(not(windows))]
+pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
+    std::fs::rename(staged, pinned)
+}
+
+/// Move a staged pin into place. Windows refuses to replace an executable
+/// that is running, which is the pin of an installer that got here first.
+#[cfg(windows)]
+#[mutants::skip] // Compiled for Windows only; the mutation lane runs on Linux.
+pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
+    std::fs::rename(staged, pinned).or_else(|error| accept_existing_pin(staged, pinned, error))
+}
+
+#[cfg(any(windows, test))]
+fn accept_existing_pin(staged: &Path, pinned: &Path, error: std::io::Error) -> std::io::Result<()> {
+    if independent_file(pinned)
+        && std::fs::read(staged)
+            .is_ok_and(|expected| std::fs::read(pinned).is_ok_and(|actual| actual == expected))
+    {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// A regular file that is no other name's hardlink.
+pub(crate) fn independent_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let links = Some(std::os::unix::fs::MetadataExt::nlink(&metadata));
+    #[cfg(not(unix))]
+    let links = kache_fs::measure_file(path).ok().map(|file| file.nlink);
+    metadata.is_file() && links == Some(1)
 }
 
 /// Longest [`wait_for_no_writers`] waits for children to drop a file.
@@ -474,7 +512,7 @@ fn wait_for_read_lease(
 }
 
 /// No leases outside Linux; macOS has no ETXTBSY for these files.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn wait_for_no_writers(_path: &Path) {}
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -662,38 +700,57 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
         start,
     };
 
-    let local_prediction = run.prediction()?;
+    // Check dependent inputs before changing this unit's existing output.
+    let handed: Vec<PathBuf> = leftovers::handed_paths(std::env::vars_os())
+        .into_iter()
+        .flat_map(|path| outside::path_aliases(&path).into_iter().chain([path]))
+        .collect();
+    if let Err(error) =
+        leftovers::observe(&run.config.cache_dir, handed.iter().map(PathBuf::as_path))
+    {
+        eprintln!("kache: {error:#}");
+        return Ok(1);
+    }
+    let local_prediction = readable_prediction(&run, &run.store);
     if let Some(prediction) = &local_prediction
         && run.config.build_script_hermetic
         && let Some(code) = hermetic::run(&run, real, argv, prediction)?
     {
+        leftovers::forget(&run.environment.out_dir)?;
         return Ok(code);
     }
-    // The action key folds the declarations stored with the run. A reader
-    // that has never run this script takes them from the read-only store,
-    // which is where the entry lives too.
-    let prediction = match local_prediction {
-        Some(prediction) => Some(prediction),
-        None => match &readonly {
-            Some(store) => run.prediction_in(store)?,
-            None => None,
-        },
-    };
+    let predictions = declaration_sets(
+        local_prediction,
+        readonly
+            .as_ref()
+            .and_then(|store| readable_prediction(&run, store)),
+    );
+    tracing::debug!(
+        "[build-script] {} declaration set(s) to look up (read-only store: {})",
+        predictions.len(),
+        readonly.is_some()
+    );
     // Everything below writes into `OUT_DIR` itself.
     detach_out_dir(&run.environment.out_dir)?;
-    let key_start = std::time::Instant::now();
-    // A stored run Cargo would now rerun is a miss, so running the script
-    // records its current declarations.
-    if let Some(prediction) = &prediction
-        && let Some(key) = unless_rerun_every_build(run.action_key(prediction))?
-    {
+    leftovers::prepare_rerun(&run.environment.out_dir)?;
+    // Read before any key: a mark made meanwhile leaves a restore labelled
+    // as relocated, never the other way round.
+    let leftover_readers = run.leftover_readers();
+    for prediction in &predictions {
+        let key_start = std::time::Instant::now();
+        // A stored run Cargo would now rerun is a miss, so running the script
+        // records its current declarations.
+        let Some(key) = unless_rerun_every_build(run.action_key_for(prediction, leftover_readers))?
+        else {
+            continue;
+        };
         let key_ms = key_start.elapsed().as_millis() as u64;
         let lookup_start = std::time::Instant::now();
         let found = lookup_recorded_run(&run.store, readonly.as_ref(), &key)?;
         let lookup_ms = lookup_start.elapsed().as_millis() as u64;
         if let Some((blobs, meta)) = found {
             let restore_start = std::time::Instant::now();
-            match run.restore_from(blobs, &meta) {
+            match run.restore_from(blobs, &meta, leftover_readers) {
                 Ok(size) => {
                     let restore_ms = restore_start.elapsed().as_millis() as u64;
                     run.log(
@@ -710,9 +767,15 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
                     );
                     return Ok(0);
                 }
-                Err(error) => continue_after_restore_failure(error)?,
+                Err(error) => {
+                    // A rejected restore runs the real script; the next
+                    // declarations would only find another run to reject.
+                    continue_after_restore_failure(error)?;
+                    break;
+                }
             }
         }
+        tracing::debug!("[build-script] no store holds build-script run {key}");
     }
 
     // Only a run that starts from an empty OUT_DIR produces a state worth
@@ -854,6 +917,34 @@ fn lookup_recorded_run<'a>(
     Ok(readonly.get(key)?.map(|meta| (readonly, meta)))
 }
 
+/// The declarations to look a recorded run up under, local first. The action
+/// key folds the declarations stored with the run, so a run is found only
+/// under those of the store that recorded it, and a script whose declarations
+/// depend on the tree declares differently in a reader's tree than in the
+/// writer's: the local set must not hide the read-only store's.
+fn declaration_sets(local: Option<Prediction>, readonly: Option<Prediction>) -> Vec<Prediction> {
+    let mut sets = Vec::from_iter(local);
+    if let Some(readonly) = readonly
+        && !sets.contains(&readonly)
+    {
+        sets.push(readonly);
+    }
+    sets
+}
+
+/// [`Run::prediction_in`], with a record `store` cannot hand back (a busy
+/// index, an undecodable row) taken as none: the other store's declarations
+/// are still tried, and one bad record never bypasses the cache.
+fn readable_prediction(run: &Run, store: &Store) -> Option<Prediction> {
+    run.prediction_in(store).unwrap_or_else(|error| {
+        tracing::debug!(
+            "[build-script] declarations unreadable in {}: {error:#}",
+            store.cache_dir().display()
+        );
+        None
+    })
+}
+
 fn stored_prediction(store: &Store, identity: &str) -> Result<Option<Prediction>> {
     let Some((schema, json)) = store.file_hash_cache().get_input_prediction(identity)? else {
         return Ok(None);
@@ -943,6 +1034,10 @@ struct Prediction {
     /// and are written back with this run's roots.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rewrites_text: bool,
+    /// The roots, as placeholders, that only leftovers spell (see
+    /// [`leftovers`]). They bind the result once something reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leftover_roots: Vec<String>,
 }
 
 impl Prediction {
@@ -976,6 +1071,7 @@ fn recorded_prediction(
         portable_out_dir: embedded.is_empty() && !rewrites_text,
         embedded_roots: Some(embedded),
         rewrites_text,
+        leftover_roots: Vec::new(),
     }
 }
 
@@ -988,6 +1084,20 @@ struct OutputRoots {
     rewritten: Vec<String>,
     /// Placeholders of the roots left in stored files, sorted.
     embedded: Vec<String>,
+    /// Names of the rewritten files that are leftovers.
+    leftovers: Vec<String>,
+    /// Placeholders of the roots the leftovers spelled, sorted.
+    leftover_roots: Vec<String>,
+}
+
+/// Text with the roots it spells as placeholders.
+#[derive(Debug, PartialEq, Eq)]
+enum RootedText {
+    /// Every path in it starts at a root: it reads the same wherever those
+    /// roots are written back.
+    Exact(Vec<u8>),
+    /// It names other paths too, which may or may not follow the checkout.
+    Mixed(Vec<u8>),
 }
 
 /// Roots that appear in paths and outputs and differ between checkouts.
@@ -1146,6 +1256,47 @@ impl Environment {
         })
     }
 
+    /// Whether `path` is in the checkout that builds this package, outside
+    /// the Cargo home and the target directory. Paths are resolved first, as
+    /// in [`Self::in_cargo_source_cache`].
+    fn in_checkout(&self, path: &Path) -> bool {
+        let (Some(checkout), Ok(path)) = (self.checkout(), path.canonicalize()) else {
+            return false;
+        };
+        path.starts_with(checkout)
+            && !self
+                .canonical_roots("${KACHE_CARGO_HOME}")
+                .chain(self.canonical_roots(TARGET_DIR_PLACEHOLDER))
+                .any(|root| path.starts_with(root))
+    }
+
+    /// The checkout of a package outside the Cargo home: the nearest
+    /// directory at or above the package holding VCS metadata, else the
+    /// package directory.
+    fn checkout(&self) -> Option<PathBuf> {
+        let package = self.manifest_dir.canonicalize().ok()?;
+        if self
+            .canonical_roots("${KACHE_CARGO_HOME}")
+            .any(|home| package.starts_with(home))
+        {
+            return None;
+        }
+        let root = package.ancestors().find(|dir| {
+            inputs::VCS_METADATA
+                .iter()
+                .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+        });
+        Some(root.unwrap_or(&package).to_path_buf())
+    }
+
+    /// The roots mapped to `placeholder`, resolved.
+    fn canonical_roots(&self, placeholder: &str) -> impl Iterator<Item = PathBuf> {
+        self.mappings
+            .iter()
+            .filter(move |(_, candidate)| *candidate == placeholder)
+            .filter_map(|(root, _)| root.canonicalize().ok())
+    }
+
     /// All Cargo target views used by ownership guards. Derived canonical
     /// views need not share the spelling layout used for text substitution.
     fn target_roots(&self) -> impl Iterator<Item = &Path> {
@@ -1169,25 +1320,67 @@ impl Environment {
             )
     }
 
-    /// The placeholders of the roots `contents` spells.
-    fn spelled_roots(&self, contents: &[u8]) -> BTreeSet<&'static str> {
-        self.roots()
-            .filter(|(root, _)| find_bytes(contents, root.as_os_str().as_encoded_bytes()).is_some())
-            .map(|(_, placeholder)| placeholder)
-            .collect()
+    /// The directories a path beside the package can start at: the package's
+    /// checkout, its Cargo workspace and the directory that holds the target
+    /// directory, in every spelling. They differ between checkouts but have
+    /// no placeholder a file could be written back with.
+    fn checkout_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .target_roots()
+            .filter_map(Path::parent)
+            .map(Path::to_path_buf)
+            .collect();
+        if let Some(checkout) = self.checkout() {
+            // The same directory as Cargo spelled it, when the package is
+            // reached through a symlink.
+            dirs.extend(
+                self.manifest_dir
+                    .ancestors()
+                    .find(|dir| dir.canonicalize().is_ok_and(|dir| dir == checkout))
+                    .map(Path::to_path_buf),
+            );
+            dirs.push(checkout);
+            if let Some(workspace) = crate::cli::cargo_workspace_root(&self.manifest_dir) {
+                dirs.extend(outside::path_aliases(&workspace));
+            }
+        }
+        // The file system root would match every path.
+        dirs.retain(|dir| dir.parent().is_some());
+        dirs.sort();
+        // A directory inside another is found with it. Leaving it out keeps
+        // the value the same for `target` and `target/other` in one checkout.
+        dirs.dedup_by(|inner, outer| inner.starts_with(outer));
+        dirs
+    }
+
+    /// What [`RootScan`] looks for, resolved once per run.
+    fn root_scan(&self) -> RootScan {
+        let spellings =
+            |path: &Path| path_spellings(path.as_os_str().as_encoded_bytes(), cfg!(windows));
+        RootScan {
+            roots: self
+                .roots()
+                .map(|(root, placeholder)| (spellings(root), placeholder))
+                .collect(),
+            checkouts: self
+                .checkout_dirs()
+                .iter()
+                .flat_map(|dir| spellings(dir))
+                .collect(),
+        }
     }
 
     /// `contents` with the roots as placeholders, when it is text that spells
-    /// one of them and names no other path. Binary formats hold offsets and
-    /// lengths a rewrite would break, so only UTF-8 without NUL qualifies.
-    /// Text that already holds a placeholder is left alone: writing it back
-    /// would change it. A root is replaced only as a whole path (`/t/out` is
-    /// not replaced inside `/t/out2`), and only as Cargo spelled it. Any path
-    /// left that does not start at a placeholder (`/usr/include`, a sibling
-    /// of the checkout) would come back unchanged in another checkout, so
-    /// such text is not rewritten and stays bound to its roots. A web or Git
-    /// URL is not such a path (see [`only_placeholder_paths`]).
-    fn rewrite_text(&self, contents: &[u8]) -> Option<Vec<u8>> {
+    /// one of them. Binary formats hold offsets and lengths a rewrite would
+    /// break, so only UTF-8 without NUL qualifies. Text that already holds a
+    /// placeholder is left alone: writing it back would change it. A root is
+    /// replaced only as a whole path (`/t/out` is not replaced inside
+    /// `/t/out2`), and only as Cargo spelled it. Any path left that does not
+    /// start at a placeholder (`/usr/include`, a sibling of the checkout)
+    /// would come back unchanged in another checkout, so such text is
+    /// [`RootedText::Mixed`]. A web or Git URL is not such a path (see
+    /// [`only_placeholder_paths`]).
+    fn rooted_text(&self, contents: &[u8]) -> Option<RootedText> {
         if contents.contains(&0)
             || std::str::from_utf8(contents).is_err()
             || find_bytes(contents, PLACEHOLDER_PREFIX).is_some()
@@ -1215,14 +1408,46 @@ impl Environment {
         let unreplaced = self.spellings.iter().any(|(root, _)| {
             find_bytes(&normalized, root.as_os_str().as_encoded_bytes()).is_some()
         });
-        (normalized != contents && !unreplaced && only_placeholder_paths(&normalized))
-            .then_some(normalized)
+        if normalized == contents || unreplaced {
+            return None;
+        }
+        Some(if only_placeholder_paths(&normalized) {
+            RootedText::Exact(normalized)
+        } else {
+            RootedText::Mixed(normalized)
+        })
+    }
+
+    /// Whether `normalized` text, its roots already placeholders, still
+    /// names the directory that holds the target directory, the checkout in
+    /// Cargo's default layout: a sibling of the package such as a vendored
+    /// tree, which another checkout has elsewhere.
+    fn names_checkout(&self, normalized: &[u8], workspace_aliases: &[PathBuf]) -> bool {
+        self.spellings
+            .iter()
+            .filter(|(_, placeholder)| *placeholder == TARGET_DIR_PLACEHOLDER)
+            .filter_map(|(target, _)| target.parent())
+            .chain(workspace_aliases.iter().map(PathBuf::as_path))
+            .any(|checkout| {
+                find_bytes(normalized, checkout.as_os_str().as_encoded_bytes()).is_some()
+            })
+    }
+
+    /// [`Self::rooted_text`] when the text names no path outside the roots,
+    /// so it can be written back under any of them.
+    fn rewrite_text(&self, contents: &[u8]) -> Option<Vec<u8>> {
+        match self.rooted_text(contents)? {
+            RootedText::Exact(normalized) => Some(normalized),
+            RootedText::Mixed(_) => None,
+        }
     }
 
     /// Sort the recorded files by how they name machine-local roots. A text
     /// file that names one (a pkg-config file's `prefix=`) is stored with
-    /// placeholders and written back with the restoring run's roots. Any
-    /// other file keeps its bytes, and the roots it spells are recorded: a
+    /// placeholders and written back with the restoring run's roots. So is
+    /// one under `OUT_DIR` that names other paths too, a leftover, and the
+    /// roots it spelled are recorded apart (see [`leftovers`]). Any other
+    /// file keeps its bytes, and the roots it spells are recorded: a
     /// result whose objects name `~/.cargo/registry` sources restores in any
     /// checkout that shares that Cargo home, and one that names its own
     /// `OUT_DIR` only where the `OUT_DIR` is the same.
@@ -1234,48 +1459,147 @@ impl Environment {
         let mut stored = Vec::with_capacity(files.len());
         let mut rewritten = Vec::new();
         let mut embedded = BTreeSet::new();
+        let mut leftovers = Vec::new();
+        let mut leftover_roots = BTreeSet::new();
+        let workspace_aliases = std::cell::OnceCell::new();
+        let scan = self.root_scan();
         for (index, (path, name)) in files.into_iter().enumerate() {
             let contents = std::fs::read(&path)?;
-            let spelled = self.spelled_roots(&contents);
+            let spelled = scan.spelled(&contents);
             if spelled.is_empty() {
                 stored.push((path, name));
                 continue;
             }
-            if let Some(normalized) = self.rewrite_text(&contents) {
-                // What the mappings do not cover (a base dir outside them)
-                // still binds the result.
-                embedded.extend(self.spelled_roots(&normalized));
-                let copy = staging.join(format!("rewritten-{index}"));
-                std::fs::write(&copy, &normalized)?;
-                std::fs::set_permissions(&copy, std::fs::metadata(&path)?.permissions())?;
-                rewritten.push(name.clone());
-                stored.push((copy, name));
-            } else {
-                embedded.extend(spelled);
-                stored.push((path, name));
-            }
+            let normalized = match self.rooted_text(&contents) {
+                Some(RootedText::Exact(normalized)) => normalized,
+                // A file named outside OUT_DIR is a link input: it is read.
+                // A path left in the checkout would name the recording one
+                // to a reader kache does not see.
+                Some(RootedText::Mixed(normalized))
+                    if name.starts_with(OUT_PREFIX)
+                        && !self.names_checkout(
+                            &normalized,
+                            workspace_aliases.get_or_init(|| {
+                                crate::cli::cargo_workspace_root(&self.manifest_dir)
+                                    .map(|root| outside::path_aliases(&root))
+                                    .unwrap_or_default()
+                            }),
+                        ) =>
+                {
+                    leftovers.push(name.clone());
+                    leftover_roots.extend(&spelled);
+                    normalized
+                }
+                _ => {
+                    embedded.extend(spelled);
+                    stored.push((path, name));
+                    continue;
+                }
+            };
+            // What the mappings do not cover (a base dir outside them)
+            // still binds the result.
+            embedded.extend(scan.spelled(&normalized));
+            let copy = staging.join(format!("rewritten-{index}"));
+            std::fs::write(&copy, &normalized)?;
+            std::fs::set_permissions(&copy, std::fs::metadata(&path)?.permissions())?;
+            rewritten.push(name.clone());
+            stored.push((copy, name));
         }
+        let placeholders =
+            |roots: BTreeSet<&str>| roots.into_iter().map(str::to_string).collect::<Vec<_>>();
         Ok(OutputRoots {
             files: stored,
             rewritten,
-            embedded: embedded.into_iter().map(str::to_string).collect(),
+            leftover_roots: placeholders(
+                leftover_roots
+                    .into_iter()
+                    .filter(|root| !embedded.contains(root))
+                    .collect(),
+            ),
+            embedded: placeholders(embedded),
+            leftovers,
         })
     }
 
     /// The values of a root, every spelling, in a stable order.
-    fn root_values(&self, placeholder: &str) -> Vec<&[u8]> {
-        let mut values: Vec<&[u8]> = self
+    fn root_values(&self, placeholder: &str) -> Vec<Vec<u8>> {
+        let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+        if placeholder == CHECKOUT_PLACEHOLDER {
+            return self.checkout_dirs().iter().map(|dir| bytes(dir)).collect();
+        }
+        let mut values: Vec<Vec<u8>> = self
             .roots()
             .filter(|(_, candidate)| *candidate == placeholder)
-            .map(|(root, _)| root.as_os_str().as_encoded_bytes())
+            .map(|(root, _)| bytes(root))
             .collect();
         values.sort_unstable();
         values
     }
 }
 
+/// Finds the roots an output spells, whatever separators it writes them with.
+struct RootScan {
+    roots: Vec<(Vec<Vec<u8>>, &'static str)>,
+    checkouts: Vec<Vec<u8>>,
+}
+
+impl RootScan {
+    /// The placeholders of the roots `contents` spells.
+    fn spelled(&self, contents: &[u8]) -> BTreeSet<&'static str> {
+        let mut spelled: BTreeSet<&'static str> = self
+            .roots
+            .iter()
+            .filter(|(root, _)| root.iter().any(|path| find_bytes(contents, path).is_some()))
+            .map(|(_, placeholder)| *placeholder)
+            .collect();
+        if self.names_checkout_beside_roots(contents) {
+            spelled.insert(CHECKOUT_PLACEHOLDER);
+        }
+        spelled
+    }
+
+    /// Whether `contents` names a checkout other than as a root, or as the
+    /// start of one inside it. Those bind by themselves: an object that names
+    /// registry sources is shared by every checkout, also when the Cargo home
+    /// is below this one. A longer name (`/ws` in `/ws2`) counts: strings in a
+    /// binary run into each other, so the next byte proves nothing.
+    fn names_checkout_beside_roots(&self, contents: &[u8]) -> bool {
+        self.checkouts.iter().any(|checkout| {
+            memchr::memmem::find_iter(contents, checkout).any(|at| {
+                !self
+                    .roots
+                    .iter()
+                    .flat_map(|(root, _)| root)
+                    .any(|root| root.len() >= checkout.len() && contents[at..].starts_with(root))
+            })
+        })
+    }
+}
+
+/// Detection only. Files may double backslashes or use forward slashes.
+/// On Windows, look for each spelling in UTF-16LE too.
+fn path_spellings(native: &[u8], windows: bool) -> Vec<Vec<u8>> {
+    let mut spellings = vec![native.to_vec()];
+    if native.contains(&b'\\') {
+        spellings.push(replace_all(native, br"\", br"\\"));
+        spellings.push(replace_all(native, br"\", b"/"));
+    }
+    if windows {
+        for index in 0..spellings.len() {
+            if let Ok(text) = std::str::from_utf8(&spellings[index]) {
+                let wide = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                spellings.push(wide);
+            }
+        }
+    }
+    spellings
+}
+
 const BASE_DIR_PLACEHOLDER: &str = "${KACHE_BASE_DIR}";
 const TARGET_DIR_PLACEHOLDER: &str = "${KACHE_TARGET_DIR}";
+/// Names [`Environment::checkout_dirs`] in a prediction. Never written into a
+/// file.
+const CHECKOUT_PLACEHOLDER: &str = "${KACHE_CHECKOUT}";
 
 /// Every placeholder starts with this.
 const PLACEHOLDER_PREFIX: &[u8] = b"${KACHE_";
@@ -1622,10 +1946,7 @@ fn fold_dependency_inputs(
 
 impl Run {
     fn identity(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        fold(&mut hasher, "kind", b"kache-build-script-v1");
-        fold(&mut hasher, "binary", self.binary_hash.as_bytes());
-        format!("{PREDICTION_PREFIX}{}", hasher.finalize().to_hex())
+        image::identity(&self.binary_hash, self.config.build_script_image.as_deref())
     }
 
     /// Where this package's own prediction goes when it names the checkout
@@ -1642,6 +1963,7 @@ impl Run {
     }
 
     /// This package's own prediction, else the one every checkout shares.
+    #[cfg(test)]
     fn prediction(&self) -> Result<Option<Prediction>> {
         self.prediction_in(&self.store)
     }
@@ -1650,7 +1972,15 @@ impl Run {
     fn prediction_in(&self, store: &Store) -> Result<Option<Prediction>> {
         match stored_prediction(store, &self.checkout_identity())? {
             Some(prediction) => Ok(Some(prediction)),
-            None => stored_prediction(store, &self.identity()),
+            None => {
+                let identity = self.identity();
+                let local = stored_prediction(store, &identity)?;
+                if local.is_none() && self.config.build_script_image.is_some() {
+                    image::imported_prediction(store, &identity)
+                } else {
+                    Ok(local)
+                }
+            }
         }
     }
 
@@ -1660,30 +1990,83 @@ impl Run {
     /// and miss in turn.
     fn record_prediction(&self, prediction: &Prediction) -> Result<()> {
         let json = serde_json::to_string(prediction)?;
-        let cache = self.store.file_hash_cache();
         let checkout = self.checkout_identity();
         if prediction.names_its_checkout() {
-            cache.put_input_prediction(&checkout, PREDICTION_SCHEMA, Some(CRATE_NAME), &json)?;
+            self.store.record_input_prediction(
+                None,
+                &checkout,
+                PREDICTION_SCHEMA,
+                Some(CRATE_NAME),
+                &json,
+            )
         } else {
             // An older one of this package's own would win the next lookup.
-            cache.delete_input_prediction(&checkout)?;
-            cache.put_input_prediction(
+            self.store.record_input_prediction(
+                Some(&checkout),
                 &self.identity(),
                 PREDICTION_SCHEMA,
                 Some(CRATE_NAME),
                 &json,
-            )?;
+            )
         }
-        Ok(())
+    }
+
+    /// Cargo's name for the unit this run fills, when `OUT_DIR` is Cargo's.
+    fn unit_name(&self) -> Option<String> {
+        crate::cargo_layout::out_dir_unit_name(&self.environment.out_dir, &package_name())
+    }
+
+    /// Whether this unit's leftovers bind its runs. They do where no reader
+    /// could be noticed: a unit Cargo's layout does not name has no mark, and
+    /// a run shared within a build image is restored by workers whose marks
+    /// this one cannot see.
+    fn leftover_readers(&self) -> leftovers::Readers {
+        match self.unit_name() {
+            Some(unit) if self.config.build_script_image.is_none() => {
+                leftovers::readers(&self.config.cache_dir, &unit)
+            }
+            _ => leftovers::Readers::Seen,
+        }
+    }
+
+    /// Note the leftovers `manifest` holds as this `OUT_DIR`'s, for the
+    /// readers [`leftovers::observe`] watches.
+    fn note_leftovers(&self, manifest: &Manifest, origin: leftovers::Origin) -> Result<()> {
+        let files: Vec<String> = manifest
+            .leftovers
+            .iter()
+            .filter_map(|name| name.strip_prefix(OUT_PREFIX))
+            .map(str::to_string)
+            .collect();
+        match self.unit_name() {
+            Some(unit) => leftovers::note(
+                &self.environment.out_dir,
+                &unit,
+                &package_name(),
+                origin,
+                files,
+            ),
+            None => Ok(()),
+        }
     }
 
     /// The key a recorded run is stored under: everything Cargo would compare
     /// before deciding the script need not rerun, plus the host it ran on.
     fn action_key(&self, prediction: &Prediction) -> Result<String> {
-        self.action_key_with(
+        self.action_key_for(prediction, self.leftover_readers())
+    }
+
+    fn action_key_for(
+        &self,
+        prediction: &Prediction,
+        readers: leftovers::Readers,
+    ) -> Result<String> {
+        self.action_key_as(
+            ACTION_KIND,
             prediction,
             std::env::var_os(ZERO_AR_DATE_ENV),
             &self.tool_snapshot()?,
+            readers,
         )
     }
 
@@ -1694,7 +2077,13 @@ impl Run {
         inherited_zero_ar_date: Option<std::ffi::OsString>,
         tools: &ToolSnapshot,
     ) -> Result<String> {
-        self.action_key_as(ACTION_KIND, prediction, inherited_zero_ar_date, tools)
+        self.action_key_as(
+            ACTION_KIND,
+            prediction,
+            inherited_zero_ar_date,
+            tools,
+            self.leftover_readers(),
+        )
     }
 
     /// [`Self::action_key_with`] under `kind` in place of [`ACTION_KIND`].
@@ -1704,9 +2093,24 @@ impl Run {
         prediction: &Prediction,
         inherited_zero_ar_date: Option<std::ffi::OsString>,
         tools: &ToolSnapshot,
+        readers: leftovers::Readers,
     ) -> Result<String> {
         let mut hasher = blake3::Hasher::new();
         fold(&mut hasher, "kind", kind);
+        // If sealing fails, the script sees Cargo's real paths. It can
+        // derive values from them without spelling them in any output.
+        // Bind both the first recording and every fallback lookup, even
+        // when the prediction came from a non-hermetic run.
+        if self.config.build_script_hermetic {
+            for (root, placeholder) in self.environment.roots() {
+                fold(
+                    &mut hasher,
+                    placeholder,
+                    root.as_os_str().as_encoded_bytes(),
+                );
+            }
+        }
+        image::fold_image(&mut hasher, self.config.build_script_image.as_deref());
         fold(
             &mut hasher,
             "key_version",
@@ -1781,7 +2185,7 @@ impl Run {
                 &mut budget,
                 prediction.default_package,
                 &self.environment,
-                self.config.build_script_omit_cargo_source_dir_mtime,
+                inputs::OmittedTimes::from_config(&self.config),
             )?;
             fold(&mut hasher, "state", state.as_bytes());
         }
@@ -1814,13 +2218,23 @@ impl Run {
                 for placeholder in embedded {
                     fold(&mut hasher, "embedded_root", placeholder.as_bytes());
                     for value in self.environment.root_values(placeholder) {
-                        fold(&mut hasher, "embedded_root_value", value);
+                        fold(&mut hasher, "embedded_root_value", &value);
                     }
                 }
                 // Kache versions that cannot write the files back never
                 // compute this key.
                 if prediction.rewrites_text {
                     fold(&mut hasher, "rewrites_text", b"");
+                }
+            }
+        }
+        // Kache versions that restore a leftover without watching for its
+        // readers never compute this key.
+        for placeholder in &prediction.leftover_roots {
+            fold(&mut hasher, "leftover_root", placeholder.as_bytes());
+            if readers == leftovers::Readers::Seen {
+                for value in self.environment.root_values(placeholder) {
+                    fold(&mut hasher, "leftover_root_value", &value);
                 }
             }
         }
@@ -1832,19 +2246,33 @@ impl Run {
 
     #[cfg(test)]
     fn restore(&self, meta: &EntryMeta) -> Result<u64> {
-        self.restore_from(&self.store, meta)
+        self.restore_from(&self.store, meta, self.leftover_readers())
     }
 
     /// Restore `meta` using blobs from `blobs`. Hash memos are written to this
-    /// run's own store, so a read-only source is left unchanged.
-    fn restore_from(&self, blobs: &Store, meta: &EntryMeta) -> Result<u64> {
-        let manifest = meta
-            .files
-            .iter()
-            .find(|file| file.name == MANIFEST_NAME)
-            .context("recorded run has no manifest")?;
-        let manifest: Manifest =
-            serde_json::from_slice(&std::fs::read(blobs.blob_path(&manifest.hash))?)?;
+    /// run's own store, so a read-only source is left unchanged. `readers` is
+    /// what the key that found `meta` was computed with.
+    fn restore_from(
+        &self,
+        blobs: &Store,
+        meta: &EntryMeta,
+        readers: leftovers::Readers,
+    ) -> Result<u64> {
+        let logical;
+        let (manifest, meta) = if image::reserved(&meta.crate_name) {
+            let (manifest, translated) = image::restore(self, blobs, meta)?;
+            logical = translated;
+            (manifest, &logical)
+        } else {
+            let manifest = meta
+                .files
+                .iter()
+                .find(|file| file.name == MANIFEST_NAME)
+                .context("recorded run has no manifest")?;
+            let manifest: Manifest =
+                serde_json::from_slice(&std::fs::read(blobs.blob_path(&manifest.hash))?)?;
+            (manifest, meta)
+        };
         anyhow::ensure!(
             matches!(manifest.version, 1..=rooted_links::MANIFEST_VERSION),
             "unsupported build-script manifest"
@@ -1858,9 +2286,18 @@ impl Run {
         // The recorded run started from an empty OUT_DIR (see `record`), so
         // the restored state is exact only if this one does too.
         clear_directory(&self.environment.out_dir)?;
-        finish_restore(self.restore_outputs(blobs, meta, &manifest), || {
-            clear_directory(&self.environment.out_dir)
-        })
+        let restored = self
+            .restore_outputs(blobs, meta, &manifest)
+            .and_then(|size| {
+                self.note_leftovers(&manifest, leftovers::Origin::restored(readers))?;
+                Ok(size)
+            });
+        let size = finish_restore(restored, || clear_directory(&self.environment.out_dir))?;
+        replay(
+            &self.environment.denormalize(manifest.stdout.as_bytes()),
+            &self.environment.denormalize(manifest.stderr.as_bytes()),
+        );
+        Ok(size)
     }
 
     fn restore_outputs(&self, blobs: &Store, meta: &EntryMeta, manifest: &Manifest) -> Result<u64> {
@@ -1939,10 +2376,6 @@ impl Run {
         }
         rooted_links::validate_restored_relative(&self.environment, &manifest.symlinks)?;
         size += outside::restore(blobs, &self.environment, meta, manifest, &rewritten)?;
-        replay(
-            &self.environment.denormalize(manifest.stdout.as_bytes()),
-            &self.environment.denormalize(manifest.stderr.as_bytes()),
-        );
         Ok(size)
     }
 
@@ -2057,11 +2490,20 @@ impl Run {
             empty_files,
             symlinks,
             rooted_symlinks,
-        } = collect_out_dir_with_environment(&self.environment, MAX_OUT_DIR_FILES)?;
+        } = collect_out_dir_with_environment(
+            &self.environment,
+            self.config.build_script_out_dir_max_size,
+            MAX_OUT_DIR_FILES,
+        )?;
         let (used_bytes, used_entries) =
             outside::out_dir_share(&files, &symlinks, rooted_symlinks.len())?;
-        let mut outside_outputs =
-            outside::collect(stdout_text, &self.environment, used_bytes, used_entries)?;
+        let mut outside_outputs = outside::collect(
+            stdout_text,
+            &self.environment,
+            self.config.build_script_out_dir_max_size,
+            used_bytes,
+            used_entries,
+        )?;
         let has_outside = !outside_outputs.is_empty();
         let mut files = files;
         files.extend(std::mem::take(&mut outside_outputs.files));
@@ -2071,8 +2513,36 @@ impl Run {
         let OutputRoots {
             files,
             rewritten,
-            embedded,
+            mut embedded,
+            leftovers,
+            leftover_roots,
         } = self.environment.classify_outputs(files, staging.path())?;
+        // Directives are replayed with this run's roots. One that names a
+        // root in a spelling the replacement misses, or the checkout beside
+        // the package (`cargo:rustc-env=PROTO=<workspace>/proto`), would
+        // reach another checkout as it is.
+        let normalized_stdout = self.environment.normalize(stdout);
+        let scan = self.environment.root_scan();
+        // cc echoes CFLAGS as plain text and aws-lc-sys as a Cargo warning.
+        // Both can name a prefix map's source without affecting compilation.
+        // Keep unknown directives since they can supply dependency metadata.
+        let directives = stdout_text
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("cargo:"))
+            .filter(|line| !line.starts_with("cargo:warning="))
+            .filter(|line| !line.starts_with("cargo::warning="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut named = scan.spelled(&self.environment.normalize(directives.as_bytes()));
+        // Before the replacement, which can put a placeholder in the middle
+        // of the checkout's path.
+        if scan.names_checkout_beside_roots(directives.as_bytes()) {
+            named.insert(CHECKOUT_PLACEHOLDER);
+        }
+        embedded.extend(named.into_iter().map(str::to_string));
+        embedded.sort();
+        embedded.dedup();
         let mut prediction = recorded_prediction(
             inputs,
             env,
@@ -2081,6 +2551,7 @@ impl Run {
             !rewritten.is_empty(),
         );
         prediction.external_link_inputs = external::paths(stdout_text, &self.environment);
+        prediction.leftover_roots = leftover_roots;
         let key_start = std::time::Instant::now();
         // Use the pre-execution tool bytes for the key. Recheck after output
         // staging so an edit or link retarget cannot label old outputs with a
@@ -2103,16 +2574,28 @@ impl Run {
             empty_files,
             symlinks,
             rooted_symlinks,
-            stdout: String::from_utf8_lossy(&self.environment.normalize(stdout)).into_owned(),
+            stdout: String::from_utf8_lossy(&normalized_stdout).into_owned(),
             stderr: String::from_utf8_lossy(&self.environment.normalize(stderr)).into_owned(),
             rewritten,
+            leftovers,
             outside_directories: outside_outputs.directories,
             outside_empty_files: outside_outputs.empty_files,
             outside_symlinks: outside_outputs.symlinks,
         };
         let manifest_path = staging.path().join(MANIFEST_NAME);
         std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        // Before the run can be found: a reader of this OUT_DIR must already
+        // be watched when another checkout restores it.
+        self.note_leftovers(&manifest, leftovers::Origin::Own)?;
         let mut output_files = files;
+        let image_namespace = image::encode(
+            self,
+            &key,
+            &prediction,
+            &manifest,
+            &mut output_files,
+            staging.path(),
+        )?;
         output_files.push((manifest_path, MANIFEST_NAME.to_string()));
         let size: u64 = output_files
             .iter()
@@ -2122,7 +2605,7 @@ impl Run {
         let store_start = std::time::Instant::now();
         let put = self.store.put_with_compile_time_independent(
             &key,
-            CRATE_NAME,
+            image_namespace.as_deref().unwrap_or(CRATE_NAME),
             &["build-script".to_string()],
             &[],
             &std::env::var("TARGET").unwrap_or_default(),
@@ -2131,6 +2614,7 @@ impl Run {
             "",
             "",
             compile_ms,
+            crate::store::PutSource::HeldWhileWaiting,
         )?;
         let store_ms = store_start.elapsed().as_millis() as u64;
         self.record_prediction(&prediction)?;
@@ -2221,6 +2705,10 @@ struct Manifest {
     /// Files stored with their roots as placeholders (version 2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rewritten: Vec<String>,
+    /// The rewritten files that are leftovers (see [`leftovers`]). Only a
+    /// key that older readers never compute leads to a manifest with any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leftovers: Vec<String>,
     /// Symlinks that stay inside `OUT_DIR` (version 3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     symlinks: Vec<Symlink>,
@@ -2352,18 +2840,32 @@ fn collect_out_dir(out_dir: &Path) -> Result<OutDirContents> {
 /// [`collect_out_dir`] with `max_entries` for its file and symlink cap.
 #[cfg(test)]
 fn collect_out_dir_capped(out_dir: &Path, max_entries: usize) -> Result<OutDirContents> {
-    collect_out_dir_inner(out_dir, max_entries, None)
+    collect_out_dir_inner(
+        out_dir,
+        kache_config::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
+        max_entries,
+        None,
+    )
 }
 
 fn collect_out_dir_with_environment(
     environment: &Environment,
+    max_bytes: u64,
     max_entries: usize,
 ) -> Result<OutDirContents> {
-    collect_out_dir_inner(&environment.out_dir, max_entries, Some(environment))
+    collect_out_dir_inner(
+        &environment.out_dir,
+        max_bytes,
+        max_entries,
+        Some(environment),
+    )
 }
 
+/// Fails when the regular files pass `max_bytes` or the files and symlinks
+/// pass `max_entries`: such a run is left uncached.
 fn collect_out_dir_inner(
     out_dir: &Path,
+    max_bytes: u64,
     max_entries: usize,
     environment: Option<&Environment>,
 ) -> Result<OutDirContents> {
@@ -2425,9 +2927,9 @@ fn collect_out_dir_inner(
                     });
                     continue;
                 }
-                total += metadata.len();
+                total = total.saturating_add(metadata.len());
                 anyhow::ensure!(
-                    total <= MAX_OUT_DIR_BYTES
+                    total <= max_bytes
                         && files.len() + symlinks.len() + rooted_symlinks.len() < max_entries,
                     "OUT_DIR is too large to record"
                 );
@@ -3277,10 +3779,11 @@ mod tests {
             None,
             "the binary has to exist before it can be shimmed"
         );
-        let binary = unit.join(crate::args::format_crate_output_stem(
-            "build_script_build",
-            "-1",
-        ));
+        let binary = unit.join(if cfg!(windows) {
+            "build_script_build-1.exe"
+        } else {
+            "build_script_build-1"
+        });
         std::fs::write(&binary, "elf").unwrap();
         assert_eq!(compiled_build_script(&good), Some(binary));
         let deps = dir.path().join("debug").join("deps");
@@ -3361,7 +3864,11 @@ mod tests {
         ]);
         assert_eq!(
             build_script_output(&args),
-            Some(unit.join("build_script_build-1"))
+            Some(unit.join(if cfg!(windows) {
+                "build_script_build-1.exe"
+            } else {
+                "build_script_build-1"
+            }))
         );
         assert_eq!(compiled_build_script(&args), None);
 
@@ -3379,7 +3886,11 @@ mod tests {
         ]);
         assert_eq!(
             build_script_output_for(&args, false),
-            Some(out.join("build_script_build"))
+            Some(out.join(if cfg!(windows) {
+                "build_script_build.exe"
+            } else {
+                "build_script_build"
+            }))
         );
         assert_eq!(
             build_script_output_for(&args, true),
@@ -3619,6 +4130,253 @@ mod tests {
         (roots, stored)
     }
 
+    /// `{:?}`, JSON and string literals double each `\`, and CMake writes `/`:
+    /// such a file names the recording checkout as much as a plain path does.
+    #[test]
+    fn a_root_binds_however_its_separators_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = environment(dir.path(), Path::new(r"C:\ws\pkg"));
+        for text in [
+            r#"include_str!("C:\\ws\\pkg\\data\\a.txt")"#,
+            r#"set(SRC "C:/ws/pkg/data")"#,
+            "\0C:\\ws\\pkg\\data",
+        ] {
+            let (roots, stored) = classify_one(&env, "gen.rs", text.as_bytes());
+            assert_eq!(roots.embedded, ["${KACHE_MANIFEST_DIR}"], "{text}");
+            assert!(roots.rewritten.is_empty(), "{text}");
+            assert_eq!(stored, text.as_bytes());
+        }
+        assert_eq!(
+            path_spellings(b"/ws/pkg", false),
+            [b"/ws/pkg".to_vec()],
+            "one search per root where separators have one spelling"
+        );
+    }
+
+    #[test]
+    fn wide_paths_bind_binary_outputs_without_rewriting_them() {
+        assert_eq!(
+            path_spellings(b"C:/a", true),
+            [b"C:/a".to_vec(), b"C\0:\0/\0a\0".to_vec()]
+        );
+        let package = r"C:\café\pkg";
+        let scan = RootScan {
+            roots: vec![(path_spellings(package.as_bytes(), true), "package")],
+            checkouts: path_spellings(r"C:\café".as_bytes(), true),
+        };
+        let wide = |path: &str| {
+            let mut bytes = vec![0];
+            bytes.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let env = environment(dir.path(), Path::new(package));
+        for path in [package, r"C:\\café\\pkg", "C:/café/pkg"] {
+            let bytes = wide(path);
+            assert_eq!(scan.spelled(path.as_bytes()), BTreeSet::from(["package"]));
+            assert_eq!(scan.spelled(&bytes), BTreeSet::from(["package"]));
+            assert_eq!(env.normalize(&bytes), bytes);
+            assert!(env.rooted_text(&bytes).is_none());
+            let (roots, stored) = classify_one(&env, "gen.o", &bytes);
+            assert_eq!(stored, bytes);
+            assert!(roots.rewritten.is_empty());
+            assert_eq!(roots.embedded.is_empty(), !cfg!(windows));
+        }
+        for path in [r"C:\café\other", r"C:\\café\\other", "C:/café/other"] {
+            assert_eq!(
+                scan.spelled(&wide(path)),
+                BTreeSet::from([CHECKOUT_PLACEHOLDER])
+            );
+        }
+        assert!(scan.spelled(&wide("c:/café/pkg")).is_empty());
+        assert_eq!(path_spellings(b"\xff", true), [vec![0xff]]);
+    }
+
+    /// A path beside the package differs between checkouts although it starts
+    /// at no root a placeholder stands for.
+    #[test]
+    fn a_path_beside_the_package_binds_the_run_to_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        // The target directory is elsewhere: only the checkout names `ws`.
+        let env = package_environment(&base.join("t/target"), &ws.join("cargo"), &ws.join("pkg"));
+        let shared = ws.join("shared/a.txt");
+        let (roots, _) = classify_one(&env, "gen.txt", shared.as_os_str().as_encoded_bytes());
+        assert_eq!(roots.embedded, [CHECKOUT_PLACEHOLDER]);
+
+        // Registry sources are the same for every checkout that shares this
+        // Cargo home, also one below the checkout.
+        let registry = ws.join("cargo/registry/src/y-1/y.c");
+        let object = [b"\0".as_slice(), registry.as_os_str().as_encoded_bytes()].concat();
+        let (roots, _) = classify_one(&env, "y.o", &object);
+        assert_eq!(roots.embedded, ["${KACHE_CARGO_HOME}"]);
+        // Both in one file: the second is still found.
+        let both = [
+            object,
+            b"\0".to_vec(),
+            shared.into_os_string().into_encoded_bytes(),
+        ]
+        .concat();
+        let (roots, _) = classify_one(&env, "both.o", &both);
+        assert_eq!(
+            roots.embedded,
+            ["${KACHE_CARGO_HOME}", CHECKOUT_PLACEHOLDER]
+        );
+
+        // The directory that holds the target directory counts too, as it
+        // does for a registry package that looks for the workspace there.
+        let env = checkout_environment(&base.join("t/target"), &base.join("cargo"));
+        let beside = base.join("t/schema.json");
+        let (roots, _) = classify_one(&env, "gen.txt", beside.as_os_str().as_encoded_bytes());
+        assert_eq!(roots.embedded, [CHECKOUT_PLACEHOLDER]);
+        let (roots, _) = classify_one(&env, "gen.txt", b"/usr/include/zlib.h");
+        assert!(roots.embedded.is_empty());
+    }
+
+    #[test]
+    fn checkout_dirs_cover_the_workspace_and_leave_out_the_file_system_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("pkg")).unwrap();
+        // No VCS metadata: the workspace manifest is what marks the checkout.
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"pkg\"]\n").unwrap();
+        std::fs::write(ws.join("pkg/Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let mut env =
+            package_environment(&base.join("t/target"), &base.join("cargo"), &ws.join("pkg"));
+        assert_eq!(env.checkout_dirs(), [base.join("t"), ws.clone()]);
+        env.mappings = vec![(PathBuf::from("/target"), TARGET_DIR_PLACEHOLDER)];
+        assert_eq!(env.checkout_dirs(), std::slice::from_ref(&ws));
+        env.mappings = vec![(ws.join("target/other"), TARGET_DIR_PLACEHOLDER)];
+        assert_eq!(env.checkout_dirs(), [ws], "whichever target directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_reached_through_a_symlink_is_found_in_both_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let env = package_environment(
+            &base.join("t/target"),
+            &base.join("cargo"),
+            &link.join("pkg"),
+        );
+        for checkout in [real, link] {
+            let shared = checkout.join("shared/a.txt");
+            let (roots, _) = classify_one(&env, "gen.txt", shared.as_os_str().as_encoded_bytes());
+            assert_eq!(roots.embedded, [CHECKOUT_PLACEHOLDER], "{shared:?}");
+        }
+    }
+
+    /// The recorded run is found again in its own checkout, and in another
+    /// one only when neither its files nor its directives name the first.
+    #[test]
+    fn a_run_that_names_its_checkout_is_not_found_from_another() {
+        let _lock = crate::test_support::process_state_test_lock();
+        for (what, shared) in [
+            ("portable", true),
+            ("cc diagnostic", true),
+            ("aws warning", true),
+            ("double colon warning", true),
+            ("metadata", false),
+            ("padded directive", false),
+            ("file", false),
+            ("wide file", !cfg!(windows)),
+            ("stdout", false),
+            ("stdout, hidden by a shorter root", false),
+            ("both, and a root in the file", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let config = crate::test_support::test_config(base.join("cache"));
+            let run = |checkout: &str| {
+                let ws = base.join(checkout);
+                std::fs::create_dir_all(ws.join(".git")).unwrap();
+                Run {
+                    store: Store::open(&config).unwrap(),
+                    config: config.clone(),
+                    binary_hash: "aaaa".to_string(),
+                    environment: package_environment(
+                        &ws.join("target"),
+                        &base.join("cargo"),
+                        &ws.join("pkg"),
+                    ),
+                    start: std::time::Instant::now(),
+                }
+            };
+            let (mut a, mut b) = (run("a"), run("b"));
+            let named = base.join("a/shared");
+            let mut stdout = "cargo:rerun-if-env-changed=KACHE_TEST_UNSET\n".to_string();
+            let mut file = "pub const X: u8 = 1;".to_string();
+            match what {
+                "cc diagnostic" | "aws warning" | "double colon warning" => {
+                    let ws = base.join("a");
+                    a.environment.base_dirs.push(ws.clone());
+                    b.environment.base_dirs.push(base.join("b"));
+                    let flags = format!("-ffile-prefix-map={}=.", ws.display());
+                    stdout += &match what {
+                        "aws warning" => format!(
+                            "cargo:warning=Environment Variable found 'CFLAGS': '{flags}'\n"
+                        ),
+                        "double colon warning" => format!("cargo::warning={flags}\n"),
+                        _ => format!("CFLAGS = Some({flags})\n"),
+                    };
+                }
+                "metadata" => {
+                    stdout += &format!("cargo:include={}\n", named.display());
+                }
+                "padded directive" => {
+                    stdout += &format!("  cargo::rustc-env=SHARED={}\n", named.display());
+                }
+                "file" => file = format!("include!({named:?});"),
+                "stdout, hidden by a shorter root" => {
+                    for run in [&mut a, &mut b] {
+                        let mapping = (PathBuf::from("/a"), "${KACHE_CARGO_HOME}");
+                        run.environment.mappings.push(mapping);
+                    }
+                    stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display());
+                }
+                "both, and a root in the file" => {
+                    let cargo_home = base.join("cargo/registry/src/y-1/y.c");
+                    file = format!("\0{}\0{}", named.display(), cargo_home.display());
+                    stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display());
+                }
+                "stdout" => stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display()),
+                _ => {}
+            }
+            let contents = if what == "wide file" {
+                named
+                    .to_str()
+                    .unwrap()
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            } else {
+                file.into_bytes()
+            };
+            std::fs::write(a.environment.out_dir.join("gen.rs"), contents).unwrap();
+            let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            a.record(stdout.as_bytes(), b"", 5, after).unwrap();
+            let prediction = a.prediction().unwrap().unwrap();
+            let expected: &[&str] = match what {
+                "wide file" if !cfg!(windows) => &[],
+                "portable" | "cc diagnostic" | "aws warning" | "double colon warning" => &[],
+                "both, and a root in the file" => &["${KACHE_CARGO_HOME}", CHECKOUT_PLACEHOLDER],
+                _ => &[CHECKOUT_PLACEHOLDER],
+            };
+            let embedded = prediction.embedded_roots.as_deref().unwrap();
+            assert_eq!(embedded, expected, "{what}: each root once");
+            let key = a.action_key(&prediction).unwrap();
+            assert!(a.store.get(&key).unwrap().is_some(), "{what}");
+            assert_eq!(key == b.action_key(&prediction).unwrap(), shared, "{what}");
+        }
+    }
+
     /// Older kache reads `portable_out_dir` alone: it must be true only for
     /// a result it could restore verbatim anywhere.
     #[test]
@@ -3843,20 +4601,26 @@ mod tests {
 
     #[test]
     fn an_out_dir_past_the_byte_cap_is_not_recorded() {
+        const CAP: u64 = 1 << 20;
+        let collect = |out: &Path, cap| collect_out_dir_inner(out, cap, MAX_OUT_DIR_FILES, None);
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
         // Sparse: the cap is judged on the size the metadata reports.
         let big = std::fs::File::create(out.join("big.bin")).unwrap();
-        big.set_len(MAX_OUT_DIR_BYTES + 1).unwrap();
-        assert!(collect_out_dir(&out).is_err());
-        big.set_len(MAX_OUT_DIR_BYTES / 2).unwrap();
+        big.set_len(CAP + 1).unwrap();
+        assert!(collect(&out, CAP).is_err());
+        assert!(
+            collect(&out, CAP + 1).is_ok(),
+            "the cap is the configured one"
+        );
+        big.set_len(CAP / 2).unwrap();
         let second = std::fs::File::create(out.join("second.bin")).unwrap();
-        second.set_len(MAX_OUT_DIR_BYTES / 2 + 1).unwrap();
-        assert!(collect_out_dir(&out).is_err(), "sizes add up across files");
-        second.set_len(MAX_OUT_DIR_BYTES / 2).unwrap();
+        second.set_len(CAP / 2 + 1).unwrap();
+        assert!(collect(&out, CAP).is_err(), "sizes add up across files");
+        second.set_len(CAP / 2).unwrap();
         assert_eq!(
-            collect_out_dir(&out).unwrap().files.len(),
+            collect(&out, CAP).unwrap().files.len(),
             2,
             "the cap is inclusive"
         );
@@ -3989,7 +4753,34 @@ mod tests {
         assert_eq!(output.stdout, b"pinned\n");
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_requires_an_identical_regular_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let pin = dir.path().join("pin");
+        let accept = || accept_existing_pin(&staged, &pin, std::io::Error::from_raw_os_error(42));
+        let refused = || assert_eq!(accept().unwrap_err().raw_os_error(), Some(42));
+
+        assert!(!independent_file(dir.path()));
+        assert!(!independent_file(&pin));
+        refused();
+        std::fs::write(&pin, b"same").unwrap();
+        refused();
+        std::fs::write(&staged, b"diff").unwrap();
+        refused();
+        std::fs::write(&staged, b"same").unwrap();
+        accept().unwrap();
+        std::fs::remove_file(&pin).unwrap();
+        std::fs::hard_link(&staged, &pin).unwrap();
+        refused();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&pin).unwrap();
+            std::os::unix::fs::symlink(&staged, &pin).unwrap();
+            refused();
+        }
+    }
+
     #[test]
     fn pinned_kache_detaches_a_pin_shared_with_another_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -4066,14 +4857,26 @@ mod tests {
         assert_eq!(output.stdout, b"pinned\n");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn the_launcher_is_not_installed_while_the_switch_is_off() {
+    fn launcher_policy_requires_executable_caching_only_on_windows() {
+        assert!(launcher_allowed(true, false, false));
+        assert!(launcher_allowed(true, false, true));
+        assert!(!launcher_allowed(false, true, false));
+        assert!(launcher_allowed(false, true, true));
+        assert!(!launcher_allowed(false, false, true));
+    }
+
+    #[test]
+    fn launcher_install_respects_the_run_switch_and_platform_policy() {
         let _lock = crate::test_support::process_state_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let unit = dir.path().join("debug/build/pkg-1");
         std::fs::create_dir_all(&unit).unwrap();
-        let executable = unit.join("build_script_build-1");
+        let executable = unit.join(if cfg!(windows) {
+            "build_script_build-1.exe"
+        } else {
+            "build_script_build-1"
+        });
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
         let args = RustcArgs::parse(
             &[
@@ -4093,7 +4896,7 @@ mod tests {
         .unwrap();
         // SAFETY: the process-state lock serialises environment edits.
         unsafe { std::env::set_var(ENABLE_ENV, "0") };
-        install_shim(&args);
+        install_shim(&args, true);
         unsafe { std::env::remove_var(ENABLE_ENV) };
         assert_eq!(
             std::fs::read_to_string(&executable).unwrap(),
@@ -4101,7 +4904,9 @@ mod tests {
             "the binary is left alone"
         );
         assert!(!with_suffix(&executable, REAL_SUFFIX).exists());
-        install_shim(&args);
+        install_shim(&args, false);
+        assert_eq!(with_suffix(&executable, REAL_SUFFIX).exists(), cfg!(unix));
+        install_shim(&args, true);
         assert!(
             with_suffix(&executable, REAL_SUFFIX).is_file(),
             "the same invocation installs once the switch is back on"
@@ -4163,6 +4968,7 @@ mod tests {
             portable_out_dir: true,
             embedded_roots: None,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         };
         run.store
             .file_hash_cache()
@@ -4187,6 +4993,55 @@ mod tests {
         );
         run.record_prediction(&current).unwrap();
         assert_eq!(run.prediction().unwrap(), Some(current));
+    }
+
+    /// Each distinct declaration set is looked up once, the local one first.
+    #[test]
+    fn declaration_sets_try_the_readonly_store_s_set_only_when_it_differs() {
+        let set = |input: &str| prediction_with(Some(vec![input.to_string()]), false);
+        assert!(declaration_sets(None, None).is_empty());
+        assert_eq!(declaration_sets(Some(set("a")), None), [set("a")]);
+        assert_eq!(declaration_sets(None, Some(set("b"))), [set("b")]);
+        assert_eq!(
+            declaration_sets(Some(set("a")), Some(set("a"))),
+            [set("a")],
+            "the same set is looked up once"
+        );
+        assert_eq!(
+            declaration_sets(Some(set("a")), Some(set("b"))),
+            [set("a"), set("b")]
+        );
+    }
+
+    /// A stored prediction that cannot be decoded is no prediction, so the
+    /// run still looks the other store up instead of bypassing the cache.
+    #[test]
+    fn an_unreadable_prediction_reads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let run = Run {
+            store: Store::open(&config).unwrap(),
+            config,
+            binary_hash: "unreadable-declarations".to_string(),
+            environment: environment(&dir.path().join("out"), &dir.path().join("pkg")),
+            start: std::time::Instant::now(),
+        };
+        run.store
+            .file_hash_cache()
+            .put_input_prediction(
+                &run.identity(),
+                PREDICTION_SCHEMA,
+                Some(CRATE_NAME),
+                "{broken JSON",
+            )
+            .unwrap();
+        assert!(run.prediction().is_err());
+        assert_eq!(readable_prediction(&run, &run.store), None);
+
+        let current =
+            recorded_prediction(Vec::new(), vec!["MODE".into()], false, Vec::new(), false);
+        run.record_prediction(&current).unwrap();
+        assert_eq!(readable_prediction(&run, &run.store), Some(current));
     }
 
     /// A dependency path captured before execution keys its current contents,
@@ -4371,8 +5226,32 @@ mod tests {
     /// A run's roots in one target directory: `<target>/debug/build/x/out`,
     /// a registry package under `cargo_home`.
     fn checkout_environment(target: &Path, cargo_home: &Path) -> Environment {
-        let out_dir = target.join("debug/build/x-1/out");
-        let manifest_dir = cargo_home.join("registry/src/x-1.0.0");
+        package_environment(target, cargo_home, &cargo_home.join("registry/src/x-1.0.0"))
+    }
+
+    /// [`checkout_environment`] for the package at `manifest_dir`.
+    fn package_environment(target: &Path, cargo_home: &Path, manifest_dir: &Path) -> Environment {
+        environment_with_unit(target, cargo_home, manifest_dir, "x-1")
+    }
+
+    /// [`checkout_environment`] for the build unit `unit` of package `x`.
+    fn unit_environment(target: &Path, cargo_home: &Path, unit: &str) -> Environment {
+        environment_with_unit(
+            target,
+            cargo_home,
+            &cargo_home.join("registry/src/x-1.0.0"),
+            unit,
+        )
+    }
+
+    fn environment_with_unit(
+        target: &Path,
+        cargo_home: &Path,
+        manifest_dir: &Path,
+        unit: &str,
+    ) -> Environment {
+        let out_dir = target.join("debug/build").join(unit).join("out");
+        let manifest_dir = manifest_dir.to_path_buf();
         std::fs::create_dir_all(&out_dir).unwrap();
         // Cargo creates source roots before the run captures their aliases.
         std::fs::create_dir_all(&manifest_dir).unwrap();
@@ -4415,6 +5294,7 @@ mod tests {
             portable_out_dir,
             embedded_roots,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         }
     }
 
@@ -4588,6 +5468,35 @@ mod tests {
         assert_ne!(key, run.action_key(&prediction).unwrap());
     }
 
+    /// A run is recorded only while its output fits the configured limit.
+    #[test]
+    fn a_run_is_recorded_only_within_the_configured_output_limit() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let package = dir.as_path().join("pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        for (limit, recorded) in [(15, false), (16, true)] {
+            let mut config =
+                crate::test_support::test_config(dir.as_path().join(format!("cache-{limit}")));
+            config.build_script_out_dir_max_size = limit;
+            let run = Run {
+                store: Store::open(&config).unwrap(),
+                config,
+                binary_hash: "aaaa".to_string(),
+                environment: environment(&dir.as_path().join(format!("out-{limit}")), &package),
+                start: std::time::Instant::now(),
+            };
+            std::fs::create_dir_all(&run.environment.out_dir).unwrap();
+            std::fs::write(run.environment.out_dir.join("generated.rs"), [b'x'; 16]).unwrap();
+            let result = run.record(b"", b"", 5, after);
+            assert_eq!(result.is_ok(), recorded, "{limit}: {result:?}");
+            if !recorded {
+                assert!(format!("{:#}", result.unwrap_err()).contains("too large to record"));
+            }
+        }
+    }
+
     /// Cargo reruns a path package's script on every build while a path it
     /// watches cannot be read, so such a run is neither recorded nor
     /// replayed. A watched file that exists records as before.
@@ -4741,6 +5650,35 @@ mod tests {
             key(&a, &prediction_with(None, true)),
             "a result older kache would restore verbatim is out of its reach"
         );
+    }
+
+    #[test]
+    fn hermetic_fallback_separates_regular_entries_even_without_visible_paths() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let key = |hermetic, target: &str, package: &str| {
+            let mut run = Run {
+                store: Store::open(&config).unwrap(),
+                config: config.clone(),
+                binary_hash: "aaaa".to_string(),
+                environment: package_environment(
+                    &dir.path().join(target),
+                    &dir.path().join("cargo"),
+                    &dir.path().join(package),
+                ),
+                start: std::time::Instant::now(),
+            };
+            run.config.build_script_hermetic = hermetic;
+            run.action_key(&prediction_with(Some(Vec::new()), true))
+                .unwrap()
+        };
+        let regular = key(false, "target-a", "pkg");
+        assert_eq!(regular, key(false, "target-b", "pkg"));
+        let fallback = key(true, "target-a", "pkg");
+        assert_ne!(fallback, regular);
+        assert_ne!(fallback, key(true, "target-b", "pkg"));
+        assert_ne!(fallback, key(true, "target-a", "other"));
     }
 
     /// A hermetic key sees values as the script does: two target directories
@@ -5102,7 +6040,9 @@ mod tests {
 
     fn assert_cargo_source_time_policy_switching(key: &dyn Fn(&Run, &Prediction) -> String) {
         let dir = tempfile::tempdir().unwrap();
-        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let mut config = crate::test_support::test_config(dir.path().join("cache"));
+        // The default.
+        config.build_script_omit_cargo_source_dir_mtime = true;
         let mut run = Run {
             store: Store::open(&config).unwrap(),
             config,
@@ -5121,31 +6061,28 @@ mod tests {
         filetime::set_file_mtime(&data, old).unwrap();
         let mut prediction = prediction_with(Some(Vec::new()), true);
         prediction.inputs = vec!["${KACHE_MANIFEST_DIR}/data".to_string()];
-        let strict = key(&run, &prediction);
-        filetime::set_file_mtime(&data, newer).unwrap();
-        assert_ne!(
-            key(&run, &prediction),
-            strict,
-            "the default keeps directory times"
-        );
-        run.config.build_script_omit_cargo_source_dir_mtime = true;
         let omitted = key(&run, &prediction);
-        assert_ne!(
-            omitted, strict,
-            "the opt-in cannot select a timestamped entry"
-        );
-        filetime::set_file_mtime(&data, old).unwrap();
-        assert_eq!(key(&run, &prediction), omitted);
-        run.config.build_script_omit_cargo_source_dir_mtime = false;
+        filetime::set_file_mtime(&data, newer).unwrap();
         assert_eq!(
             key(&run, &prediction),
-            strict,
-            "turning it off restores the strict key"
+            omitted,
+            "the default reuses the run after a fresh unpack"
         );
+        run.config.build_script_omit_cargo_source_dir_mtime = false;
+        let strict = key(&run, &prediction);
+        assert_ne!(strict, omitted, "turning it off cannot select the run");
+        filetime::set_file_mtime(&data, old).unwrap();
+        assert_ne!(
+            key(&run, &prediction),
+            strict,
+            "turned off, the directory's time is keyed"
+        );
+        run.config.build_script_omit_cargo_source_dir_mtime = true;
+        assert_eq!(key(&run, &prediction), omitted);
     }
 
     #[test]
-    fn cargo_source_directory_time_omission_requires_opt_in_and_keeps_keys_separate() {
+    fn cargo_source_directory_time_omission_is_the_default_and_keeps_keys_separate() {
         let _lock = crate::test_support::process_state_test_lock();
         assert_cargo_source_time_policy_switching(&|run, prediction| {
             run.action_key(prediction).unwrap()
@@ -5153,11 +6090,135 @@ mod tests {
     }
 
     #[test]
-    fn hermetic_cargo_source_directory_time_omission_requires_the_same_opt_in() {
+    fn hermetic_cargo_source_directory_time_omission_follows_the_same_setting() {
         let _lock = crate::test_support::process_state_test_lock();
         assert_cargo_source_time_policy_switching(&|run, prediction| {
             hermetic::key(run, prediction, Path::new("debug/build/x-1/out")).unwrap()
         });
+    }
+
+    /// A fresh clone gives every file in the checkout a new time. With
+    /// `build_script_omit_checkout_mtime`, `key` must reuse the run over the
+    /// same contents, and keep runs keyed with and without it apart.
+    fn assert_checkout_content_keys(key: &dyn Fn(&Run, &Prediction) -> String) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let checkout = dir.path().join("checkout");
+        let package = checkout.join("crates/x");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let mut run = Run {
+            store: Store::open(&config).unwrap(),
+            config,
+            binary_hash: "aaaa".to_string(),
+            environment: package_environment(
+                &checkout.join("target"),
+                &dir.path().join("cargo"),
+                &package,
+            ),
+            start: std::time::Instant::now(),
+        };
+        let shared = checkout.join("proto/x.proto");
+        let input = package.join("data/input");
+        for (path, text) in [(&shared, "message X {}"), (&input, "same")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let stamp = |seconds| {
+            let time = filetime::FileTime::from_unix_time(seconds, 0);
+            for path in [&shared, &input, &package.join("data"), &package] {
+                filetime::set_file_mtime(path, time).unwrap();
+            }
+        };
+        stamp(1_700_000_000);
+        let mut declared = prediction_with(Some(Vec::new()), true);
+        declared.inputs = vec![
+            "${KACHE_MANIFEST_DIR}/data".to_string(),
+            shared.to_string_lossy().into_owned(),
+        ];
+        let mut implicit = prediction_with(Some(Vec::new()), true);
+        implicit.default_package = true;
+        implicit.inputs = vec!["${KACHE_MANIFEST_DIR}".to_string()];
+        for prediction in [&declared, &implicit] {
+            run.config.build_script_omit_checkout_mtime = false;
+            stamp(1_700_000_000);
+            let timed = key(&run, prediction);
+            run.config.build_script_omit_checkout_mtime = true;
+            let content = key(&run, prediction);
+            assert_ne!(content, timed, "the setting cannot select a timed run");
+            stamp(1_700_000_060);
+            assert_eq!(key(&run, prediction), content, "a fresh clone's times");
+            run.config.build_script_omit_checkout_mtime = false;
+            assert_ne!(key(&run, prediction), timed, "times are keyed when off");
+            run.config.build_script_omit_checkout_mtime = true;
+            // Another length, so no platform needs the change time to see it.
+            std::fs::write(&input, "changed").unwrap();
+            stamp(1_700_000_000);
+            assert_ne!(key(&run, prediction), content, "a changed content");
+            std::fs::write(&input, "same").unwrap();
+            stamp(1_700_000_000);
+            assert_eq!(key(&run, prediction), content);
+        }
+    }
+
+    #[test]
+    fn checkout_inputs_are_keyed_by_content_when_asked() {
+        let _lock = crate::test_support::process_state_test_lock();
+        assert_checkout_content_keys(&|run, prediction| run.action_key(prediction).unwrap());
+    }
+
+    #[test]
+    fn hermetic_checkout_inputs_are_keyed_by_content_when_asked() {
+        let _lock = crate::test_support::process_state_test_lock();
+        assert_checkout_content_keys(&|run, prediction| {
+            hermetic::key(run, prediction, Path::new("debug/build/x-1/out")).unwrap()
+        });
+    }
+
+    /// Only the building checkout is keyed by content: not the Cargo home, the
+    /// target directory, a path outside, or a registry package's own tree.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_is_the_nearest_vcs_root_above_a_package_outside_the_cargo_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let cargo_home = checkout.join(".cargo");
+        let target = checkout.join("target");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        for path in [
+            checkout.join("crates/x/data"),
+            checkout.join("proto"),
+            cargo_home.join("registry/src/index/y-1.0.0"),
+            dir.path().join("outside"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let package = checkout.join("crates/x");
+        let environment = package_environment(&target, &cargo_home, &package);
+        let outside = dir.path().join("outside");
+        std::os::unix::fs::symlink(&outside, package.join("escape")).unwrap();
+        assert!(environment.in_checkout(&package.join("data")));
+        assert!(environment.in_checkout(&checkout.join("proto")));
+        assert!(environment.in_checkout(&checkout));
+        assert!(!environment.in_checkout(&outside));
+        assert!(!environment.in_checkout(&package.join("escape")));
+        assert!(!environment.in_checkout(&target.join("debug")));
+        assert!(!environment.in_checkout(&cargo_home.join("registry/src/index/y-1.0.0")));
+        assert!(!environment.in_checkout(&package.join("missing")));
+
+        // Without VCS metadata, the checkout is the package.
+        std::fs::remove_dir(checkout.join(".git")).unwrap();
+        assert!(environment.in_checkout(&package.join("data")));
+        assert!(!environment.in_checkout(&checkout.join("proto")));
+
+        // A registry package has no checkout, whatever holds the Cargo home.
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let registry = package_environment(
+            &target,
+            &cargo_home,
+            &cargo_home.join("registry/src/index/y-1.0.0"),
+        );
+        assert!(!registry.in_checkout(&cargo_home.join("registry/src/index/y-1.0.0")));
+        assert!(!registry.in_checkout(&checkout.join("proto")));
     }
 
     /// libgit2-sys reads libz-sys's `OUT_DIR` through `DEP_Z_ROOT`, and
@@ -5646,6 +6707,7 @@ mod tests {
                         "",
                         "",
                         0,
+                        crate::store::PutSource::Snapshot,
                     )
                     .unwrap();
                 let meta = a.store.get("target-owned-artifact").unwrap().unwrap();
@@ -5739,8 +6801,14 @@ mod tests {
         let prediction = prediction_with(Some(Vec::new()), true);
         let tools = ToolSnapshot::new();
         assert_ne!(
-            a.action_key_as(b"kache-build-script-action-v2", &prediction, None, &tools)
-                .unwrap(),
+            a.action_key_as(
+                b"kache-build-script-action-v2",
+                &prediction,
+                None,
+                &tools,
+                a.leftover_readers()
+            )
+            .unwrap(),
             a.action_key_with(&prediction, None, &tools).unwrap()
         );
     }
@@ -5961,6 +7029,116 @@ mod tests {
         (make("a/target"), make("b/target"))
     }
 
+    #[test]
+    fn regular_and_hermetic_run_keys_both_include_the_selected_image() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let (mut run, _) = two_targets(dir.as_path());
+        let prediction = recorded_prediction(Vec::new(), Vec::new(), false, Vec::new(), false);
+        let below = Path::new("debug/build/test-1/out");
+        let mut regular = BTreeSet::new();
+        let mut sealed = BTreeSet::new();
+        for image in [
+            None,
+            Some("sha256:a".to_string()),
+            Some("sha256:b".to_string()),
+        ] {
+            run.config.build_script_image = image;
+            assert!(regular.insert(run.action_key(&prediction).unwrap()));
+            assert!(sealed.insert(hermetic::key(&run, &prediction, below).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_local_image_prediction_is_available_without_sync() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let (mut run, _) = two_targets(dir.as_path());
+        run.config.build_script_image = Some(format!("sha256:{}", "a".repeat(64)));
+        let p = recorded_prediction(
+            vec!["${KACHE_MANIFEST_DIR}/build.rs".into()],
+            vec![],
+            false,
+            vec![],
+            false,
+        );
+        assert!(run.prediction().unwrap().is_none());
+        run.record_prediction(&p).unwrap();
+        assert_eq!(run.prediction().unwrap(), Some(p));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_ineligible_for_image_sync_keep_their_local_artifact_names() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let (mut run, _) = two_targets(dir.as_path());
+        let mut vars = EnvRestore::new();
+        run.config.build_script_image = Some(format!("sha256:{}", "a".repeat(64)));
+        for case in [
+            "package",
+            "prediction",
+            "output",
+            "declarations",
+            "large-descriptor",
+            "large-manifest",
+            "eligible",
+        ] {
+            let package = if case == "package" {
+                "bad/name"
+            } else {
+                "producer"
+            };
+            vars.set("CARGO_PKG_NAME", package.as_ref());
+            let mut p = recorded_prediction(
+                vec!["${KACHE_MANIFEST_DIR}".into()],
+                vec![],
+                true,
+                vec![],
+                false,
+            );
+            if case == "prediction" {
+                p.embedded_roots = None;
+            }
+            let mut m: Manifest = serde_json::from_value(serde_json::json!({
+                "version": if case == "output" { 0 } else { 1 },
+                "directories":[], "empty_files":[], "stderr":"",
+                "stdout": if case == "declarations" { "cargo:rerun-if-changed=input\n" } else { "" }
+            }))
+            .unwrap();
+            if case == "large-manifest" {
+                m.stderr = "x".repeat(4_194_304);
+            }
+            let staging = tempfile::tempdir().unwrap();
+            let local = (dir.as_path().join("payload"), "out/file".to_string());
+            let original = if case == "large-descriptor" {
+                let suffix = "x".repeat(220);
+                (0..20_000)
+                    .map(|i| (local.0.clone(), format!("out/file-{i}-{suffix}")))
+                    .collect()
+            } else {
+                vec![local]
+            };
+            let mut files = original.clone();
+            let namespace =
+                image::encode(&run, &"b".repeat(64), &p, &m, &mut files, staging.path()).unwrap();
+            if case == "eligible" {
+                assert_eq!(
+                    namespace,
+                    Some(image::package_namespace(
+                        run.config.build_script_image.as_deref().unwrap(),
+                        package
+                    ))
+                );
+                assert_eq!(files[0].1, "output-0");
+            } else {
+                assert!(namespace.is_none(), "{case}");
+                assert!(files == original, "{case}");
+                assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+            }
+        }
+    }
+
     /// A library the script names under the target directory, beside `OUT_DIR`,
     /// is restored in the next checkout at that checkout's path. Cargo's `deps`
     /// directory and a system directory named in the same stdout are not.
@@ -6159,7 +7337,13 @@ mod tests {
         let prediction = prediction_with(Some(Vec::new()), true);
         let tools = ToolSnapshot::new();
         let old = run
-            .action_key_as(b"kache-build-script-action-v4", &prediction, None, &tools)
+            .action_key_as(
+                b"kache-build-script-action-v4",
+                &prediction,
+                None,
+                &tools,
+                run.leftover_readers(),
+            )
             .unwrap();
         let json = serde_json::json!({"version": 1, "directories": [], "empty_files": [], "stdout": "cargo:rustc-link-search=/missing/native\n", "stderr": ""});
         put_manifest(&run, &old, &json.to_string());
@@ -6268,6 +7452,7 @@ mod tests {
                 "",
                 "",
                 0,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         run.store.get(key).unwrap().unwrap()
@@ -6292,7 +7477,13 @@ mod tests {
         );
         let tools = a.tool_snapshot().unwrap();
         let before = a
-            .action_key_as(b"kache-build-script-action-v1", &prediction, None, &tools)
+            .action_key_as(
+                b"kache-build-script-action-v1",
+                &prediction,
+                None,
+                &tools,
+                a.leftover_readers(),
+            )
             .unwrap();
         put_manifest(
             &a,
@@ -6513,6 +7704,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             rewritten: Vec::new(),
+            leftovers: Vec::new(),
             symlinks: vec![link("d/a", ".."), link("d/a/c", "../x")],
             rooted_symlinks: Vec::new(),
             outside_directories: Vec::new(),
@@ -6533,6 +7725,7 @@ mod tests {
                 "",
                 "",
                 0,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         let meta = run.store.get("tampered").unwrap().unwrap();
@@ -6676,6 +7869,7 @@ mod tests {
             portable_out_dir: true,
             embedded_roots: None,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         };
         const NAME: &str = "DEP_KT_CORE:WINDOW__CORE_PLUGIN___PERMISSION_FILES_PATH";
         // SAFETY: the process-state lock serialises environment edits.
@@ -6715,6 +7909,7 @@ mod tests {
             portable_out_dir: true,
             embedded_roots: None,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         };
         values.map(|value| {
             run.action_key_with(
@@ -6802,6 +7997,455 @@ mod tests {
             parse_declarations("cargo:rerun-if-changed=/t/build/pkg-1/out/gen.rs\n", &env)
                 .is_none()
         );
+    }
+
+    /// The unit name Cargo gives package `x`, which a leftover mark needs.
+    const LEFTOVER_UNIT: &str = "x-0123456789abcdef";
+
+    /// A run of package `x` in Cargo's unit [`LEFTOVER_UNIT`] under `target`.
+    fn leftover_run(dir: &Path, config: &Config, target: &str) -> Run {
+        let environment = unit_environment(&dir.join(target), &dir.join("cargo"), LEFTOVER_UNIT);
+        std::fs::write(environment.manifest_dir.join("build.rs"), "fn main() {}").unwrap();
+        filetime::set_file_mtime(
+            environment.manifest_dir.join("build.rs"),
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .unwrap();
+        Run {
+            store: Store::open(config).unwrap(),
+            config: config.clone(),
+            binary_hash: "aaaa".to_string(),
+            environment,
+            start: std::time::Instant::now(),
+        }
+    }
+
+    /// What a configure step leaves: its own directory beside a system tool.
+    fn makefile(out: &Path) -> String {
+        format!(
+            "abs_objroot := {}/build\nCC := /usr/bin/cc\n",
+            out.display()
+        )
+    }
+
+    /// Record the run of a script that left a `Makefile` in `run`'s OUT_DIR.
+    fn record_with_makefile(run: &Run) {
+        let out = &run.environment.out_dir;
+        std::fs::create_dir_all(out.join("build")).unwrap();
+        std::fs::write(out.join("build/Makefile"), makefile(out)).unwrap();
+        std::fs::write(out.join("build/libx.a"), b"!<arch>\n\0object").unwrap();
+        let after_the_run = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        run.record(b"cargo:rerun-if-changed=build.rs\n", b"", 9, after_the_run)
+            .unwrap();
+    }
+
+    #[test]
+    fn text_that_names_other_paths_is_rooted_but_not_exact() {
+        let env = environment(Path::new("/t/build/pkg-1/out"), Path::new("/src/pkg"));
+        assert_eq!(
+            env.rooted_text(b"prefix=/t/build/pkg-1/out\n"),
+            Some(RootedText::Exact(b"prefix=${KACHE_OUT_DIR}\n".to_vec()))
+        );
+        let mixed = b"prefix=/t/build/pkg-1/out\nCC=/usr/bin/cc\n";
+        assert_eq!(
+            env.rooted_text(mixed),
+            Some(RootedText::Mixed(
+                b"prefix=${KACHE_OUT_DIR}\nCC=/usr/bin/cc\n".to_vec()
+            ))
+        );
+        assert_eq!(env.rewrite_text(mixed), None);
+        // No root, a root that is not a whole path, binary, and text that
+        // already holds a placeholder: none of them can be written back.
+        for unrooted in [
+            b"CC=/usr/bin/cc\n".as_slice(),
+            b"see /t/build/pkg-1/out2 and /usr/bin/cc\n",
+            b"prefix=/t/build/pkg-1/out\0/usr/bin/cc",
+            b"prefix=/t/build/pkg-1/out ${KACHE_OUT_DIR} /usr/bin/cc\n",
+        ] {
+            assert_eq!(env.rooted_text(unrooted), None);
+        }
+    }
+
+    /// A leftover is stored rewritten and its roots are kept apart from the
+    /// ones that bind the result. Outside `OUT_DIR`, where every recorded
+    /// file is a link input, the same text binds.
+    #[test]
+    fn a_leftover_is_rewritten_and_its_roots_are_recorded_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = unit_environment(
+            &dir.path().join("target"),
+            &dir.path().join("cargo"),
+            LEFTOVER_UNIT,
+        );
+        let out = env.out_dir.clone();
+        let classify = |name: &str, contents: &[u8]| {
+            let file = out.join("file");
+            std::fs::write(&file, contents).unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let roots = env
+                .classify_outputs(vec![(file, name.into())], staging.path())
+                .unwrap();
+            let stored = std::fs::read(&roots.files[0].0).unwrap();
+            (roots, stored)
+        };
+
+        let (roots, stored) = classify("out/build/Makefile", makefile(&out).as_bytes());
+        assert_eq!(
+            String::from_utf8(stored).unwrap(),
+            "abs_objroot := ${KACHE_OUT_DIR}/build\nCC := /usr/bin/cc\n"
+        );
+        assert_eq!(roots.rewritten, ["out/build/Makefile"]);
+        assert_eq!(roots.leftovers, ["out/build/Makefile"]);
+        assert_eq!(
+            roots.leftover_roots,
+            ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]
+        );
+        assert!(roots.embedded.is_empty());
+
+        let (roots, stored) = classify("debug/gn_out/Makefile", makefile(&out).as_bytes());
+        assert_eq!(String::from_utf8(stored).unwrap(), makefile(&out));
+        assert!(roots.rewritten.is_empty() && roots.leftovers.is_empty());
+        assert!(roots.leftover_roots.is_empty());
+        assert_eq!(roots.embedded, ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]);
+
+        // A path in the checkout beside the target directory binds the run.
+        let checkout = dir.path().join("vendor/x.c");
+        let sibling = format!("{}CFLAGS := -I{}\n", makefile(&out), checkout.display());
+        let (roots, stored) = classify("out/build/Makefile", sibling.as_bytes());
+        assert_eq!(String::from_utf8(stored).unwrap(), sibling);
+        assert!(roots.leftovers.is_empty() && roots.rewritten.is_empty());
+        assert_eq!(
+            roots.embedded,
+            [
+                CHECKOUT_PLACEHOLDER,
+                "${KACHE_OUT_DIR}",
+                "${KACHE_TARGET_DIR}"
+            ]
+        );
+
+        // Text every path of which starts at a root is no leftover.
+        let exact = format!("prefix={}\n", out.display());
+        let (roots, _) = classify("out/x.pc", exact.as_bytes());
+        assert_eq!(roots.rewritten, ["out/x.pc"]);
+        assert!(roots.leftovers.is_empty() && roots.leftover_roots.is_empty());
+    }
+
+    #[test]
+    fn a_checkout_path_stays_bound_when_cargo_uses_an_external_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("checkout");
+        let package = workspace.join("pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"pkg\"]\n",
+        )
+        .unwrap();
+        let mut environment = unit_environment(
+            &dir.path().join("vol/target"),
+            &dir.path().join("cargo"),
+            LEFTOVER_UNIT,
+        );
+        environment.manifest_dir = package;
+        let output = environment.out_dir.join("Makefile");
+        std::fs::write(
+            &output,
+            format!(
+                "{}CFLAGS := -I{}\n",
+                makefile(&environment.out_dir),
+                workspace.join("vendor/include").display()
+            ),
+        )
+        .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let roots = environment
+            .classify_outputs(vec![(output, "out/Makefile".into())], staging.path())
+            .unwrap();
+        assert!(roots.leftovers.is_empty());
+        assert!(roots.embedded.iter().any(|root| root == "${KACHE_OUT_DIR}"));
+    }
+
+    #[test]
+    fn a_target_parent_is_known_without_a_workspace_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/target");
+        let cargo_home = dir.path().join("shared/cargo");
+        let environment = unit_environment(&target, &cargo_home, LEFTOVER_UNIT);
+        let checkout_input = dir.path().join("checkout/vendor/include");
+        let shared_input = dir.path().join("shared/sdk/include");
+        assert!(environment.names_checkout(checkout_input.as_os_str().as_encoded_bytes(), &[]));
+        assert!(!environment.names_checkout(shared_input.as_os_str().as_encoded_bytes(), &[]));
+    }
+
+    /// A root that another recorded file binds the result to is not listed
+    /// again for the leftovers.
+    #[test]
+    fn a_root_a_bound_file_spells_is_not_a_leftover_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = unit_environment(
+            &dir.path().join("target"),
+            &dir.path().join("cargo"),
+            LEFTOVER_UNIT,
+        );
+        let out = env.out_dir.clone();
+        std::fs::write(out.join("Makefile"), makefile(&out)).unwrap();
+        let object = [b"\x7fELF\0".as_slice(), out.as_os_str().as_encoded_bytes()].concat();
+        std::fs::write(out.join("x.o"), object).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let roots = env
+            .classify_outputs(
+                vec![
+                    (out.join("Makefile"), "out/Makefile".into()),
+                    (out.join("x.o"), "out/x.o".into()),
+                ],
+                staging.path(),
+            )
+            .unwrap();
+        assert_eq!(roots.leftovers, ["out/Makefile"]);
+        assert_eq!(roots.embedded, ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]);
+        assert!(roots.leftover_roots.is_empty());
+    }
+
+    /// The case the leftovers exist for: a configure step's `Makefile` does
+    /// not keep a run from restoring in another target directory, where it
+    /// names that directory.
+    #[test]
+    fn a_run_with_an_unread_leftover_restores_under_another_out_dir() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let a = leftover_run(dir.as_path(), &config, "a/target");
+        record_with_makefile(&a);
+        let noted = |run: &Run| {
+            let note = run
+                .environment
+                .out_dir
+                .parent()
+                .unwrap()
+                .join(".kache-leftovers");
+            std::fs::read_to_string(note).unwrap()
+        };
+        assert!(noted(&a).contains("\"origin\":\"own\""), "{}", noted(&a));
+        assert!(noted(&a).contains("\"files\":[\"build/Makefile\"]"));
+        assert!(noted(&a).contains(&format!("\"unit\":\"{LEFTOVER_UNIT}\"")));
+
+        let b = leftover_run(dir.as_path(), &config, "b/target");
+        let prediction = b.prediction().unwrap().expect("recorded declarations");
+        assert_eq!(prediction.embedded_roots, Some(Vec::new()));
+        assert_eq!(
+            prediction.leftover_roots,
+            ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]
+        );
+        assert!(!prediction.portable_out_dir && prediction.rewrites_text);
+        let meta = b
+            .store
+            .get(&b.action_key(&prediction).unwrap())
+            .unwrap()
+            .expect("the same key in another target directory");
+        assert_eq!(stored_manifest(&b, &meta).leftovers, ["out/build/Makefile"]);
+        b.restore(&meta).unwrap();
+        let out = &b.environment.out_dir;
+        assert_eq!(
+            std::fs::read_to_string(out.join("build/Makefile")).unwrap(),
+            makefile(out)
+        );
+        assert!(
+            noted(&b).contains("\"origin\":\"relocated\""),
+            "{}",
+            noted(&b)
+        );
+
+        // A kache that does not know leftovers computes another key.
+        let mut older = prediction.clone();
+        older.leftover_roots.clear();
+        assert_ne!(
+            b.action_key(&older).unwrap(),
+            b.action_key(&prediction).unwrap()
+        );
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    /// Once a later unit reads the leftover, the run is bound to its
+    /// `OUT_DIR` again: another target directory misses and runs the script.
+    /// A reader of the copy restored before that is stopped.
+    #[test]
+    fn a_leftover_something_reads_binds_the_run_to_its_out_dir() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let a = leftover_run(dir.as_path(), &config, "a/target");
+        record_with_makefile(&a);
+        let b = leftover_run(dir.as_path(), &config, "b/target");
+        let prediction = b.prediction().unwrap().expect("recorded declarations");
+        let unread = b.action_key(&prediction).unwrap();
+        assert_eq!(a.action_key(&prediction).unwrap(), unread);
+        b.restore(&b.store.get(&unread).unwrap().unwrap()).unwrap();
+
+        // A dependent's build script is handed the restored tree.
+        let error =
+            leftovers::observe(&config.cache_dir, [b.environment.out_dir.as_path()]).unwrap_err();
+        assert!(error.is::<leftovers::RelocatedLeftoverRead>());
+        // One that reads the script's own leftover goes on.
+        leftovers::observe(
+            &config.cache_dir,
+            [a.environment.out_dir.join("build/Makefile").as_path()],
+        )
+        .unwrap();
+
+        let (key_a, key_b) = (
+            a.action_key(&prediction).unwrap(),
+            b.action_key(&prediction).unwrap(),
+        );
+        assert_ne!(key_a, key_b, "each OUT_DIR has its own key");
+        for key in [&key_a, &key_b] {
+            assert_ne!(*key, unread);
+            assert!(b.store.get(key).unwrap().is_none(), "the script runs");
+        }
+        // The run recorded now restores where it was recorded, and only
+        // there. Its leftovers are the script's own, so their reader goes on.
+        std::fs::remove_dir_all(&b.environment.out_dir).unwrap();
+        std::fs::create_dir_all(&b.environment.out_dir).unwrap();
+        record_with_makefile(&b);
+        let prediction = b.prediction().unwrap().unwrap();
+        let bound = b
+            .store
+            .get(&b.action_key(&prediction).unwrap())
+            .unwrap()
+            .expect("the run restores under its own OUT_DIR");
+        b.restore(&bound).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(b.environment.out_dir.join("build/Makefile")).unwrap(),
+            makefile(&b.environment.out_dir)
+        );
+        leftovers::observe(&config.cache_dir, [b.environment.out_dir.as_path()]).unwrap();
+        assert!(
+            a.store
+                .get(&a.action_key(&prediction).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    #[test]
+    fn a_new_reader_does_not_change_an_in_progress_lookup() {
+        // The key folds Cargo's variables, which other tests change.
+        let _lock = crate::test_support::process_state_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let run = leftover_run(dir.path(), &config, "target");
+        let mut prediction = prediction_with(Some(Vec::new()), false);
+        prediction.leftover_roots = vec!["${KACHE_OUT_DIR}".to_string()];
+        leftovers::note(
+            &run.environment.out_dir,
+            LEFTOVER_UNIT,
+            "x",
+            leftovers::Origin::Own,
+            vec!["Makefile".into()],
+        )
+        .unwrap();
+        let snapshot = leftovers::readers(&config.cache_dir, LEFTOVER_UNIT);
+        let before = run.action_key_for(&prediction, snapshot).unwrap();
+
+        leftovers::observe(&config.cache_dir, [run.environment.out_dir.as_path()]).unwrap();
+        let current = leftovers::readers(&config.cache_dir, LEFTOVER_UNIT);
+        assert_eq!(current, leftovers::Readers::Seen);
+        assert_eq!(before, run.action_key_for(&prediction, snapshot).unwrap());
+        assert_ne!(before, run.action_key_for(&prediction, current).unwrap());
+    }
+
+    /// Where no reader could be noticed, a leftover binds from the start: an
+    /// `OUT_DIR` outside Cargo's layout has no mark, and a build image shares
+    /// runs with workers whose marks this one cannot see.
+    #[test]
+    fn a_leftover_binds_where_its_readers_cannot_be_watched() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let mut config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let mut prediction = prediction_with(Some(Vec::new()), false);
+        prediction.leftover_roots = vec!["${KACHE_OUT_DIR}".to_string()];
+        let keys = |config: &Config, unit: &str| {
+            ["a/target", "b/target"].map(|target| {
+                Run {
+                    store: Store::open(config).unwrap(),
+                    config: config.clone(),
+                    binary_hash: "aaaa".to_string(),
+                    environment: unit_environment(
+                        &dir.as_path().join(target),
+                        &dir.as_path().join("cargo"),
+                        unit,
+                    ),
+                    start: std::time::Instant::now(),
+                }
+                .action_key(&prediction)
+                .unwrap()
+            })
+        };
+        let [a, b] = keys(&config, LEFTOVER_UNIT);
+        assert_eq!(a, b, "a unit Cargo names shares its unread leftovers");
+        let [a, b] = keys(&config, "x-1");
+        assert_ne!(a, b, "no unit name, no mark");
+        // Another package's unit is not this run's.
+        let [a, b] = keys(&config, "y-0123456789abcdef");
+        assert_ne!(a, b);
+        config.build_script_image = Some("image".to_string());
+        let [a, b] = keys(&config, LEFTOVER_UNIT);
+        assert_ne!(a, b, "a shared image");
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    /// A run that leaves no leftover removes the note of one that did, and a
+    /// note that cannot be written fails the restore it belongs to.
+    #[test]
+    fn a_note_follows_the_run_that_filled_the_out_dir() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let a = leftover_run(dir.as_path(), &config, "a/target");
+        record_with_makefile(&a);
+        let note = |run: &Run| {
+            run.environment
+                .out_dir
+                .parent()
+                .unwrap()
+                .join(".kache-leftovers")
+        };
+        assert!(note(&a).is_file());
+
+        let b = leftover_run(dir.as_path(), &config, "b/target");
+        let prediction = b.prediction().unwrap().unwrap();
+        let meta = b
+            .store
+            .get(&b.action_key(&prediction).unwrap())
+            .unwrap()
+            .unwrap();
+        // The note's place is taken by a directory: it cannot be written.
+        std::fs::create_dir_all(note(&b).join("taken")).unwrap();
+        assert!(b.restore(&meta).is_err());
+        assert!(
+            directory_is_empty(&b.environment.out_dir),
+            "a restore without its note is undone"
+        );
+        std::fs::remove_dir_all(note(&b)).unwrap();
+        b.restore(&meta).unwrap();
+        assert!(note(&b).is_file());
+
+        // The next run in A leaves nothing behind.
+        std::fs::remove_file(a.environment.out_dir.join("build/Makefile")).unwrap();
+        std::fs::write(a.environment.manifest_dir.join("build.rs"), "fn main() { }").unwrap();
+        let after_the_run = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        a.record(b"cargo:rerun-if-changed=build.rs\n", b"", 9, after_the_run)
+            .unwrap();
+        assert!(!note(&a).exists());
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
     }
 
     #[test]
@@ -7204,7 +8848,6 @@ mod tests {
     /// The state two overlapping installs left behind in kunobi-ninja/kache#1808:
     /// the launcher preserved as the script. kache must not run it, from the
     /// compiled binary's path or from Cargo's `build-script-build` hardlink.
-    #[cfg(unix)]
     #[test]
     fn find_real_never_returns_a_launcher_preserved_as_the_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -7227,7 +8870,6 @@ mod tests {
 
     /// A launcher Cargo started through a preserved script's name, even one
     /// whose bytes are not this kache's launcher, names no script to run.
-    #[cfg(unix)]
     #[test]
     fn find_real_refuses_a_path_that_is_itself_a_preserved_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -7240,7 +8882,6 @@ mod tests {
 
     /// The second of two installs for one build script finds the launcher
     /// and keeps the script the first one preserved.
-    #[cfg(unix)]
     #[test]
     fn installing_the_launcher_twice_keeps_the_preserved_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -7268,7 +8909,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn is_launcher_compares_length_and_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -7294,7 +8934,6 @@ mod tests {
         assert!(!is_launcher(&dir.path().join("missing")));
     }
 
-    #[cfg(unix)]
     #[test]
     fn launcher_compilation_recognition_uses_the_invocation_before_outputs_exist() {
         let dir = tempfile::tempdir().unwrap();
@@ -7324,6 +8963,9 @@ mod tests {
         let script = parse("build_script_build", "bin", &unit, &env);
         assert!(!unit.exists());
         assert!(is_launcher_compilation(&script));
+        let mut metadata = script.clone();
+        metadata.emit = vec!["metadata".into()];
+        assert_eq!(is_launcher_compilation(&metadata), cfg!(unix));
         assert!(!is_launcher_compilation(&parse("app", "bin", &unit, &env)));
         assert!(!is_launcher_compilation(&parse(
             "build_script_build",
@@ -7408,7 +9050,6 @@ mod tests {
         probe(false);
     }
 
-    #[cfg(unix)]
     #[test]
     fn install_leaves_the_script_untouched_when_the_lock_cannot_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -7526,7 +9167,6 @@ mod tests {
     /// Two wrappers that restored the same build script install its launcher
     /// at the same moment, as in kunobi-ninja/kache#1808. Whichever goes
     /// second, the script stays preserved.
-    #[cfg(unix)]
     #[test]
     fn overlapping_installs_keep_the_preserved_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -8063,6 +9703,59 @@ mod tests {
         assert_eq!(host_store.entry_count().unwrap(), entries);
         assert_eq!(entry_metas(&host), metas);
         assert_eq!(event_results(&job), ["local_hit+readonly"]);
+    }
+
+    /// The job recorded the script under other declarations than the host,
+    /// whose tree then matched the job's again: the host's run is found under
+    /// the host's declarations although the job has declarations of its own.
+    #[cfg(unix)]
+    #[test]
+    fn build_script_readonly_store_restores_under_its_own_declarations() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let mut env = EnvRestore::new();
+        let fixture = script_fixture();
+        let root = fixture.dir.path();
+        kache_fs::testutil::write_executable(
+            &fixture.script,
+            "#!/bin/sh\nset -e\nprintf x >> \"$1\"\nmode=$(cat \"$CARGO_MANIFEST_DIR/mode\")\nprintf \"$mode\" > \"$OUT_DIR/marker\"\necho cargo:rerun-if-changed=mode\nif [ \"$mode\" = a ]; then echo cargo:rerun-if-changed=optional; fi\n",
+        );
+        let set = |name: &str, contents: &str, at: i64| {
+            let path = fixture.package.join(name);
+            std::fs::write(&path, contents).unwrap();
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(at, 0)).unwrap();
+        };
+        let (host, job) = (root.join("host"), root.join("job"));
+        let (host_config, job_config) = (root.join("host.toml"), root.join("job.toml"));
+        write_reader_config(&host_config, &host, None);
+        write_reader_config(&job_config, &job, Some(&host));
+        let out = root.join("out");
+        let mut build = |config: &Path| {
+            prepare_out(&out);
+            let code = run_reader(
+                &mut env,
+                config,
+                &out,
+                &fixture.package,
+                &fixture.script,
+                &fixture.sentinel,
+            );
+            assert_eq!(code, 0, "job {:?}", event_results(&job));
+            (
+                std::fs::read_to_string(out.join("marker")).unwrap(),
+                std::fs::read_to_string(&fixture.sentinel).unwrap(),
+            )
+        };
+        set("mode", "a", 1_000_000_000);
+        set("optional", "o", 1_000_000_000);
+        assert_eq!(build(&job_config), ("a".into(), "x".into()));
+        set("mode", "b", 1_000_000_100);
+        assert_eq!(build(&host_config), ("b".into(), "xx".into()));
+        assert_eq!(
+            build(&job_config),
+            ("b".into(), "xx".into()),
+            "the job restores the host's run"
+        );
+        assert_eq!(event_results(&job), ["miss", "local_hit+readonly"]);
     }
 
     /// No read-only store is configured. A miss still records into the local

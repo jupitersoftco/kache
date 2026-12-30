@@ -28,7 +28,7 @@ These hit in every build directory, including all of them under `--jobs N`, and 
 
 The mutated crate rebuilds, together with every crate downstream of it and their test binaries. A dependent's key includes the content hash of each `--extern` artifact, so a changed rlib changes every key above it.
 
-For the unit that misses on every mutant, Kache keeps rustc's incremental compilation instead of caching. Adaptive incremental mode notices a Cargo unit that is built and then misses in the same target with only its sources or dependencies changed (a source edit may also move the `env!` values and build-script inputs that follow it), and gives it a private incremental directory while you keep building it. That covers workspace crates and path dependencies whether or not the command selects them, including the local crates downstream of the mutated one. Kache skips the cache for up to eight builds of such a unit. After the eighth, or after 15 minutes without a build of it, Kache checks the cache first, and a miss still compiles incrementally.
+For the unit that misses on every mutant, Kache keeps rustc's incremental compilation instead of caching. Adaptive incremental mode notices a Cargo unit that is built and then misses in the same target with its sources or dependencies changed, even if a build script watches the same files, and gives it a private incremental directory while you keep building it. That covers workspace crates and path dependencies whether or not the command selects them, including the local crates downstream of the mutated one. Kache can skip the artifact cache for up to eight builds of such a unit. It checks the cache sooner if an edit returns its sources to their last recorded cached contents. After the eighth build or 15 minutes without a build of the unit, Kache checks the cache again. A miss can still compile incrementally.
 
 To skip the learning step for every crate Cargo builds incrementally, normally your workspace crates, set `KACHE_PRESERVE_INCREMENTAL=1` or `[cache] preserve_incremental = true`. Those units then bypass the artifact cache and keep their own incremental directory, while dependencies still restore from Kache. Unchanged workspace crates compile once in every new build directory instead of restoring, so compare both modes on your project. `KACHE_INCREMENTAL_CRATES` limits the same treatment to the crates you list:
 
@@ -46,15 +46,47 @@ With rustc 1.98 or later, Kache can start an edited crate from another checkout'
 finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
 dependencies and build scripts keep their existing compilation paths.
+`cargo clippy` units seed the same way, from a checkout linted by the same
+Clippy version with the same configuration file, lint arguments and package
+manifest. Other `RUSTC_WORKSPACE_WRAPPER` drivers do not import a seed.
 
-Kache looks for compatible donors among eight recently built target directories
-in the local cache index. Each receiver keeps its own compiler state and lock.
+Kache searches up to 128 recently built target directories, newest first.
+It checks up to 256 units per directory and 2,048 units in total. A donor unit
+qualifies only when the key it published for its last successful compile
+matches the receiver's. Each receiver keeps its own compiler state and lock.
 The import clones files with copy-on-write where the filesystem supports it
 and uses independent copies otherwise. No imported file shares an inode with
 the donor, including ThinLTO bitcode that rustc can rewrite in place.
 A busy donor, incompatible flags, unsupported arguments or unfinished
 state leaves the receiver compiling without an imported seed. Each candidate
-import is limited to 1 GiB, 65,536 entries and 256 donor units.
+import is limited to `cache.incremental_seed_max_size` (1 GiB by default),
+65,536 entries and 256 donor units.
+
+A donor checkout is found by its recorded path, which misses a checkout in
+another container or mount namespace that builds at the same path, and one
+that has been deleted. So after a successful seeded compile Kache also keeps
+the newest finalized session under the cache directory, in
+`incremental-seeds/`. A receiver whose donor checkouts hold no compatible
+session looks its key up there, with the same checks. Kache keeps a session
+there only when it holds at least 32 MiB, replaces a crate's session at most
+every 6 hours, and keeps at most 128 sessions in 8 GiB, dropping the least
+recently kept first. That limit is separate from `cache.local_max_size`, and
+`kache stats` shows it as its own row. Keeping a session copies it before the
+compile's wrapper exits, unless the filesystem can clone files. A session
+outside the size limits is measured and skipped, never copied. A session an
+import is copying is never replaced or removed. `kache explain --all` names
+that directory as the donor. `kache clean --cache` removes it too, except a
+session a running compile is using, and says how much it holds before it asks.
+Other cleanups, such as `--stale` or `--crate`, leave it alone.
+Kache stores a digest with each session it keeps there and checks every copy
+against it, which takes about 0.3 s for 1 GiB. A session damaged there is
+removed instead of imported, and one kept by an older Kache is replaced after
+the next successful compile. A session imported directly from another checkout
+has no digest and is not checked. If rustc crashes over imported state, or
+cannot archive or link its objects in the first build, Kache also drops the
+session it came from.
+`seed_incremental = false` turns off seeding, but sessions already kept stay
+until `kache clean --cache`.
 
 For recognized rustc layouts, the import keeps the newest finalized session
 per crate, using the timestamp in its name. Tied timestamps and unfamiliar
@@ -92,6 +124,12 @@ working directory; a debugger started elsewhere may need a source mapping.
 Relative source operands keep relative `file!()` values.
 Absolute source operands retain native path behavior and do not import a seed.
 
+Coverage-instrumented builds, trybuild test crates and builds with
+`KACHE_RUSTC_PATH_NORMALIZE=0` keep their real working directory, because
+coverage reports and trybuild snapshots name real paths. Kache adds no cwd
+remap to them, so they do not import a seed. One that passes its own
+`-Zremap-cwd-prefix` can still import one.
+
 Kache probes compiler support before using the flag. On stable and beta it sets
 `RUSTC_BOOTSTRAP=1` only in the selected rustc child and adds
 `-Zallow-features=` so source feature attributes remain forbidden. Cargo and
@@ -112,13 +150,21 @@ override. Attempts that might be retried keep their metadata buffered.
 An edit to the primary source can select a compatible private graph before
 cache-key discovery. A previously cached variant may compile during that
 private run. The existing limit of eight builds or 15 minutes of inactivity
-still returns the unit to a cache check. These private outputs are never stored
-or uploaded as ordinary artifact-cache entries.
+still returns the unit to a cache check. Worktree-remapped builds and later
+edits keep their outputs private. A target-local `cargo check` can store metadata
+when Kache discovers the key during the initial incremental compile.
 
-Use the same relative package layout in both checkouts. Target paths outside
-the compiler's working directory can prevent compatibility. Older compilers
-retain target-local incremental behavior. `KACHE_UNSTABLE=1` still enables
-experimental compiler probing independently of the automatic-seeding setting.
+Use the same relative package layout in both checkouts. A target or build
+directory is compared by the paths under it, so each checkout may use its own,
+inside the checkout (`target/b`) or outside it, such as one Cargo's
+`build.build-dir` places per workspace. A path under it that contains `..`,
+such as a `$OUT_DIR/../lib` search path, matches only when both checkouts use
+the same target directory inside the checkout. Other paths outside the compiler's working directory must be the same
+in both checkouts. Cargo can attach a lint to its short flag, as in
+`-Adead_code`; such a lint name is compared like any other flag. On older compilers Kache
+probes for remapping support and only looks for a donor if you set
+`KACHE_INCREMENTAL_SEED_FROM`. If the probe fails, compilation stays target-local.
+`KACHE_SEED_INCREMENTAL=0` disables both probing and imports on all versions.
 
 ## What to expect
 

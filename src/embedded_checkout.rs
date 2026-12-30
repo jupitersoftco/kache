@@ -6,10 +6,13 @@
 //! `<CARGO_MANIFEST_DIR>/<folder>` at run time (kunobi-ninja/kache#1914).
 //! Neither the source nor the dep-info shows that read, and the key normalizes
 //! the workspace path, so another checkout of the same sources gets the same
-//! key. Such outputs are not stored.
+//! key. Such outputs are stored only under a key bound to their checkout.
 //!
 //! The check looks for the checkout's paths as plain bytes. A path the macro
 //! encodes, compresses or writes relative to something else is not found.
+//! A short checkout path can also match inside an unrelated path, such as
+//! `/src` inside `crates/a/src/lib.rs`; binding the key costs such a unit
+//! only its sharing with other checkouts.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,32 +24,106 @@ use crate::compiler::{ArtifactKind, ArtifactSet};
 const CHUNK: usize = 1 << 20;
 /// Bytes past a match the target-directory check may read.
 const PATH_TAIL: usize = 512;
-
-/// Why this compile's outputs must not be stored, if they name its checkout.
+/// How much of a path [`outputs_name_path`] looks for. Optimized code can
+/// compare a string with a constant in vector-sized pieces. The output then
+/// holds the first 16 bytes together, but not the whole constant.
+const CONSTANT_PIECE: usize = 16;
+/// Whether this compile's outputs name its checkout.
+///
+/// `Ok(Some(checkout))` when one does: the entry may only be stored under a
+/// key bound to that checkout, which a build in another checkout
+/// never looks up. `Err` with the reason when an output cannot be read, and
+/// the entry is not stored.
 ///
 /// Any unit can run a proc macro: one its own dependency re-exports loads
 /// through the library search path, not an `--extern` on its command line.
-/// A key bound to this checkout may store: one that holds the manifest dir
-/// by value (the unit's own source reads `CARGO_MANIFEST_DIR`, #167), or one
-/// for a compile without path remapping, which folds the local paths.
-pub(crate) fn embedded_checkout_reason(
+/// A key already bound to this checkout needs no scan: one that holds the
+/// manifest dir by value (the unit's own source reads `CARGO_MANIFEST_DIR`,
+/// #167), or one for a compile without path remapping, which folds the
+/// local paths.
+pub(crate) fn embedded_checkout(
     args: &RustcArgs,
     artifacts: &ArtifactSet,
     key_binds_manifest_dir: bool,
-) -> Option<String> {
-    if key_binds_manifest_dir || args.skip_path_remap() {
-        return None;
+) -> Result<Option<Vec<u8>>, String> {
+    if key_binds_manifest_dir {
+        return Ok(None);
     }
-    let manifest_dir = args.invocation_env().var_os("CARGO_MANIFEST_DIR")?;
-    let checkout = checkout_spellings(Path::new(&manifest_dir), args.path_normalization_root());
+    let Some(checkout) = Checkout::for_args(args) else {
+        return Ok(None);
+    };
     let target = args
         .target_dir()
-        .map(|dir| spellings(&dir))
+        .map(|dir| searched(&spellings(&dir)))
         .unwrap_or_default();
+    let Some(named_by) = first_output_naming(artifacts, &searched(&checkout.spellings), &target)
+        .map_err(|error| format!("{error} to check for this checkout's directory"))?
+    else {
+        return Ok(None);
+    };
+    tracing::debug!(
+        "`{named_by}` names this checkout's directory; storing it for this checkout only"
+    );
+    Ok(Some(checkout.identity))
+}
+
+/// Whether an output may name one of `paths`, wherever it is: unlike a
+/// checkout path, one below the target directory counts too. `Err` with the
+/// reason when an output cannot be read, and the entry is not stored.
+///
+/// Code that only compares, measures or hashes a path may leave no trace of
+/// it. [`RustcArgs::may_pack_strings`] names the compiles this cannot check.
+pub(crate) fn outputs_name_path(
+    artifacts: &ArtifactSet,
+    paths: &[PathBuf],
+) -> Result<bool, String> {
+    let needles: Vec<Vec<u8>> = paths
+        .iter()
+        .flat_map(|path| searched(&spellings(path)))
+        .map(|mut spelling| {
+            spelling.truncate(CONSTANT_PIECE);
+            spelling
+        })
+        .collect();
+    let named_by = first_output_naming(artifacts, &needles, &[])
+        .map_err(|error| format!("{error} to check for a path a macro read"))?;
+    if let Some(name) = named_by {
+        tracing::debug!("`{name}` names a path a macro read; storing it for that path only");
+    }
+    Ok(named_by.is_some())
+}
+
+/// Whether an output names one of `paths` in full. For paths in the target
+/// directory of an integration test, where the linker records other paths
+/// that only start alike, so a first piece as in [`outputs_name_path`] would
+/// match every test. A value derived from a path, such as its parent, its
+/// length or a hash, is not found.
+pub(crate) fn outputs_name_full_path(
+    artifacts: &ArtifactSet,
+    paths: &[PathBuf],
+) -> Result<bool, String> {
+    let needles: Vec<Vec<u8>> = paths
+        .iter()
+        .flat_map(|path| searched(&spellings(path)))
+        .collect();
+    let named_by = first_output_naming(artifacts, &needles, &[])
+        .map_err(|error| format!("{error} to check for a path a macro read"))?;
+    if let Some(name) = named_by {
+        tracing::debug!("`{name}` names a path a macro read; storing it for that path only");
+    }
+    Ok(named_by.is_some())
+}
+
+/// The first output a program runs or links that names one of `needles`
+/// outside `target`. Dep-info is rewritten on restore, and debug info and
+/// linker side files (`.pdb`, `.exp`) record the build's own paths without the
+/// program reading them.
+fn first_output_naming<'a>(
+    artifacts: &'a ArtifactSet,
+    needles: &[Vec<u8>],
+    target: &[Vec<u8>],
+) -> Result<Option<&'a str>, String> {
     for artifact in artifacts.outputs() {
-        // Only what a program runs or links: dep-info is rewritten on
-        // restore, and debug info and linker side files (`.pdb`, `.exp`)
-        // record the build's own paths without the program reading them.
         if !matches!(
             artifact.kind,
             ArtifactKind::Library
@@ -57,34 +134,109 @@ pub(crate) fn embedded_checkout_reason(
                 | ArtifactKind::WasmModule
                 // A Unix executable has no extension.
                 | ArtifactKind::Other("extensionless")
-        ) {
+        ) && !crate::cache_key::is_native_archive_path(&artifact.path)
+        {
             continue;
         }
-        match file_names_checkout(&artifact.path, &checkout, &target) {
+        match file_names_checkout(&artifact.path, needles, target) {
             Ok(false) => {}
-            Ok(true) => {
-                return Some(format!(
-                    "`{}` names this checkout's directory, which a proc macro can embed \
-                     without the key seeing it",
-                    artifact.store_name
-                ));
-            }
+            Ok(true) => return Ok(Some(&artifact.store_name)),
             Err(error) => {
-                return Some(format!(
-                    "`{}` could not be read to check for this checkout's directory: {error}",
+                return Err(format!(
+                    "`{}` could not be read ({error})",
                     artifact.store_name
                 ));
             }
         }
     }
-    None
+    Ok(None)
+}
+
+/// Why a managed incremental compile's metadata may not be stored: it names
+/// this unit's build directory, or could not be read to check.
+///
+/// Reject unrecognized output sets before publishing a check result.
+/// A bare path may be embedded next to another literal without a separator.
+pub(crate) fn incremental_output_names_build_dir(
+    args: &RustcArgs,
+    artifacts: &ArtifactSet,
+) -> Option<String> {
+    let Some(target) = args.target_dir() else {
+        return Some("unknown incremental build directory".into());
+    };
+    let build_dir = searched(&spellings(&target));
+    let mut checked = false;
+    for artifact in artifacts.outputs() {
+        match artifact.kind {
+            ArtifactKind::DepInfo => continue,
+            ArtifactKind::Metadata => checked = true,
+            _ => {
+                return Some(format!(
+                    "unexpected output `{}` from incremental check",
+                    artifact.store_name
+                ));
+            }
+        }
+        match file_names_checkout(&artifact.path, &build_dir, &[]) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Some(format!(
+                    "its incremental metadata `{}` names the build directory",
+                    artifact.store_name
+                ));
+            }
+            Err(error) => {
+                return Some(format!(
+                    "`{}` could not be read to check for the build directory: {error}",
+                    artifact.store_name
+                ));
+            }
+        }
+    }
+    (!checked).then(|| "missing incremental metadata".into())
+}
+
+/// Use the same snapshot of the checkout's paths for scanning and keying.
+pub(crate) struct Checkout {
+    pub(crate) identity: Vec<u8>,
+    spellings: Vec<Vec<u8>>,
+}
+
+impl Checkout {
+    pub(crate) fn for_args(args: &RustcArgs) -> Option<Self> {
+        if args.skip_path_remap() {
+            return None;
+        }
+        let manifest = args.invocation_env().var_os("CARGO_MANIFEST_DIR")?;
+        let root = args.path_normalization_root();
+        let spellings = checkout_spellings(Path::new(&manifest), root);
+        // Keep the manifest and root distinct even when their normalized
+        // spellings overlap. A retargeted symlink changes the canonical form.
+        let mut identity = manifest.as_encoded_bytes().to_vec();
+        identity.push(0);
+        if let Some(root) = root {
+            identity.extend_from_slice(root.as_os_str().as_encoded_bytes());
+        }
+        for spelling in &spellings {
+            identity.push(0);
+            identity.extend_from_slice(spelling);
+        }
+        Some(Self {
+            identity,
+            spellings,
+        })
+    }
 }
 
 /// The spellings of the manifest dir and, when it differs, the workspace
 /// root, which a member's proc macro can embed without its manifest dir.
 fn checkout_spellings(manifest_dir: &Path, workspace_root: Option<&Path>) -> Vec<Vec<u8>> {
     let mut checkout = spellings(manifest_dir);
-    for spelling in workspace_root.map(spellings).unwrap_or_default() {
+    for spelling in workspace_root
+        .filter(|root| root.as_os_str() != manifest_dir.as_os_str())
+        .map(spellings)
+        .unwrap_or_default()
+    {
         if !checkout.contains(&spelling) {
             checkout.push(spelling);
         }
@@ -141,6 +293,21 @@ fn spellings(path: &Path) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// `spellings`, and each with its `\` doubled, as JSON text writes it. Apart
+/// from [`spellings`], which also identify a checkout in stored keys.
+fn searched(spellings: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let doubled = spellings
+        .iter()
+        .filter(|spelling| spelling.contains(&b'\\'))
+        .map(|spelling| {
+            spelling
+                .split(|byte| *byte == b'\\')
+                .collect::<Vec<_>>()
+                .join(&br"\\"[..])
+        });
+    spellings.iter().cloned().chain(doubled).collect()
 }
 
 /// Whether the file at `path` names the checkout, read in chunks.
@@ -247,6 +414,12 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_literals_after_a_remap_root_are_checkout_bound() {
+        assert!(found(b"/kache/workspace/build/assets", &[b"/build"], &[]));
+        assert!(found(b"/kache/profile/src/lib.rs", &[b"/src"], &[]));
+    }
+
+    #[test]
     fn a_checkout_path_outside_the_target_dir_is_found() {
         let checkout: &[&[u8]] = &[b"/work/a"];
         let target: &[&[u8]] = &[b"/work/a/target"];
@@ -340,6 +513,19 @@ mod tests {
         assert!(forms.contains(&canonical.as_bytes().to_vec()), "{forms:?}");
     }
 
+    #[test]
+    fn a_path_in_json_text_is_searched_with_doubled_separators() {
+        let forms = searched(&[br"C:\work\a".to_vec(), b"C:/work/a".to_vec()]);
+        assert_eq!(
+            forms,
+            [&br"C:\work\a"[..], b"C:/work/a", br"C:\\work\\a"].map(<[u8]>::to_vec)
+        );
+        let target = searched(&[br"C:\work\a\target".to_vec()]);
+        let named = |text: &[u8]| names_checkout(text, &forms, &target, true, 0);
+        assert!(named(br#"{"dir":"C:\\work\\a\\assets"}"#));
+        assert!(!named(br#"{"dir":"C:\\work\\a\\target\\debug\\x.o"}"#));
+    }
+
     fn artifact(path: &Path, kind: ArtifactKind) -> crate::compiler::Artifact {
         crate::compiler::Artifact {
             path: path.to_path_buf(),
@@ -350,7 +536,72 @@ mod tests {
     }
 
     #[test]
-    fn outputs_naming_the_checkout_are_not_stored() {
+    fn outputs_naming_a_path_or_its_first_piece_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from("/work/checkout-one/target/debug/build/a/out");
+        let write = |name: &str, bytes: &[u8]| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, bytes).unwrap();
+            file
+        };
+        let set = |file: &Path, kind| ArtifactSet::new(vec![artifact(file, kind)]);
+        let named = |bytes: &[u8]| {
+            let file = write("liba.rlib", bytes);
+            outputs_name_path(
+                &set(&file, ArtifactKind::Library),
+                std::slice::from_ref(&path),
+            )
+        };
+        assert_eq!(
+            named(b"x\0/work/checkout-one/target/debug/build/a/out\0"),
+            Ok(true)
+        );
+        assert_eq!(named(b"x\0/work/checkout-o\xff\0"), Ok(true), "split");
+        assert_eq!(named(b"x\0/work/checkout-\xff\0"), Ok(false));
+        assert_eq!(named(b"x\0/kache/profile/build/a/out\0"), Ok(false));
+
+        let depinfo = write("a.d", b"/work/checkout-one/target/debug/build/a/out");
+        assert_eq!(
+            outputs_name_path(
+                &set(&depinfo, ArtifactKind::DepInfo),
+                std::slice::from_ref(&path)
+            ),
+            Ok(false)
+        );
+        let gone = set(&dir.path().join("gone.rlib"), ArtifactKind::Library);
+        let reason = outputs_name_path(&gone, std::slice::from_ref(&path)).unwrap_err();
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert_eq!(outputs_name_path(&gone, &[]), Ok(false), "nothing to find");
+    }
+
+    #[test]
+    fn a_test_path_counts_only_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("named");
+        let tool = [PathBuf::from("/work/checkout-one/target/debug/tool")];
+        let named = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            let set = ArtifactSet::new(vec![artifact(&file, ArtifactKind::Other("extensionless"))]);
+            outputs_name_full_path(&set, &tool)
+        };
+        assert_eq!(
+            named(b"x\0/work/checkout-one/target/debug/tool\0"),
+            Ok(true)
+        );
+        assert_eq!(
+            named(b"x\0/work/checkout-one/target/debug/deps/named.o\0"),
+            Ok(false)
+        );
+        let gone = ArtifactSet::new(vec![artifact(
+            &dir.path().join("gone.rlib"),
+            ArtifactKind::Library,
+        )]);
+        let reason = outputs_name_full_path(&gone, &tool).unwrap_err();
+        assert!(reason.contains("could not be read"), "{reason}");
+    }
+
+    #[test]
+    fn outputs_naming_the_checkout_are_bound_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().canonicalize().unwrap().join("a");
         std::fs::create_dir_all(checkout.join("src")).unwrap();
@@ -388,7 +639,7 @@ mod tests {
             artifact(&pdb, ArtifactKind::DebugBundle),
             artifact(&pdb, ArtifactKind::Other("exp")),
         ]);
-        assert_eq!(embedded_checkout_reason(&args, &clean_set, false), None);
+        assert_eq!(embedded_checkout(&args, &clean_set, false), Ok(None));
 
         let named_set = ArtifactSet::new(vec![
             artifact(&clean, ArtifactKind::Library),
@@ -400,24 +651,195 @@ mod tests {
             &named_exe,
             ArtifactKind::Other("extensionless"),
         )]);
-        let reason = embedded_checkout_reason(&args, &exe_set, false).unwrap();
-        assert!(reason.contains("`named`"), "{reason}");
-        let reason = embedded_checkout_reason(&args, &named_set, false).unwrap();
-        assert!(reason.contains("libnamed.rlib"), "{reason}");
-        assert_eq!(embedded_checkout_reason(&args, &named_set, true), None);
+        let identity = Checkout::for_args(&args).unwrap().identity;
+        assert_eq!(
+            embedded_checkout(&args, &exe_set, false),
+            Ok(Some(identity.clone()))
+        );
+        assert_eq!(
+            embedded_checkout(&args, &named_set, false),
+            Ok(Some(identity))
+        );
+        assert_eq!(embedded_checkout(&args, &named_set, true), Ok(None));
         let mut unremapped = args.clone();
         unremapped.path_normalize_disabled = true;
-        assert_eq!(
-            embedded_checkout_reason(&unremapped, &named_set, false),
-            None
-        );
+        assert_eq!(embedded_checkout(&unremapped, &named_set, false), Ok(None));
+        assert!(Checkout::for_args(&unremapped).is_none());
 
         let missing = ArtifactSet::new(vec![artifact(
             &dir.path().join("gone.rlib"),
             ArtifactKind::Library,
         )]);
-        let reason = embedded_checkout_reason(&args, &missing, false).unwrap();
+        let reason = embedded_checkout(&args, &missing, false).unwrap_err();
         assert!(reason.contains("could not be read"), "{reason}");
+        assert!(reason.contains("gone.rlib"), "{reason}");
+    }
+
+    #[test]
+    fn incremental_metadata_naming_the_build_dir_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        let deps = build.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let invocation = kache_config::invocation::InvocationEnv::from_parts(
+            [("CARGO_PRIMARY_PACKAGE", "1")],
+            Some(dir.path().join("checkout")),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec!["rustc".into(), "src/lib.rs".into()];
+            argv.extend(extra.iter().map(|arg| arg.to_string()));
+            RustcArgs::parse_for(&argv, &invocation).unwrap()
+        };
+        let args = parse(&["--out-dir", deps.to_str().unwrap()]);
+        assert_eq!(args.target_dir().as_deref(), Some(build.as_path()));
+        let generated = build.join("debug/build/a-1/out/generated.rs");
+        let generated = generated.to_str().unwrap();
+        let write = |name: &str, path: &str| {
+            let file = deps.join(name);
+            std::fs::write(&file, [b"rust\0".as_slice(), path.as_bytes()].concat()).unwrap();
+            file
+        };
+        let named = write("liba.rmeta", generated);
+        let slashed = write("libb.rmeta", &generated.replace('\\', "/"));
+        let clean = write(
+            "libc.rmeta",
+            "/kache/target/debug/build/a-1/out/generated.rs",
+        );
+        let rlib = write("liba.rlib", generated);
+        let check = |artifacts: Vec<crate::compiler::Artifact>| {
+            incremental_output_names_build_dir(&args, &ArtifactSet::new(artifacts))
+        };
+
+        assert!(
+            check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(&rlib, ArtifactKind::Library)
+            ])
+            .unwrap()
+            .contains("unexpected output")
+        );
+        assert_eq!(
+            check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(&named, ArtifactKind::DepInfo)
+            ]),
+            None
+        );
+        assert!(
+            check(Vec::new())
+                .unwrap()
+                .contains("missing incremental metadata")
+        );
+        let bare = write("bare.rmeta", build.to_str().unwrap());
+        for file in [&named, &slashed, &bare] {
+            let reason = check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(file, ArtifactKind::Metadata),
+            ])
+            .expect("metadata naming the build directory");
+            assert!(reason.contains("names the build directory"), "{reason}");
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(reason.contains(name), "{reason}");
+        }
+        let reason = check(vec![artifact(
+            &deps.join("gone.rmeta"),
+            ArtifactKind::Metadata,
+        )])
+        .expect("an unreadable output");
+        assert!(reason.contains("could not be read"), "{reason}");
+
+        let loose = parse(&[]);
+        assert!(
+            incremental_output_names_build_dir(
+                &loose,
+                &ArtifactSet::new(vec![artifact(&named, ArtifactKind::Metadata)])
+            )
+            .unwrap()
+            .contains("unknown incremental build directory")
+        );
+    }
+
+    #[test]
+    fn another_checkout_has_another_identity() {
+        let identity = |manifest_dir: &str, cwd: &str| {
+            let invocation = kache_config::invocation::InvocationEnv::from_parts(
+                [("CARGO_MANIFEST_DIR", std::ffi::OsStr::new(manifest_dir))],
+                Some(PathBuf::from(cwd)),
+                None,
+                PathBuf::from(cwd),
+            );
+            let args = RustcArgs::parse_for(
+                &["rustc".into(), "src/lib.rs".into(), "--crate-name=a".into()],
+                &invocation,
+            )
+            .unwrap();
+            Checkout::for_args(&args).map(|checkout| checkout.identity)
+        };
+        let here = identity("/w/one/a", "/w/one");
+        assert!(here.is_some());
+        assert_eq!(here, identity("/w/one/a", "/w/one"));
+        assert_ne!(here, identity("/w/two/a", "/w/two"));
+        assert_ne!(here, identity("/w/one/a", "/w/two"));
+        // The separator keeps a moved boundary from spelling the same bytes.
+        assert_ne!(identity("/w/a", "/x/y"), identity("/w/a/x", "/y"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_a_checkout_symlink_changes_the_bound_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let alias = dir.path().join("current");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let env = kache_config::InvocationEnv::from_parts(
+            [("CARGO_MANIFEST_DIR", alias.as_os_str())],
+            Some(alias.clone()),
+            None,
+            dir.path().into(),
+        );
+        let args = RustcArgs::parse_for(&["rustc".into(), "lib.rs".into()], &env).unwrap();
+        let before = Checkout::for_args(&args).unwrap().identity;
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(second, alias).unwrap();
+        assert_ne!(before, Checkout::for_args(&args).unwrap().identity);
+    }
+
+    #[test]
+    fn a_staticlib_naming_the_checkout_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().canonicalize().unwrap().join("a");
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        let invocation = kache_config::invocation::InvocationEnv::from_parts(
+            [("CARGO_MANIFEST_DIR", checkout.as_os_str())],
+            Some(checkout.clone()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let source = checkout.join("src/lib.rs");
+        let args = RustcArgs::parse_for(
+            &[
+                "rustc".into(),
+                source.to_str().unwrap().into(),
+                "--crate-type=staticlib".into(),
+            ],
+            &invocation,
+        )
+        .unwrap();
+        let mut bytes = b"!<arch>\n".to_vec();
+        bytes.extend_from_slice(checkout.join("assets").to_str().unwrap().as_bytes());
+        for name in ["libnamed.a", "named.lib", "libnamed.A", "named.LIB"] {
+            let archive = dir.path().join(name);
+            std::fs::write(&archive, &bytes).unwrap();
+            let kind = crate::compiler::classify_by_filename(name);
+            let set = ArtifactSet::new(vec![artifact(&archive, kind)]);
+            let found = embedded_checkout(&args, &set, false);
+            assert!(matches!(found, Ok(Some(_))), "{name}");
+        }
     }
 
     #[test]

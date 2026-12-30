@@ -19,7 +19,15 @@ use std::path::{Path, PathBuf};
 pub(crate) const KEY_ENV_VARS: &[&str] = &[
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_MANIFEST_DIR",
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
     "CARGO_PKG_NAME",
+    "CARGO_PKG_README",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_RUST_VERSION",
     "CARGO_PKG_VERSION",
     "CLIPPY_ARGS",
     "CLIPPY_CONF_DIR",
@@ -28,6 +36,7 @@ pub(crate) const KEY_ENV_VARS: &[&str] = &[
     "KACHE_VERIFY_INPUT_PREDICTIONS",
     "LIBRARY_PATH",
     "MACOSX_DEPLOYMENT_TARGET",
+    "NIX_LDFLAGS",
     "OUT_DIR",
     "RUSTC_BOOTSTRAP",
     "RUSTFLAGS",
@@ -40,12 +49,18 @@ pub(crate) const KEY_ENV_VARS: &[&str] = &[
 /// The one family the key reads by prefix: Cargo's `CARGO_CFG_*` variables.
 const CARGO_CFG_PREFIX: &str = "CARGO_CFG_";
 
+/// Set by Cargo only while it compiles an integration test or a benchmark.
+const TARGET_TMPDIR: &str = "CARGO_TARGET_TMPDIR";
+const BIN_EXE_PREFIX: &str = "CARGO_BIN_EXE_";
+
 /// A snapshot of the variables in [`KEY_ENV_VARS`], the `CARGO_CFG_*` family,
-/// and the working directory.
+/// the target paths Cargo gives an integration test, and the working
+/// directory.
 #[derive(Debug, Default)]
 pub(crate) struct KeyEnv {
     vars: Vec<(&'static str, OsString)>,
     cargo_cfgs: Vec<(OsString, OsString)>,
+    test_paths: Vec<(String, OsString)>,
     cwd: Option<PathBuf>,
     /// Set when a read named a variable missing from [`KEY_ENV_VARS`].
     undeclared_read: Cell<bool>,
@@ -82,8 +97,15 @@ impl KeyEnv {
                 env.vars.push((declared, value.into()));
             } else if name.to_string_lossy().starts_with(CARGO_CFG_PREFIX) {
                 env.cargo_cfgs.push((name, value.into()));
+            } else if let Some(name) = name
+                .to_str()
+                .filter(|name| *name == TARGET_TMPDIR || name.starts_with(BIN_EXE_PREFIX))
+            {
+                env.test_paths.push((name.to_owned(), value.into()));
             }
         }
+        env.test_paths.retain(|(_, value)| !value.is_empty());
+        env.test_paths.sort();
         env
     }
 
@@ -120,6 +142,22 @@ impl KeyEnv {
         self.cargo_cfgs.iter().cloned()
     }
 
+    /// `CARGO_TARGET_TMPDIR` and the `CARGO_BIN_EXE_*` variables, sorted, when
+    /// Cargo compiles an integration test or a benchmark. Empty for any other
+    /// unit: a Cargo that a test starts inherits `CARGO_BIN_EXE_*`, and its
+    /// dependencies must keep their keys.
+    pub(crate) fn test_paths(&self) -> &[(String, OsString)] {
+        if self
+            .test_paths
+            .iter()
+            .any(|(name, _)| name == TARGET_TMPDIR)
+        {
+            &self.test_paths
+        } else {
+            &[]
+        }
+    }
+
     /// The working directory, `None` when it could not be read.
     pub(crate) fn cwd(&self) -> Option<&Path> {
         self.cwd.as_deref()
@@ -150,7 +188,7 @@ mod tests {
                 ("OUT_DIR", "/t/out"),
                 ("PATH", "/usr/bin"),
                 ("CARGO_CFG_UNIX", ""),
-                ("CARGO_PKG_AUTHORS", "someone"),
+                ("CARGO_PRIMARY_PACKAGE", "1"),
             ],
             Some(PathBuf::from("/work")),
         );
@@ -161,8 +199,33 @@ mod tests {
             env.cargo_cfgs().collect::<Vec<_>>(),
             vec![(OsString::from("CARGO_CFG_UNIX"), OsString::new())]
         );
-        assert_eq!(env.vars.len(), 1, "PATH and CARGO_PKG_AUTHORS are dropped");
+        assert_eq!(
+            env.vars.len(),
+            1,
+            "PATH and CARGO_PRIMARY_PACKAGE are dropped"
+        );
         assert_eq!(env.cwd(), Some(Path::new("/work")));
+    }
+
+    #[test]
+    fn test_paths_need_the_variable_only_a_test_compile_has() {
+        let paths = |vars: &[(&str, &str)]| {
+            let env = KeyEnv::from_parts(vars.iter().copied(), None);
+            env.test_paths()
+                .iter()
+                .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let tool = ("CARGO_BIN_EXE_tool", "/t/debug/tool");
+        assert_eq!(
+            paths(&[("CARGO_TARGET_TMPDIR", "/t/tmp"), tool, ("CARGO", "/c")]),
+            [
+                "CARGO_BIN_EXE_tool=/t/debug/tool",
+                "CARGO_TARGET_TMPDIR=/t/tmp"
+            ]
+        );
+        assert!(paths(&[tool]).is_empty(), "inherited by a nested Cargo");
+        assert!(paths(&[tool, ("CARGO_TARGET_TMPDIR", "")]).is_empty());
     }
 
     #[test]

@@ -378,6 +378,20 @@ fn build_fields(file_config: &FileConfig, env: &EnvOverrides) -> Vec<FormField> 
             env_locked: !filesystem_remote && env.s3_profile,
         },
         FormField {
+            key: "s3_anonymous",
+            label: "Unsigned reads",
+            kind: FieldKind::Bool,
+            value: remote
+                .and_then(|r| r.anonymous)
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            env_var: "",
+            env_value: None,
+            default_hint: "false",
+            validation_error: None,
+            env_locked: false,
+        },
+        FormField {
             key: "s3_user_agent",
             label: "User-Agent",
             kind: FieldKind::Text,
@@ -480,11 +494,11 @@ fn build_sections() -> Vec<Section> {
         },
         Section {
             label: "Remote",
-            fields: 11..22,
+            fields: 11..23,
         },
         Section {
             label: "Advanced",
-            fields: 22..24,
+            fields: 23..25,
         },
     ]
 }
@@ -547,6 +561,7 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
     let is_configured = |key: &str| configured_value(key).is_some();
 
     let remote_type = value("remote_type").map(str::to_ascii_lowercase);
+    let anonymous = value("s3_anonymous") == Some("true");
     let has_s3_fields = [
         "s3_bucket",
         "s3_endpoint",
@@ -555,7 +570,8 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
         "s3_user_agent",
     ]
     .iter()
-    .any(|key| is_set(key));
+    .any(|key| is_set(key))
+        || anonymous;
     let has_filesystem_fields = ["fs_path", "fs_atomic_write_dir"]
         .iter()
         .any(|key| is_set(key));
@@ -565,6 +581,7 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
         "s3_endpoint",
         "s3_region",
         "s3_profile",
+        "s3_anonymous",
         "s3_user_agent",
         "fs_path",
         "fs_atomic_write_dir",
@@ -700,6 +717,14 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
         None => {}
     }
 
+    if anonymous && let Some(idx) = index("s3_anonymous") {
+        if effective_type != Some("s3") {
+            errors.push((idx, "Unsigned reads require S3 backend".to_string()));
+        } else if is_set("s3_profile") {
+            errors.push((idx, "Unsigned reads conflict with AWS Profile".to_string()));
+        }
+    }
+
     if effective_type != Some("oci") {
         for key in ["oci_repository", "oci_insecure"] {
             if is_configured(key)
@@ -804,6 +829,7 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
     let region = get("s3_region");
     let prefix = get("remote_prefix");
     let profile = get("s3_profile");
+    let anonymous = get_bool("s3_anonymous");
     let user_agent = get("s3_user_agent");
     let path = get("fs_path");
     let atomic_write_dir = get("fs_atomic_write_dir");
@@ -816,6 +842,7 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
         || region.is_some()
         || prefix.is_some()
         || profile.is_some()
+        || anonymous.is_some()
         || user_agent.is_some()
         || path.is_some()
         || atomic_write_dir.is_some();
@@ -825,6 +852,11 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
             repository: get("oci_repository"),
             insecure: get_bool("oci_insecure"),
             // Not a form field: carried over so saving never drops it.
+            pull_request_bucket: original
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.remote.as_ref())
+                .and_then(|remote| remote.pull_request_bucket.clone()),
             pull_request_prefix: original
                 .cache
                 .as_ref()
@@ -836,6 +868,7 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
             region,
             prefix,
             profile,
+            anonymous,
             user_agent,
             path,
             atomic_write_dir,
@@ -1490,13 +1523,13 @@ mod tests {
     fn test_build_fields_count() {
         let config = FileConfig::default();
         let fields = build_fields(&config, &empty_env());
-        assert_eq!(fields.len(), 24);
+        assert_eq!(fields.len(), 25);
 
         let sections = build_sections();
         assert_eq!(sections[0].fields, 0..3);
         assert_eq!(sections[1].fields, 3..11);
-        assert_eq!(sections[2].fields, 11..22);
-        assert_eq!(sections[3].fields, 22..24);
+        assert_eq!(sections[2].fields, 11..23);
+        assert_eq!(sections[3].fields, 23..25);
     }
 
     #[test]
@@ -1599,6 +1632,7 @@ mod tests {
     #[test]
     fn test_build_fields_preserves_values() {
         let config = FileConfig {
+            inherit: None,
             cc: None,
             paths: None,
             workspace: None,
@@ -2149,6 +2183,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 
+    /// The editor shows and saves the project file alone: `inherit` stays, and
+    /// no value from the user config is written into the project.
+    #[test]
+    fn editor_save_keeps_inherit_and_writes_only_project_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".kache.toml");
+        std::fs::write(
+            &path,
+            "inherit = true # keep\n\n[cache]\nlocal_max_size = \"10GiB\"\n",
+        )
+        .unwrap();
+
+        let mut state = load_editor_state(&path, &empty_env()).unwrap();
+        let salt = state
+            .fields
+            .iter()
+            .position(|field| field.key == "key_salt")
+            .unwrap();
+        state.fields[salt].value = "project".to_string();
+        do_save_to(&mut state, &path);
+
+        assert_eq!(state.status.as_deref(), Some("Saved!"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "inherit = true # keep\n\n[cache]\nlocal_max_size = \"10GiB\"\nkey_salt = \"project\"\n"
+        );
+    }
+
     #[test]
     fn editor_save_clears_visible_values_without_clearing_hidden_settings() {
         let source = include_str!("../tests/fixtures/config_editor_legacy.toml");
@@ -2192,13 +2254,14 @@ mod tests {
     }
 
     #[test]
-    fn saving_from_the_editor_keeps_the_pull_request_prefix() {
+    fn saving_from_the_editor_keeps_the_pull_request_bucket_and_prefix() {
         let original = FileConfig {
             cache: Some(CacheFileConfig {
                 remote: Some(RemoteFileConfig {
                     _type: Some("s3".to_string()),
                     bucket: Some("b".to_string()),
                     pull_request_prefix: Some("artifacts-pr".to_string()),
+                    pull_request_bucket: Some("build-cache-pr".to_string()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2209,11 +2272,16 @@ mod tests {
         let saved = fields_to_file_config(&fields, &original);
         let remote = saved.cache.unwrap().remote.unwrap();
         assert_eq!(remote.pull_request_prefix.as_deref(), Some("artifacts-pr"));
+        assert_eq!(
+            remote.pull_request_bucket.as_deref(),
+            Some("build-cache-pr")
+        );
     }
 
     #[test]
     fn test_fields_to_file_config_roundtrip() {
         let original = FileConfig {
+            inherit: None,
             cc: None,
             paths: Some(PathsFileConfig {
                 base_dirs: Some(vec!["/snap".to_string(), "/var/lib/flatpak".to_string()]),
@@ -2228,6 +2296,7 @@ mod tests {
                 bypass_crates: None,
                 local_only: None,
                 remote_readonly: None,
+                github_writes: None,
                 volumes: Some(
                     [("D:".to_string(), "D:/kache-store".to_string())]
                         .into_iter()
@@ -2257,11 +2326,18 @@ mod tests {
                 restore_max_size: None,
                 auto_recover_targets: None,
                 scheduler_memory_pressure: None,
+                scheduler_test_memory_pressure: None,
                 auto_clean_unused_units_days: None,
+                auto_clean_superseded_executables: None,
+                auto_clean_outdated_units: None,
+                local_max_share: None,
                 target_liveness: None,
                 seed_new_targets: None,
                 build_script_hermetic: None,
+                build_script_image: None,
                 build_script_omit_cargo_source_dir_mtime: None,
+                build_script_omit_checkout_mtime: None,
+                build_script_out_dir_max_size: None,
                 gc_evict_shared: Some(true),
                 count_held_in_max_size: None,
                 storage_layout_advice: None,
@@ -2290,6 +2366,7 @@ mod tests {
                 adaptive_incremental_profiles: Some(vec!["iteration".to_string()]),
                 seed_incremental: None,
                 incremental_seed_from: None,
+                incremental_seed_max_size: None,
                 unstable: Default::default(),
                 exclude: Some(vec![
                     "src/generated/**".to_string(),
@@ -2303,6 +2380,7 @@ mod tests {
                 s3_concurrency: Some(8),
                 prefetch_enabled: Some(false),
                 remote_key_listing: None,
+                prefetch_catalog_head: None,
                 remote_key_cache_refresh_secs: Some(900),
                 prefetch_max_keys: None,
                 prefetch_max_bytes: None,
@@ -2310,6 +2388,8 @@ mod tests {
                 min_store_compile_ms: Some(750),
                 gc_max_age_hours: Some(72),
                 scheduler: Some(false),
+                scheduler_wait_timeout_secs: None,
+                scheduler_recovery: None,
                 daemon_idle_timeout_secs: Some(600),
                 s3_pool_idle_secs: None,
                 remote_restore_timeout_secs: Some(180),
@@ -2325,10 +2405,12 @@ mod tests {
                     region: Some("eu-west-1".to_string()),
                     prefix: Some("my-project".to_string()),
                     profile: Some("build-account".to_string()),
+                    anonymous: Some(false),
                     user_agent: Some("custom-ua/1.0".to_string()),
                     path: None,
                     atomic_write_dir: None,
                     pull_request_prefix: None,
+                    pull_request_bucket: None,
                     repository: None,
                     insecure: None,
                 }),
@@ -2524,6 +2606,47 @@ mod tests {
         assert!(remote.endpoint.is_none());
         assert!(remote.region.is_none());
         assert!(remote.profile.is_none());
+    }
+
+    #[test]
+    fn unsigned_reads_persist_and_conflict_with_a_profile_or_another_backend() {
+        let config = FileConfig::default();
+        let mut fields = build_fields(&config, &empty_env());
+        let set = |fields: &mut [FormField], key: &str, value: &str| {
+            fields
+                .iter_mut()
+                .find(|field| field.key == key)
+                .unwrap()
+                .value = value.to_string();
+        };
+        let errors = |fields: &[FormField], key: &str| {
+            validate_cross_field(fields)
+                .into_iter()
+                .filter(|(idx, _)| fields[*idx].key == key)
+                .map(|(_, message)| message)
+                .collect::<Vec<_>>()
+        };
+        set(&mut fields, "s3_anonymous", "true");
+        let saved = fields_to_file_config(&fields, &config);
+        let remote = saved.cache.as_ref().unwrap().remote.as_ref().unwrap();
+        assert_eq!(remote.anonymous, Some(true));
+        assert_eq!(errors(&fields, "s3_bucket").len(), 1);
+        assert_eq!(errors(&fields, "remote_type").len(), 1);
+
+        set(&mut fields, "remote_type", "s3");
+        set(&mut fields, "s3_bucket", "public-cache");
+        assert!(validate_cross_field(&fields).is_empty());
+
+        set(&mut fields, "s3_profile", "team");
+        assert!(errors(&fields, "s3_anonymous")[0].contains("AWS Profile"));
+        set(&mut fields, "s3_anonymous", "false");
+        assert!(validate_cross_field(&fields).is_empty());
+
+        set(&mut fields, "s3_anonymous", "true");
+        for backend in ["filesystem", "oci"] {
+            set(&mut fields, "remote_type", backend);
+            assert!(errors(&fields, "s3_anonymous")[0].contains("S3 backend"));
+        }
     }
 
     #[test]

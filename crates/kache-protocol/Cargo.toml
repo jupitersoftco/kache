@@ -1,6 +1,6 @@
 [package]
 name = "kache-protocol"
-version = "2.1.1"
+version = "2.6.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Shared data types for Kache's local client and daemon protocol."
@@ -10,12 +10,12 @@ homepage = "https://kunobi.ninja/docs/kache"
 readme = "README.md"
 
 [features]
-test-support = ["chrono/now"]
+test-support = []
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
-kache-format = { version = "2.1.1", path = "../kache-format" }
-kache-core = { version = "2.1.1", path = "../kache-core", default-features = false }
+kache-format = { version = "2.6.1", path = "../kache-format" }
+kache-core = { version = "2.6.1", path = "../kache-core", default-features = false }
+jiff = { version = "0.2.46", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

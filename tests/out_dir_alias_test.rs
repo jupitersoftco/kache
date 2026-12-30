@@ -259,6 +259,10 @@ fn cargo(workspace: &Path, cache: &Path, args: &[&str], envs: &[(&str, &Path)]) 
         .current_dir(workspace)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", workspace.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", workspace.join("target"))
+        // The debug level the fixture gives build dependencies, whatever the user's
+        // Cargo profile sets, so a lib that a proc macro and a bin both link is one unit.
+        .env("CARGO_PROFILE_DEV_DEBUG", "true")
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TERM_COLOR", "never")
         .env("KACHE_BASE_DIR", workspace)
@@ -306,11 +310,9 @@ fn events(cache: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// The `*.kache-alias` markers in a tree's `deps`.
+/// The `*.kache-alias` markers beside the compiled artifacts.
 fn alias_markers(tree: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(tree.join("target/debug/deps"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
+    common::cargo_unit_outputs(&tree.join("target/debug"))
         .filter(|path| path.extension().is_some_and(|ext| ext == "kache-alias"))
         .collect()
 }
@@ -371,9 +373,7 @@ fn proc_macro_bytes_and_dependent_keys_match_across_stores() {
         let paths = printed_paths(&tree.join("target/debug/app"));
         assert_eq!(paths.len(), 1);
         assert!(paths[0].starts_with(&shared), "{paths:?}");
-        let dylib = std::fs::read_dir(tree.join("target/debug/deps"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
+        let dylib = common::cargo_unit_outputs(&tree.join("target/debug"))
             .find(|path| {
                 path.file_name()
                     .unwrap()

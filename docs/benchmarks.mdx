@@ -111,9 +111,13 @@ seed. Its recorded revision must match `--revision`; the bundled binary is used.
 | `warm_same_tree` | Snapshot populated by cold | Empty, original checkout |
 | `warm` | Same cold snapshot | Empty, different checkout at the same revision |
 | `pull` | Populated at commit A | Empty, original checkout moved to commit B |
+| `fresh_runner` | Cold snapshot without runtime files, new daemon | Empty, original checkout path checked out again, new home and Cargo home |
 
 hk and eza run the first three phases through all three tools. Other clone
-scenarios run cold and cross-checkout warm. The separate `pull` scenarios
+scenarios run cold and cross-checkout warm. `fresh_runner` runs only when
+`--fresh-runner` is passed, for Kache only; no CI workflow passes it yet. It
+models a new CI runner that restored only the Kache store, and reports
+build-script runs and mean time per hit next to the usual counts. The separate `pull` scenarios
 measure cold followed by the next-commit rebuild; they do not measure an
 incremental build with existing artifacts.
 
@@ -187,6 +191,7 @@ optional status; this workflow does not change branch protection.
 just bench                 # list Kache scenarios
 just bench hk --warm-same-tree
 just bench eza --warm-same-tree
+just bench hk --fresh-runner
 just bench-pr              # one Kache side of hk and eza
 just bench-short hk        # three tools, six warm samples each
 just bench-short eza
@@ -278,6 +283,12 @@ Contention appears as its own report section and as `bench-hk-contention` or
 results under `contention/` and includes the statistics in `summary.json`.
 Missing backend reports or failed builds invalidate the suite.
 
+Under contention, several wrappers can try to write the event log at once. On
+Linux the benchmark collects any build events that exceed the log’s lock timeout
+in a private directory and includes them in the phase’s `events.jsonl`. If an
+older binary reports a dropped event, the benchmark marks the measurement
+invalid. See `event-writer.log` in the phase artifact for the error.
+
 PRs measure six fresh cold contention seeds and six warm batches per Kache
 arm. Cold duplicate counts use the recorded order randomization and the same
 predeclared family as timings. Warm increases in duplicate compilations,
@@ -301,8 +312,14 @@ then records real monotonic intervals under each phase's `kache-phases/`
 directory and merges them into `kache.trace.json`, which Perfetto can open.
 The trace marks prediction decisions and measures prediction reads and
 validation, dependency discovery, file hashing, scheduler waits, compiler
-execution, local lookups, and Rust artifact restoration. Nested spans include
-their children; summing them double-counts that work.
+execution, local lookups, and Rust artifact restoration. A Rust store shows as
+`store_prepare` (with `debug_bundle` inside it), `store` and `post_store`.
+Nested spans include their children; summing them double-counts that work.
+
+To time a compiler probe that passes through, set `KACHE_PHASE_TRACE_DIR` to an
+empty directory and run the probe. In its trace, `cc_preflight` times Kache's
+cacheability check. `cc_passthrough_compiler` covers launching and waiting for
+the selected C/C++ compiler when Kache runs it directly.
 
 Outside the benchmark, set `KACHE_PHASE_TRACE_DIR=/tmp/kache-phases` when
 running Cargo through Kache. Each wrapper writes its own trace on return.
@@ -319,6 +336,31 @@ environment.
 `kache stats --format perfetto` remains the compact event-based view: its
 phase offsets are reconstructed from millisecond totals. The opt-in files
 above record actual interval placement and retain sub-millisecond work.
+
+## Build memory on macOS
+
+Use a locked Rust workspace and a patch that changes one function. Fetch the
+workspace's dependencies into your Cargo cache before running the benchmark.
+The measured builds use `--locked --offline`.
+
+```bash
+python3 scripts/bench-macos-memory.py \
+  --project /path/to/workspace \
+  --patch /path/to/edit.diff \
+  --kache /path/to/kache > memory.json
+```
+
+Each run starts from the workspace's committed HEAD, with a fresh target
+directory and Kache store. The script builds once, applies the patch in the
+temporary checkout, and builds again. It alternates Cargo and Kache across
+three repetitions and starts a dedicated local-only Kache daemon for each
+Kache run. Pass `--cargo` for a Cargo binary outside rustup.
+
+The JSON includes timing, raw samples, peak bytes during each build, and the
+physical footprint still held after one second. The peak is sampled every
+20 ms across the build, the daemon, and observed descendants. Brief peaks can
+fall between samples. This benchmark follows the cold, edit, and retained
+memory measurements proposed in [Blaze #2605](https://github.com/indexable-inc/blaze/pull/2605).
 
 ## Memory-pressure admission qualification
 

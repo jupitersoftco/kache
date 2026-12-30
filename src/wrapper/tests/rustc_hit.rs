@@ -117,9 +117,11 @@ impl Fixture {
     fn publish_under(&self, key: &str) {
         let entry_dir = self.store.entry_dir(key);
         std::fs::create_dir_all(&entry_dir).unwrap();
+        let mut meta = self.meta.clone();
+        meta.cache_key = key.into();
         std::fs::write(
             entry_dir.join("meta.json"),
-            serde_json::to_vec(&self.meta).unwrap(),
+            serde_json::to_vec(&meta).unwrap(),
         )
         .unwrap();
         self.store.insert_entry_row_for_test(key);
@@ -142,8 +144,36 @@ fn shared_width_fixture() -> Fixture {
 fn width_key() -> rustc_diagnostics::EntryKey {
     rustc_diagnostics::lookup_keys(&shared_width_fixture().args, CACHE_KEY)
         .pop()
-        .filter(|key| key.width == Some(80))
+        .filter(|key| key.derived == Some(rustc_diagnostics::Derived::Width(80)))
         .unwrap()
+}
+
+#[test]
+fn shared_store_only_reuses_a_bound_entry_from_the_same_checkout() {
+    let fixture = Fixture::new();
+    let cargo = |checkout: &str| {
+        let invocation = kache_config::InvocationEnv::from_parts(
+            [("CARGO_MANIFEST_DIR", checkout)],
+            Some(fixture.dir.path().into()),
+            None,
+            fixture.dir.path().into(),
+        );
+        RustcArgs::parse_for(&["rustc".into(), "lib.rs".into()], &invocation).unwrap()
+    };
+    let first = cargo("/work/first");
+    let second = cargo("/work/second");
+    let checkout = crate::embedded_checkout::Checkout::for_args(&first).unwrap();
+    let bound = shared_key().bound_to_checkout(&checkout.identity);
+    fixture.publish_under(&bound.key);
+    let (key, _) = rustc_diagnostics::usable_entry(&fixture.store, &first, CACHE_KEY, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, bound);
+    assert!(
+        rustc_diagnostics::usable_entry(&fixture.store, &second, CACHE_KEY, &[])
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -321,14 +351,14 @@ fn width_claim_keeps_the_lock_past_a_rendered_shared_entry() {
     // A piped compile's rendered entry cannot serve this width, so this
     // invocation compiles and must own the lock to store its own entry.
     let RustcClaim::Acquired(lock) =
-        claim_rustc_build(&fixture.store, &fixture.args, CACHE_KEY).unwrap()
+        claim_rustc_build(&fixture.store, &fixture.args, CACHE_KEY, &[]).unwrap()
     else {
         panic!("a width must claim past a rendered shared entry");
     };
     drop(lock);
     let piped = Fixture::new();
     let RustcClaim::Committed(key, _) =
-        claim_rustc_build(&fixture.store, &piped.args, CACHE_KEY).unwrap()
+        claim_rustc_build(&fixture.store, &piped.args, CACHE_KEY, &[]).unwrap()
     else {
         panic!("a piped compile must use the piped entry");
     };
@@ -336,12 +366,12 @@ fn width_claim_keeps_the_lock_past_a_rendered_shared_entry() {
 
     fixture.publish_under(&width_key().key);
     let RustcClaim::Committed(key, _) =
-        claim_rustc_build(&fixture.store, &fixture.args, CACHE_KEY).unwrap()
+        claim_rustc_build(&fixture.store, &fixture.args, CACHE_KEY, &[]).unwrap()
     else {
         panic!("a peer's entry for this width must be found");
     };
     assert_eq!(key, width_key());
-    let (key, _) = rustc_diagnostics::usable_entry(&fixture.store, &fixture.args, CACHE_KEY)
+    let (key, _) = rustc_diagnostics::usable_entry(&fixture.store, &fixture.args, CACHE_KEY, &[])
         .unwrap()
         .unwrap();
     assert_eq!(key, width_key());
@@ -358,7 +388,8 @@ fn width_waiter_waits_past_a_rendered_shared_entry_for_its_own() {
     let held = fixture.store.try_lock(CACHE_KEY).unwrap().unwrap();
     let config = fixture.config.clone();
     let width = width_key().key;
-    let meta = fixture.meta.clone();
+    let mut meta = fixture.meta.clone();
+    meta.cache_key = width.clone();
     let peer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         let store = Store::open(&config).unwrap();
@@ -372,7 +403,7 @@ fn width_waiter_waits_past_a_rendered_shared_entry_for_its_own() {
         store.insert_entry_row_for_test(&width);
         drop(held);
     });
-    let (key, _) = wait_for_rustc_peer(&fixture.store, &fixture.args, CACHE_KEY)
+    let (key, _) = wait_for_rustc_peer(&fixture.store, &fixture.args, CACHE_KEY, &[])
         .expect("the peer's entry for this width");
     assert_eq!(key, width_key());
     peer.join().unwrap();
@@ -385,7 +416,7 @@ fn a_claim_evicts_an_entry_without_files_and_builds() {
     fixture.meta.files.clear();
     fixture.publish();
     let RustcClaim::Acquired(_lock) =
-        claim_rustc_build(&fixture.store, &fixture.args, CACHE_KEY).unwrap()
+        claim_rustc_build(&fixture.store, &fixture.args, CACHE_KEY, &[]).unwrap()
     else {
         panic!("an entry without files cannot be restored");
     };
@@ -399,7 +430,8 @@ fn a_waiter_whose_peer_stored_another_width_claims_the_build() {
     let held = fixture.store.try_lock(CACHE_KEY).unwrap().unwrap();
     let config = fixture.config.clone();
     let other_width = rustc_diagnostics::EntryKey::for_width(CACHE_KEY, 200).key;
-    let meta = fixture.meta.clone();
+    let mut meta = fixture.meta.clone();
+    meta.cache_key = other_width.clone();
     let peer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         let store = Store::open(&config).unwrap();
@@ -415,7 +447,7 @@ fn a_waiter_whose_peer_stored_another_width_claims_the_build() {
     });
     // Nothing this width can use: it compiles, and must hold the lock to
     // store its own entry instead of compiling uncached.
-    let (lock, hit) = wait_then_claim_rustc(&fixture.store, &fixture.args, CACHE_KEY);
+    let (lock, hit) = wait_then_claim_rustc(&fixture.store, &fixture.args, CACHE_KEY, &[]);
     assert!(hit.is_none());
     assert!(lock.is_some(), "the waiter must claim the build");
     peer.join().unwrap();
@@ -1057,4 +1089,16 @@ fn unidentifiable_executable_entries_evict_only_the_writable_source() {
             }
         }
     }
+}
+
+#[test]
+fn a_peer_can_publish_its_loose_coff_key_while_holding_the_raw_key_lock() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let fixture = Fixture::new();
+    fixture.publish();
+    let raw = "1234567890123456789012345678901234567890123456789012345678901234";
+    let claim = claim_rustc_build(&fixture.store, &fixture.args, raw, &[CACHE_KEY]).unwrap();
+    assert!(matches!(claim, RustcClaim::Committed(key,_) if key.key == CACHE_KEY));
+    let (_, hit) = wait_then_claim_rustc(&fixture.store, &fixture.args, raw, &[CACHE_KEY]);
+    assert_eq!(hit.unwrap().0.key, CACHE_KEY);
 }

@@ -113,7 +113,7 @@ impl Fixture {
             // The fingerprint and policy paths below assume the host layout
             // `target/<profile>` with no separate build directory.
             .env_remove("CARGO_BUILD_TARGET")
-            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env("CARGO_BUILD_BUILD_DIR", self.target())
             .env("CARGO_INCREMENTAL", "1")
             .env("KACHE_SCHEDULER", "1")
             .env("KACHE_LOG", "kache=debug")
@@ -149,16 +149,8 @@ impl Fixture {
     /// time.
     fn forget_fingerprint(&self, profile: &str) {
         let dir = if profile == "dev" { "debug" } else { profile };
-        let fingerprints = self.target().join(dir).join(".fingerprint");
-        for entry in fs::read_dir(&fingerprints).into_iter().flatten() {
-            let entry = entry.unwrap();
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("profile-fixture-"))
-            {
-                fs::remove_dir_all(entry.path()).unwrap();
-            }
+        for fingerprint in common::cargo_fingerprints(&self.target().join(dir), "profile-fixture") {
+            fs::remove_dir_all(fingerprint).unwrap();
         }
     }
 

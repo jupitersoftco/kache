@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod build_path;
+#[cfg(target_os = "linux")]
+mod overflow;
 use build_path::LogLock;
 pub(crate) use build_path::{lock_for_build, recent_events_for_build};
 
@@ -33,7 +34,8 @@ pub use kache_protocol::{BuildEvent, BuildSummaryEvent, EventResult, MissReason}
 pub struct HeartbeatEvent {
     /// Always [`HEARTBEAT_EVENT_TAG`] — the discriminator for jsonl consumers.
     pub event: String,
-    pub ts: DateTime<Utc>,
+    #[serde(with = "kache_protocol::time::serde_rfc3339")]
+    pub ts: jiff::Timestamp,
     pub crate_name: String,
     /// Build tree/root, same derivation as [`BuildEvent::root`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -68,7 +70,8 @@ pub const CLEANUP_SCHEMA: u32 = 1;
 pub struct CleanupEvent {
     pub event: String,
     pub schema: u32,
-    pub ts: DateTime<Utc>,
+    #[serde(with = "kache_protocol::time::serde_rfc3339")]
+    pub ts: jiff::Timestamp,
     pub target: String,
     pub root: String,
     pub removed_paths: Vec<String>,
@@ -89,7 +92,7 @@ impl CleanupEvent {
         Self {
             event: CLEANUP_EVENT_TAG.to_string(),
             schema: CLEANUP_SCHEMA,
-            ts: Utc::now(),
+            ts: jiff::Timestamp::now(),
             target,
             root,
             removed_paths,
@@ -145,7 +148,19 @@ fn append_log_line(event_log_path: &Path, line: String, lock_mode: LogLock) -> R
     }
 
     let lock = open_log_lock(event_log_path).context("opening event log lock")?;
-    lock_mode.exclusive(&lock).context("locking event log")?;
+    if let Err(error) = lock_mode.exclusive(&lock) {
+        #[cfg(target_os = "linux")]
+        if let (LogLock::BuildEvent, Some(std::io::ErrorKind::WouldBlock)) = (
+            lock_mode,
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+        ) && overflow::publish(event_log_path, &line)?
+        {
+            return Ok(());
+        }
+        return Err(error.context("locking event log"));
+    }
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -215,7 +230,7 @@ pub(crate) fn log_event_for_build(event_log_path: &Path, event: &BuildEvent) -> 
     append_log_line(
         event_log_path,
         serde_json::to_string(event).context("serializing event")?,
-        LogLock::Build,
+        LogLock::BuildEvent,
     )
 }
 
@@ -295,37 +310,53 @@ pub fn read_events(event_log_path: &Path) -> Result<Vec<BuildEvent>> {
     Ok(read_events_and(event_log_path, || ())?.0)
 }
 
-/// Read all events from the event log, and call `also` under the same shared
+/// Snapshot the event log and call `also` under the same shared
 /// lock. A rotation replaces the log under the exclusive lock before it folds
 /// the dropped events into the savings ledger, so reading the ledger in
 /// `also` never sees an event in both.
-pub fn read_events_and<T>(
+fn event_snapshot<T>(
     event_log_path: &Path,
     also: impl FnOnce() -> T,
-) -> Result<(Vec<BuildEvent>, T)> {
+) -> Result<(Option<std::io::Take<File>>, T)> {
     if !event_log_path.exists() {
-        return Ok((Vec::new(), also()));
+        return Ok((None, also()));
     }
 
     let lock = open_log_lock(event_log_path).context("opening event log lock")?;
     lock.lock_shared().context("locking event log for read")?;
+
     unlock_after(&lock, "event log", || {
         let file = File::open(event_log_path).context("opening event log")?;
-        let reader = BufReader::new(&file);
-        let mut events = Vec::new();
+        // Keep the snapshot pinned, and decode after releasing the lock.
+        let length = file.metadata().context("reading event log metadata")?.len();
+        Ok((Some(file.take(length)), also()))
+    })
+}
 
-        for line in reader.split(b'\n') {
-            let line = line?;
-            match serde_json::from_slice::<BuildEvent>(&line) {
-                Ok(event) => events.push(event),
-                Err(e) => {
-                    tracing::debug!("skipping invalid event line: {}", e);
-                }
+/// Capture the log and run `also` under one shared lock, then release it
+/// before decoding so compilers can publish events throughout parsing.
+pub fn read_events_and<T>(
+    event_log_path: &Path,
+    also: impl FnOnce() -> T,
+) -> Result<(Vec<BuildEvent>, T)> {
+    let (snapshot, extra) = event_snapshot(event_log_path, also)?;
+    let Some(file) = snapshot else {
+        return Ok((Vec::new(), extra));
+    };
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+
+    for line in reader.split(b'\n') {
+        let line = line?;
+        match serde_json::from_slice::<BuildEvent>(&line) {
+            Ok(event) => events.push(event),
+            Err(e) => {
+                tracing::debug!("skipping invalid event line: {}", e);
             }
         }
+    }
 
-        Ok((events, also()))
-    })
+    Ok((events, extra))
 }
 
 /// Read events since a given timestamp: the archived segments a rotation
@@ -335,7 +366,7 @@ pub fn read_events_and<T>(
 /// The archive is read first. A rotation drops lines from the log before it
 /// archives them, so a rotation between the two reads can only leave its
 /// lines out of this answer, never count them twice.
-pub fn read_events_since(event_log_path: &Path, since: DateTime<Utc>) -> Result<Vec<BuildEvent>> {
+pub fn read_events_since(event_log_path: &Path, since: jiff::Timestamp) -> Result<Vec<BuildEvent>> {
     let mut events = Vec::new();
     for segment in archive_segments_since(event_log_path, since) {
         let before = events.len();
@@ -368,13 +399,13 @@ pub fn read_events_since(event_log_path: &Path, since: DateTime<Utc>) -> Result<
 /// once written, so a total over the same segments is the same total; a new
 /// segment is added to it, and when one leaves the window the total is made
 /// again. The segment the window starts in, and the log, are read each time.
-pub fn event_stats_since(event_log_path: &Path, since: DateTime<Utc>) -> Result<EventStats> {
+pub fn event_stats_since(event_log_path: &Path, since: jiff::Timestamp) -> Result<EventStats> {
     static MEMO: std::sync::Mutex<InsideStatsMemo> = std::sync::Mutex::new(Vec::new());
     // A segment's times are whole seconds: one whose oldest event is in the
     // window's first second may still hold an event before `since`.
     let (inside, edge): (Vec<_>, Vec<_>) = archive_segments_since(event_log_path, since)
         .into_iter()
-        .partition(|segment| segment.oldest > since.timestamp());
+        .partition(|segment| segment.oldest > since.as_second());
     let mut stats = memoized_inside_stats(&MEMO, event_archive_dir(event_log_path), &inside);
 
     for segment in edge {
@@ -465,7 +496,7 @@ fn remember_stats(memo: &mut InsideStatsMemo, dir: PathBuf, names: Vec<String>, 
 fn segment_stats_onto(
     mut stats: EventStats,
     path: &Path,
-    since: Option<DateTime<Utc>>,
+    since: Option<jiff::Timestamp>,
 ) -> Result<EventStats> {
     for event in read_segment(path)? {
         let event = event?;
@@ -559,9 +590,9 @@ fn archive_segments(event_log_path: &Path) -> Vec<ArchiveSegment> {
 
 /// The segments with an event at or after `since`, oldest first. The others
 /// are never opened.
-fn archive_segments_since(event_log_path: &Path, since: DateTime<Utc>) -> Vec<ArchiveSegment> {
+fn archive_segments_since(event_log_path: &Path, since: jiff::Timestamp) -> Vec<ArchiveSegment> {
     let mut segments = archive_segments(event_log_path);
-    segments.retain(|segment| segment.newest >= since.timestamp());
+    segments.retain(|segment| segment.newest >= since.as_second());
     segments
 }
 
@@ -590,7 +621,7 @@ fn read_segment(path: &Path) -> Result<impl Iterator<Item = Result<BuildEvent>>>
 fn archive_dropped_events(
     event_log_path: &Path,
     dropped: &[&str],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
     limits: ArchiveLimits,
 ) -> Result<()> {
     if limits.days == 0 || limits.max_bytes == 0 {
@@ -599,12 +630,13 @@ fn archive_dropped_events(
     }
     #[derive(Deserialize)]
     struct TsOnly {
-        ts: DateTime<Utc>,
+        #[serde(with = "kache_protocol::time::serde_rfc3339")]
+        ts: jiff::Timestamp,
     }
     let times: Vec<i64> = dropped
         .iter()
         .filter_map(|line| serde_json::from_str::<TsOnly>(line.trim_end()).ok())
-        .map(|event| event.ts.timestamp())
+        .map(|event| event.ts.as_second())
         .collect();
     let (Some(newest), Some(oldest)) = (times.iter().max(), times.iter().min()) else {
         return Ok(());
@@ -616,7 +648,7 @@ fn archive_dropped_events(
     let name = format!(
         "{newest:011}-{oldest:011}-{}-{}.jsonl.zst",
         std::process::id(),
-        now.timestamp_nanos_opt().unwrap_or_default()
+        i64::try_from(now.as_nanosecond()).unwrap_or_default()
     );
     crate::atomic::atomic_replace(&dir.join(name), &compressed)
         .context("writing an event archive segment")?;
@@ -628,7 +660,7 @@ fn archive_dropped_events(
 /// byte budget. A single oversized or expired segment is not an exception.
 fn prune_event_archive(
     event_log_path: &Path,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
     max_age_secs: i64,
     max_bytes: u64,
 ) {
@@ -639,7 +671,7 @@ fn prune_event_archive(
             Some((segment, len))
         })
         .collect();
-    let cutoff = now.timestamp().saturating_sub(max_age_secs);
+    let cutoff = now.as_second().saturating_sub(max_age_secs);
     let mut total: u64 = segments.iter().map(|(_, len)| len).sum();
     for (segment, len) in &segments {
         if (segment.newest < cutoff || total > max_bytes) && fs::remove_file(&segment.path).is_ok()
@@ -780,12 +812,24 @@ impl EventTailer {
         // landing between the rotation check and the read.
         let lock = open_log_lock(&self.path).context("opening event log lock")?;
         lock.lock_shared().context("locking event log for poll")?;
-        let res = self.poll_records_locked();
+        let bytes = self.poll_bytes_locked();
         let _ = lock.unlock();
-        res
+        let mut records = Vec::new();
+        for chunk in bytes?.split_inclusive(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(chunk);
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match parse_event_line(line) {
+                Some(record) => records.push(record),
+                None => tracing::debug!("skipping invalid event line: {line}"),
+            }
+        }
+        Ok(records)
     }
 
-    fn poll_records_locked(&mut self) -> Result<Vec<EventRecord>> {
+    fn poll_bytes_locked(&mut self) -> Result<Vec<u8>> {
         if self.file.is_none() {
             match File::open(&self.path) {
                 Ok(file) => self.file = Some(file),
@@ -875,31 +919,12 @@ impl EventTailer {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        let mut records = Vec::new();
-        let mut consumed = 0usize;
-        for chunk in buf.split_inclusive(|&b| b == b'\n') {
-            if chunk.last() != Some(&b'\n') {
-                // Unterminated tail: a short write the writer never completed.
-                // Leave the cursor before it — consuming it here would lose
-                // the event permanently if the line is completed later (#528).
-                break;
-            }
-            consumed += chunk.len();
-            // trim() drops the terminating newline along with any other
-            // whitespace, so the chunk can be parsed as-is.
-            let line = String::from_utf8_lossy(chunk);
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            match parse_event_line(line) {
-                Some(record) => records.push(record),
-                None => tracing::debug!("skipping invalid event line: {line}"),
-            }
+        // Leave an unfinished line for the next poll.
+        while buf.last().is_some_and(|&b| b != b'\n') {
+            buf.pop();
         }
-
-        self.position += consumed as u64;
-        Ok(records)
+        self.position += buf.len() as u64;
+        Ok(buf)
     }
 }
 
@@ -1133,7 +1158,9 @@ pub fn rotate_events_if_needed(
         "event log",
         LogLock::Build,
         |dropped| {
-            if let Err(e) = archive_dropped_events(event_log_path, dropped, Utc::now(), archive) {
+            if let Err(e) =
+                archive_dropped_events(event_log_path, dropped, jiff::Timestamp::now(), archive)
+            {
                 tracing::warn!("archiving rotated events: {e:#}");
             }
             fold(dropped)
@@ -1187,29 +1214,26 @@ fn append_summary(summary_log_path: &Path, event: &BuildSummaryEvent, durable: b
 /// Read all build summaries from the summary log. Invalid lines are skipped
 /// (schema evolution / partial writes must not poison reporting).
 pub fn read_summaries(summary_log_path: &Path) -> Result<Vec<BuildSummaryEvent>> {
-    if !summary_log_path.exists() {
+    let (snapshot, ()) = event_snapshot(summary_log_path, || ()).context("reading summary log")?;
+    let Some(file) = snapshot else {
         return Ok(Vec::new());
-    }
-    let lock = open_log_lock(summary_log_path).context("opening summary log lock")?;
-    lock.lock_shared().context("locking summary log for read")?;
-    unlock_after(&lock, "summary log", || {
-        let file = File::open(summary_log_path).context("opening summary log")?;
-        let reader = BufReader::new(&file);
-        let mut events = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<BuildSummaryEvent>(&line) {
-                Ok(event) => events.push(event),
-                Err(e) => {
-                    tracing::debug!("skipping invalid summary line: {}", e);
-                }
+    };
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<BuildSummaryEvent>(&line) {
+            Ok(event) => events.push(event),
+            Err(e) => {
+                tracing::debug!("skipping invalid summary line: {}", e);
             }
         }
-        Ok(events)
-    })
+    }
+
+    Ok(events)
 }
 
 // ── Transfer log ────────────────────────────────────────────────────────────
@@ -1239,30 +1263,26 @@ pub fn log_transfer(transfer_log_path: &Path, event: &TransferEvent) -> Result<(
 
 /// Read all transfer events from the transfer log.
 pub fn read_transfers(transfer_log_path: &Path) -> Result<Vec<TransferEvent>> {
-    if !transfer_log_path.exists() {
+    let (snapshot, ()) =
+        event_snapshot(transfer_log_path, || ()).context("reading transfer log")?;
+    let Some(file) = snapshot else {
         return Ok(Vec::new());
-    }
-    let lock = open_log_lock(transfer_log_path).context("opening transfer log lock")?;
-    lock.lock_shared()
-        .context("locking transfer log for read")?;
-    unlock_after(&lock, "transfer log", || {
-        let file = File::open(transfer_log_path).context("opening transfer log")?;
-        let reader = BufReader::new(&file);
-        let mut events = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<TransferEvent>(&line) {
-                Ok(event) => events.push(event),
-                Err(e) => {
-                    tracing::debug!("skipping invalid transfer line: {}", e);
-                }
+    };
+    let reader = BufReader::new(file);
+    let mut events = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<TransferEvent>(&line) {
+            Ok(event) => events.push(event),
+            Err(e) => {
+                tracing::debug!("skipping invalid transfer line: {}", e);
             }
         }
-        Ok(events)
-    })
+    }
+    Ok(events)
 }
 
 fn open_log_lock(log_path: &Path) -> Result<File> {
@@ -1343,6 +1363,10 @@ pub struct EventStats {
     pub total_elapsed_ms: u64,
     pub hit_elapsed_ms: u64,
     pub miss_elapsed_ms: u64,
+    /// Wrapper time of pass-through, skipped and failed runs that waited for
+    /// the scheduler. A skip with a key and a reason is a miss (see
+    /// [`cache_outcome`]), so it stays out.
+    pub waited_other_elapsed_ms: u64,
     pub hit_compile_time_ms: u64,
     pub miss_compile_time_ms: u64,
     pub total_key_ms: u64,
@@ -1357,8 +1381,9 @@ pub struct EventStats {
     /// Sampled verifications that disagreed with the pre-pass. See
     /// [`BuildEvent::prediction_mismatches`].
     pub total_prediction_mismatches: u64,
-    /// Scheduler waits, kept apart so a saturated pool and a shared flight
-    /// stay distinguishable.
+    /// Scheduler waits of every event, pass-through, skipped and failed ones
+    /// included, kept apart so a saturated pool and a shared flight stay
+    /// distinguishable.
     pub total_flight_wait_ms: u64,
     pub total_permit_wait_ms: u64,
     pub longest_scheduler_wait: Option<kache_core::scheduler::SchedulerWait>,
@@ -1409,10 +1434,31 @@ pub fn compute_stats(events: &[BuildEvent]) -> EventStats {
     compute_stats_onto(EventStats::default(), events)
 }
 
+/// A keyed skip records a completed compile whose output kache declined to
+/// store. It counts as a miss while the raw event retains the skip reason.
+pub(crate) fn cache_outcome(event: &BuildEvent) -> EventResult {
+    if event.result == EventResult::Skipped
+        && !event.cache_key.is_empty()
+        && !event.skip_reason.is_empty()
+    {
+        EventResult::Miss
+    } else {
+        event.result
+    }
+}
+
+pub(crate) fn miss_compile_ms(event: &BuildEvent) -> u64 {
+    if event.compile_time_ms > 0 {
+        event.compile_time_ms
+    } else {
+        event.elapsed_ms
+    }
+}
+
 /// [`compute_stats`], adding `events` to `stats`.
 pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> EventStats {
     for event in events {
-        match event.result {
+        match cache_outcome(event) {
             EventResult::LocalHit => {
                 stats.local_hits += 1;
                 if event.readonly_store {
@@ -1434,23 +1480,22 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
             EventResult::Dup => {
                 stats.dups += 1;
                 stats.miss_elapsed_ms += event.elapsed_ms;
-                stats.miss_compile_time_ms += if event.compile_time_ms > 0 {
-                    event.compile_time_ms
-                } else {
-                    event.elapsed_ms
-                };
+                stats.miss_compile_time_ms += miss_compile_ms(event);
             }
             EventResult::Miss => {
                 stats.misses += 1;
                 stats.miss_elapsed_ms += event.elapsed_ms;
-                stats.miss_compile_time_ms += if event.compile_time_ms > 0 {
-                    event.compile_time_ms
-                } else {
-                    event.elapsed_ms
-                };
+                stats.miss_compile_time_ms += miss_compile_ms(event);
             }
-            EventResult::Error => stats.errors += 1,
-            EventResult::Passthrough | EventResult::Skipped => continue,
+            EventResult::Error => {
+                stats.errors += 1;
+                add_waited_other_elapsed(&mut stats, event);
+            }
+            EventResult::Passthrough | EventResult::Skipped => {
+                add_waited_other_elapsed(&mut stats, event);
+                add_scheduler_waits(&mut stats, event);
+                continue;
+            }
         }
         // Counted on top of the outcome above, not instead of it: the compile
         // is a real miss, and this says it will be one again next build (#629).
@@ -1471,21 +1516,7 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
         stats.total_dep_info_ms += event.dep_info_ms;
         stats.total_dep_info_runs += u64::from(event.dep_info_runs);
         stats.total_prediction_mismatches += u64::from(event.prediction_mismatches);
-        stats.total_flight_wait_ms += event.flight_wait_ms;
-        stats.total_permit_wait_ms += event.permit_wait_ms;
-        if event.wait_ms()
-            > stats
-                .longest_scheduler_wait
-                .as_ref()
-                .map_or(0, |wait| wait.elapsed_ms())
-        {
-            stats.longest_scheduler_wait = Some(kache_core::scheduler::SchedulerWait {
-                crate_name: event.crate_name.clone(),
-                flight_wait_ms: event.flight_wait_ms,
-                permit_wait_ms: event.permit_wait_ms,
-                decisions: event.scheduler_decisions.clone(),
-            });
-        }
+        add_scheduler_waits(&mut stats, event);
         stats.total_unattributed_ms += event.unattributed_ms();
         stats.store_output_blobs += event.store_output_blobs;
         stats.store_duplicate_blobs += event.store_duplicate_blobs;
@@ -1509,9 +1540,53 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
     stats
 }
 
+/// Add a run's flight and permit waits to the totals and keep the longest as
+/// the example.
+fn add_scheduler_waits(stats: &mut EventStats, event: &BuildEvent) {
+    stats.total_flight_wait_ms += event.flight_wait_ms;
+    stats.total_permit_wait_ms += event.permit_wait_ms;
+    if event.wait_ms()
+        > stats
+            .longest_scheduler_wait
+            .as_ref()
+            .map_or(0, |wait| wait.elapsed_ms())
+    {
+        stats.longest_scheduler_wait = Some(kache_core::scheduler::SchedulerWait {
+            crate_name: event.crate_name.clone(),
+            flight_wait_ms: event.flight_wait_ms,
+            permit_wait_ms: event.permit_wait_ms,
+            decisions: event.scheduler_decisions.clone(),
+        });
+    }
+}
+
+/// Count the wrapper time of a run outside the hit and miss times when it
+/// waited, so a share of tracked wrapper time holds every wait it divides.
+fn add_waited_other_elapsed(stats: &mut EventStats, event: &BuildEvent) {
+    if event.wait_ms() > 0 {
+        stats.waited_other_elapsed_ms += event.elapsed_ms;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_receipts_survive_an_append_and_a_fresh_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("logs/transfers.jsonl");
+        let build = |name: &str| TransferEvent {
+            crate_name: name.to_owned(),
+            ..TransferEvent::default()
+        };
+        log_transfer(&path, &build("first")).unwrap();
+        log_transfer(&path, &build("second")).unwrap();
+        assert_eq!(
+            read_transfers(&path).unwrap(),
+            [build("first"), build("second")]
+        );
+    }
 
     #[test]
     fn a_log_lock_is_released_while_a_copy_of_its_descriptor_is_open() {
@@ -1537,6 +1612,34 @@ mod tests {
         assert_eq!(error.to_string(), "read failed");
         other.try_lock().expect("a failed read releases it too");
         drop(copy);
+    }
+
+    #[test]
+    fn reading_the_snapshot_does_not_block_append_or_follow_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, b"before\n").unwrap();
+        let writer = open_log_lock(&path).unwrap();
+        let (snapshot, ledger) = event_snapshot(&path, || {
+            assert!(matches!(
+                writer.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            42
+        })
+        .unwrap();
+        writer.try_lock().unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"after\n")
+            .unwrap();
+        crate::atomic::atomic_replace(&path, b"rotated\n").unwrap();
+        let mut bytes = Vec::new();
+        snapshot.unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"before\n");
+        assert_eq!(ledger, 42);
     }
 
     // Linux rejects fsync on a FIFO; macOS accepts it without an error.
@@ -1631,11 +1734,12 @@ mod tests {
         let log_path = dir.path().join("events.jsonl");
 
         let event = BuildEvent {
-            ts: Utc::now(),
+            ts: jiff::Timestamp::now(),
             crate_name: "serde".to_string(),
             root: "/work/tree".to_string(),
             version: "1.0.210".to_string(),
             session_id: String::new(),
+            cargo_command: None,
             demands: Vec::new(),
             result: EventResult::LocalHit,
             elapsed_ms: 2,
@@ -1685,6 +1789,15 @@ mod tests {
             skip_reason: String::new(),
             store_error: String::new(),
             store_handed_off: false,
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            store_stage_ms: 0,
+            store_hash_ms: 0,
+            store_publish_ms: 0,
+            store_index_ms: 0,
+            store_lock_wait_ms: 0,
+            store_durability_ms: 0,
+            post_store_ms: 0,
             incremental_seed: String::new(),
             incremental_seed_attempt: String::new(),
             daemon_store_ms: 0,
@@ -1697,8 +1810,10 @@ mod tests {
             key_diff: Vec::new(),
             key_externs: Default::default(),
             key_env_deps: None,
+            path_tainted_fields: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
+            unit_metadata: String::new(),
             extern_units: Default::default(),
             miss_reason: MissReason::None,
             object_output: String::new(),
@@ -1871,10 +1986,12 @@ mod tests {
         assert_eq!(stats.total_dep_info_runs, 2);
         // Deliberately different from the run counts above, so a total that
         // sums the wrong field fails. Cacheable outcomes only: the
-        // passthrough's 100 must stay out.
+        // passthrough's 100s stay out of every phase total except the
+        // scheduler waits.
         assert_eq!(stats.total_prediction_mismatches, 5);
-        assert_eq!(stats.total_flight_wait_ms, 7);
-        assert_eq!(stats.total_permit_wait_ms, 11);
+        assert_eq!(stats.total_flight_wait_ms, 107);
+        assert_eq!(stats.total_permit_wait_ms, 111);
+        assert_eq!(stats.waited_other_elapsed_ms, 1000);
         assert_eq!(stats.total_unattributed_ms, 47);
     }
 
@@ -1977,7 +2094,7 @@ mod tests {
     fn test_heartbeat(crate_name: &str, elapsed_s: u64) -> HeartbeatEvent {
         HeartbeatEvent {
             event: HEARTBEAT_EVENT_TAG.to_string(),
-            ts: Utc::now(),
+            ts: jiff::Timestamp::now(),
             crate_name: crate_name.to_string(),
             root: "/work/tree".to_string(),
             pid: 4242,
@@ -2055,6 +2172,64 @@ mod tests {
 
         let own = serde_json::to_value(&events[0]).unwrap();
         assert!(own.get("readonly_store").is_none(), "{own}");
+    }
+
+    /// Schema 30: the store parts are zero on every event that stored
+    /// nothing, so they stay off its line.
+    #[test]
+    fn store_part_times_are_written_only_when_measured() {
+        let mut event = BuildEvent::new_for_test("a", EventResult::Miss);
+        let fields = [
+            "store_prepare_ms",
+            "debug_bundle_ms",
+            "store_stage_ms",
+            "store_hash_ms",
+            "store_publish_ms",
+            "store_index_ms",
+            "store_lock_wait_ms",
+            "store_durability_ms",
+            "post_store_ms",
+        ];
+        let unmeasured = serde_json::to_value(&event).unwrap();
+        for field in fields {
+            assert!(unmeasured.get(field).is_none(), "{field}: {unmeasured}");
+        }
+        event.store_prepare_ms = 1;
+        event.debug_bundle_ms = 2;
+        event.store_stage_ms = 3;
+        event.store_hash_ms = 4;
+        event.store_publish_ms = 5;
+        event.store_index_ms = 6;
+        event.store_lock_wait_ms = 7;
+        event.store_durability_ms = 8;
+        event.post_store_ms = 9;
+        let measured = serde_json::to_value(&event).unwrap();
+        for (field, value) in fields.into_iter().zip(1..) {
+            assert_eq!(measured[field], value, "{field}: {measured}");
+        }
+    }
+
+    /// Schema 31: the checkout-path fields read back, and stay off the line
+    /// of a key that holds none. Older lines do not have them.
+    #[test]
+    fn path_tainted_fields_are_optional_on_the_wire() {
+        let older = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"a",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30}"#;
+        let mut event: BuildEvent = serde_json::from_str(older).unwrap();
+        assert!(event.path_tainted_fields.is_empty());
+        let written = serde_json::to_value(&event).unwrap();
+        assert!(written.get("path_tainted_fields").is_none(), "{written}");
+
+        event
+            .path_tainted_fields
+            .insert("args".to_string(), vec!["cwd".to_string()]);
+        let written = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            written["path_tainted_fields"],
+            serde_json::json!({"args": ["cwd"]})
+        );
+        let read: BuildEvent = serde_json::from_value(written).unwrap();
+        assert_eq!(read.path_tainted_fields, event.path_tainted_fields);
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it
@@ -2304,13 +2479,13 @@ mod tests {
         let log_path = dir.path().join("events.jsonl");
 
         let mut old_event = test_event("old", EventResult::Miss, 100, 80, 1024, "key1");
-        old_event.ts = Utc::now() - chrono::Duration::hours(2);
+        old_event.ts = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2);
         let new_event = test_event("new", EventResult::LocalHit, 10, 250, 512, "key2");
 
         log_event(&log_path, &old_event).unwrap();
         log_event(&log_path, &new_event).unwrap();
 
-        let since = Utc::now() - chrono::Duration::hours(1);
+        let since = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
         let events = read_events_since(&log_path, since).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].crate_name, "new");
@@ -2323,10 +2498,10 @@ mod tests {
     fn read_events_since_reaches_past_rotations() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("events.jsonl");
-        let start = Utc::now() - chrono::Duration::hours(10);
+        let start = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(10);
         for i in 0..40 {
             let mut event = test_event(&format!("c{i}"), EventResult::Miss, 1, 1, 1, "k");
-            event.ts = start + chrono::Duration::minutes(i * 15);
+            event.ts = start + jiff::SignedDuration::from_mins(i * 15);
             log_event(&log_path, &event).unwrap();
             rotate_events_if_needed(&log_path, 2048, 3, dir.path(), ArchiveLimits::default())
                 .unwrap();
@@ -2346,7 +2521,7 @@ mod tests {
         // A window that starts later leaves the older events out, archived
         // or not.
         let recent =
-            read_events_since(&log_path, start + chrono::Duration::minutes(15 * 30)).unwrap();
+            read_events_since(&log_path, start + jiff::SignedDuration::from_mins(15 * 30)).unwrap();
         assert_eq!(recent.len(), 10);
         assert_eq!(recent[0].crate_name, "c30");
 
@@ -2364,14 +2539,14 @@ mod tests {
         let archive = event_archive_dir(&log_path);
         assert_eq!(archive, dir.path().join("events.jsonl.archive"));
         std::fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        let old = (now - chrono::Duration::hours(30)).timestamp();
+        let now = jiff::Timestamp::now();
+        let old = (now - jiff::SignedDuration::from_hours(30)).as_second();
         std::fs::write(
             archive.join(format!("{old:011}-{old:011}-1-1.jsonl.zst")),
             b"garbage",
         )
         .unwrap();
-        let recent = now.timestamp();
+        let recent = now.as_second();
         std::fs::write(
             archive.join(format!("{recent:011}-{recent:011}-1-2.jsonl.zst")),
             b"garbage",
@@ -2379,21 +2554,23 @@ mod tests {
         .unwrap();
 
         let mut event = test_event("kept", EventResult::Miss, 1, 1, 1, "k");
-        event.ts = now - chrono::Duration::hours(2);
+        event.ts = now - jiff::SignedDuration::from_hours(2);
         let line = serde_json::to_string(&event).unwrap() + "\n";
         archive_dropped_events(&log_path, &[line.as_str()], now, ArchiveLimits::default()).unwrap();
 
-        let events = read_events_since(&log_path, now - chrono::Duration::hours(24)).unwrap();
+        let events =
+            read_events_since(&log_path, now - jiff::SignedDuration::from_hours(24)).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].crate_name, "kept");
-        let names: Vec<_> = archive_segments_since(&log_path, now - chrono::Duration::hours(24))
-            .into_iter()
-            .map(|s| s.newest)
-            .collect();
+        let names: Vec<_> =
+            archive_segments_since(&log_path, now - jiff::SignedDuration::from_hours(24))
+                .into_iter()
+                .map(|s| s.newest)
+                .collect();
         assert_eq!(names.len(), 2, "the old segment is not listed: {names:?}");
         assert!(names.iter().all(|&newest| newest > old));
         assert!(
-            read_events_since(&log_path, now - chrono::Duration::hours(1))
+            read_events_since(&log_path, now - jiff::SignedDuration::from_hours(1))
                 .unwrap()
                 .is_empty()
         );
@@ -2421,7 +2598,7 @@ mod tests {
         archive_dropped_events(
             &log_path,
             &["not json\n"],
-            Utc::now(),
+            jiff::Timestamp::now(),
             ArchiveLimits::default(),
         )
         .unwrap();
@@ -2433,12 +2610,12 @@ mod tests {
     fn archived_segment_is_named_by_its_events() {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("events.jsonl");
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let lines: Vec<String> = [5, 1, 3]
             .iter()
             .map(|h| {
                 let mut event = test_event("c", EventResult::Miss, 1, 1, 1, "k");
-                event.ts = now - chrono::Duration::hours(*h);
+                event.ts = now - jiff::SignedDuration::from_hours(*h);
                 serde_json::to_string(&event).unwrap() + "\n"
             })
             .collect();
@@ -2448,11 +2625,11 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(
             segments[0].newest,
-            (now - chrono::Duration::hours(1)).timestamp()
+            (now - jiff::SignedDuration::from_hours(1)).as_second()
         );
         assert_eq!(
             segments[0].oldest,
-            (now - chrono::Duration::hours(5)).timestamp()
+            (now - jiff::SignedDuration::from_hours(5)).as_second()
         );
     }
 
@@ -2463,8 +2640,8 @@ mod tests {
         let log_path = dir.path().join("events.jsonl");
         let archive = event_archive_dir(&log_path);
         std::fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        let t = now.timestamp();
+        let now = jiff::Timestamp::now();
+        let t = now.as_second();
         let write = |newest: i64, len: usize| {
             let name = format!("{newest:011}-{newest:011}-1-{len}.jsonl.zst");
             std::fs::write(archive.join(&name), vec![0u8; len]).unwrap();
@@ -2496,8 +2673,8 @@ mod tests {
         let log_path = dir.path().join("events.jsonl");
         let archive = event_archive_dir(&log_path);
         std::fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        let t = now.timestamp();
+        let now = jiff::Timestamp::now();
+        let t = now.as_second();
         let paths: Vec<_> = [(4, 10), (3, 11), (2, 12), (1, 13)]
             .iter()
             .map(|&(age, len): &(i64, usize)| {
@@ -2520,17 +2697,17 @@ mod tests {
         let log_path = dir.path().join("events.jsonl");
         let archive = event_archive_dir(&log_path);
         std::fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        let write = |age: chrono::Duration| {
-            let newest = (now - age).timestamp();
+        let now = jiff::Timestamp::now();
+        let write = |age: jiff::SignedDuration| {
+            let newest = (now - age).as_second();
             let name = format!("{newest:011}-{newest:011}-1-1.jsonl.zst");
             std::fs::write(archive.join(&name), b"x").unwrap();
             archive.join(name)
         };
-        let nine_days = write(chrono::Duration::days(9));
-        let week = write(chrono::Duration::days(7));
-        let eight_days = write(chrono::Duration::days(8));
-        let hour = write(chrono::Duration::hours(1));
+        let nine_days = write(jiff::SignedDuration::from_hours(24 * 9));
+        let week = write(jiff::SignedDuration::from_hours(24 * 7));
+        let eight_days = write(jiff::SignedDuration::from_hours(24 * 8));
+        let hour = write(jiff::SignedDuration::from_hours(1));
         prune_event_archive(
             &log_path,
             now,
@@ -2549,18 +2726,18 @@ mod tests {
         let _lock = crate::test_support::process_state_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("events.jsonl");
-        let start = Utc::now() - chrono::Duration::hours(20);
+        let start = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(20);
         let log = |from: i64, to: i64| {
             for i in from..to {
                 let mut event =
                     test_event(&format!("c{i}"), EventResult::Miss, 1, 2, i as u64, "k");
-                event.ts = start + chrono::Duration::minutes(i * 10);
+                event.ts = start + jiff::SignedDuration::from_mins(i * 10);
                 log_event(&log_path, &event).unwrap();
                 rotate_events_if_needed(&log_path, 2048, 2, dir.path(), ArchiveLimits::default())
                     .unwrap();
             }
         };
-        let check = |since: DateTime<Utc>| {
+        let check = |since: jiff::Timestamp| {
             let stats = event_stats_since(&log_path, since).unwrap();
             let expected = compute_stats(&read_events_since(&log_path, since).unwrap());
             assert_eq!(stats, expected, "since {since}");
@@ -2573,7 +2750,7 @@ mod tests {
         log(60, 90);
         assert_eq!(check(start).misses, 90);
         // A window that drops segments makes the total again.
-        let later = start + chrono::Duration::minutes(10 * 45);
+        let later = start + jiff::SignedDuration::from_mins(10 * 45);
         assert_eq!(check(later).misses, 45);
         assert_eq!(check(start).misses, 90);
         // Another log's archive is not this one's.
@@ -2590,23 +2767,28 @@ mod tests {
         let _lock = crate::test_support::process_state_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("events.jsonl");
-        let now = Utc::now();
-        let since =
-            DateTime::from_timestamp((now - chrono::Duration::hours(2)).timestamp(), 500_000_000)
-                .unwrap();
-        let line = |result: EventResult, ts: DateTime<Utc>| {
+        let now = jiff::Timestamp::now();
+        let since = jiff::Timestamp::new(
+            (now - jiff::SignedDuration::from_hours(2)).as_second(),
+            500_000_000,
+        )
+        .unwrap();
+        let line = |result: EventResult, ts: jiff::Timestamp| {
             let mut event = test_event("c", result, 1, 1, 1, "k");
             event.ts = ts;
             serde_json::to_string(&event).unwrap() + "\n"
         };
         // Hits before the window, misses inside it.
         for before in [
-            since - chrono::Duration::hours(1),
-            since - chrono::Duration::milliseconds(200),
+            since - jiff::SignedDuration::from_hours(1),
+            since - jiff::SignedDuration::from_millis(200),
         ] {
             let lines = [
                 line(EventResult::LocalHit, before),
-                line(EventResult::Miss, since + chrono::Duration::minutes(30)),
+                line(
+                    EventResult::Miss,
+                    since + jiff::SignedDuration::from_mins(30),
+                ),
             ];
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
             archive_dropped_events(&log_path, &refs, now, ArchiveLimits::default()).unwrap();
@@ -2623,12 +2805,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("events.jsonl");
         let archive = event_archive_dir(&log_path);
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let archive_misses = |count: i64| {
             let lines: Vec<String> = (0..count)
                 .map(|i| {
                     let mut event = test_event("c", EventResult::Miss, 1, 1, 1, "k");
-                    event.ts = now - chrono::Duration::minutes(10 * count + i);
+                    event.ts = now - jiff::SignedDuration::from_mins(10 * count + i);
                     serde_json::to_string(&event).unwrap() + "\n"
                 })
                 .collect();
@@ -2673,10 +2855,10 @@ mod tests {
     fn alternating_stats_windows_reuse_their_own_complete_totals() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.jsonl");
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         for age in [2, 1] {
             let mut event = test_event("archived", EventResult::Miss, 1, 2, 3, "k");
-            event.ts = now - chrono::Duration::hours(age);
+            event.ts = now - jiff::SignedDuration::from_hours(age);
             let line = serde_json::to_string(&event).unwrap() + "\n";
             archive_dropped_events(&log, &[&line], now, ArchiveLimits::default()).unwrap();
         }
@@ -2713,9 +2895,9 @@ mod tests {
     fn a_shared_stats_memo_reuses_a_completed_window() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.jsonl");
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let mut event = test_event("memo", EventResult::Miss, 1, 2, 3, "k");
-        event.ts = now - chrono::Duration::hours(1);
+        event.ts = now - jiff::SignedDuration::from_hours(1);
         let line = serde_json::to_string(&event).unwrap() + "\n";
         archive_dropped_events(&log, &[&line], now, ArchiveLimits::default()).unwrap();
         let segments = archive_segments(&log);
@@ -2735,10 +2917,10 @@ mod tests {
     fn a_broken_edge_segment_cannot_add_its_decoded_prefix_to_stats() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.jsonl");
-        let now = Utc::now();
-        let since = now - chrono::Duration::hours(1);
+        let now = jiff::Timestamp::now();
+        let since = now - jiff::SignedDuration::from_hours(1);
         let mut event = test_event("edge", EventResult::Miss, 1, 2, 3, "k");
-        event.ts = since + chrono::Duration::minutes(10);
+        event.ts = since + jiff::SignedDuration::from_mins(10);
         event.crate_name = "long_edge_".repeat(2048);
         let line = serde_json::to_string(&event).unwrap() + "\n";
         let mut frame = zstd::encode_all(line.repeat(4).as_bytes(), 3).unwrap();
@@ -2749,8 +2931,8 @@ mod tests {
         fs::create_dir_all(&archive).unwrap();
         let path = archive.join(format!(
             "{:011}-{:011}-1-1.jsonl.zst",
-            event.ts.timestamp(),
-            since.timestamp()
+            event.ts.as_second(),
+            since.as_second()
         ));
         fs::write(&path, frame).unwrap();
         // Prove that the decoder delivered records before its frame error.
@@ -2764,16 +2946,18 @@ mod tests {
         assert_eq!(stats.misses, 0);
         let segments = archive_segments_since(&log, event.ts);
         assert_eq!(segments.len(), 1, "the exact newest timestamp is included");
-        assert!(archive_segments_since(&log, event.ts + chrono::Duration::seconds(1)).is_empty());
+        assert!(
+            archive_segments_since(&log, event.ts + jiff::SignedDuration::from_secs(1)).is_empty()
+        );
     }
 
     #[test]
     fn a_failed_segment_is_retried_instead_of_becoming_a_cached_zero() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.jsonl");
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let mut event = test_event("retry", EventResult::Miss, 1, 2, 3, "k");
-        event.ts = now - chrono::Duration::hours(1);
+        event.ts = now - jiff::SignedDuration::from_hours(1);
         let line = serde_json::to_string(&event).unwrap() + "\n";
         archive_dropped_events(&log, &[&line], now, ArchiveLimits::default()).unwrap();
         let segments = archive_segments(&log);
@@ -2797,10 +2981,10 @@ mod tests {
     fn streaming_a_broken_segment_discards_its_already_decoded_records() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("events.jsonl");
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let mut archived = test_event("large_record", EventResult::Miss, 1, 2, 3, "k");
         archived.crate_name = "large_record_".repeat(2048);
-        archived.ts = now - chrono::Duration::hours(1);
+        archived.ts = now - jiff::SignedDuration::from_hours(1);
         let line = serde_json::to_string(&archived).unwrap() + "\n";
         let mut frame = zstd::encode_all(line.repeat(4).as_bytes(), 3).unwrap();
         let mut broken = zstd::encode_all(line.as_bytes(), 3).unwrap();
@@ -2808,7 +2992,7 @@ mod tests {
         frame.extend(broken);
         let archive = event_archive_dir(&log);
         fs::create_dir_all(&archive).unwrap();
-        let second = archived.ts.timestamp();
+        let second = archived.ts.as_second();
         fs::write(
             archive.join(format!("{second:011}-{second:011}-1-1.jsonl.zst")),
             frame,
@@ -2824,7 +3008,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(decoded.iter().any(Result::is_ok));
         assert!(decoded.iter().any(Result::is_err));
-        let events = read_events_since(&log, now - chrono::Duration::days(1)).unwrap();
+        let events = read_events_since(&log, now - jiff::SignedDuration::from_hours(24)).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].crate_name, "live");
     }
@@ -2832,12 +3016,12 @@ mod tests {
     #[test]
     fn the_stats_memo_stays_bounded_across_many_archives() {
         let dir = tempfile::tempdir().unwrap();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let mut memo = Vec::new();
         for i in 0..12 {
             let log = dir.path().join(format!("events-{i}.jsonl"));
             let mut event = test_event("bounded", EventResult::Miss, 1, 2, 3, "k");
-            event.ts = now - chrono::Duration::hours(1);
+            event.ts = now - jiff::SignedDuration::from_hours(1);
             let line = serde_json::to_string(&event).unwrap() + "\n";
             archive_dropped_events(&log, &[&line], now, ArchiveLimits::default()).unwrap();
             assert_eq!(
@@ -2856,13 +3040,13 @@ mod tests {
         let log = dir.path().join("events.jsonl");
         let archive = event_archive_dir(&log);
         fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        let old = now.timestamp() - 11;
+        let now = jiff::Timestamp::now();
+        let old = now.as_second() - 11;
         let path = archive.join(format!("{old:011}-{old:011}-1-1.jsonl.zst"));
         fs::write(&path, b"1234").unwrap();
         prune_event_archive(&log, now, 10, 100);
         assert!(!path.exists());
-        let current = now.timestamp();
+        let current = now.as_second();
         let path = archive.join(format!("{current:011}-{current:011}-1-1.jsonl.zst"));
         fs::write(&path, b"1234").unwrap();
         prune_event_archive(&log, now, 10, 3);
@@ -2884,12 +3068,12 @@ mod tests {
         let log = dir.path().join("events.jsonl");
         let archive = event_archive_dir(&log);
         fs::create_dir_all(&archive).unwrap();
-        let now = Utc::now();
-        let two_days = (now - chrono::Duration::days(2)).timestamp();
+        let now = jiff::Timestamp::now();
+        let two_days = (now - jiff::SignedDuration::from_hours(24 * 2)).as_second();
         let old = archive.join(format!("{two_days:011}-{two_days:011}-1-1.jsonl.zst"));
         let line = |hours| {
             let mut event = test_event("c", EventResult::Miss, 1, 1, 1, "k");
-            event.ts = now - chrono::Duration::hours(hours);
+            event.ts = now - jiff::SignedDuration::from_hours(hours);
             serde_json::to_string(&event).unwrap() + "\n"
         };
 
@@ -2901,7 +3085,7 @@ mod tests {
             max_bytes: 512 << 20,
         };
         // A later rotation, so its segment gets its own name.
-        let later = now + chrono::Duration::seconds(1);
+        let later = now + jiff::SignedDuration::from_secs(1);
         archive_dropped_events(&log, &[line(1).as_str()], later, one_day).unwrap();
         assert!(!old.exists());
         assert_eq!(archive_segments(&log).len(), 2);
@@ -2943,6 +3127,10 @@ mod tests {
 
     #[test]
     fn test_compute_stats() {
+        let mut declined = test_event("f", EventResult::Skipped, 21, 0, 0, "k5");
+        declined.skip_reason = "admission-threshold".into();
+        let mut keyless = test_event("keyless", EventResult::Skipped, 80, 70, 0, "");
+        keyless.skip_reason = "missing-dep-info".into();
         let events = vec![
             test_event("a", EventResult::LocalHit, 10, 300, 100, "k1"),
             test_event("b", EventResult::PrefetchHit, 5, 250, 150, "k1b"),
@@ -2950,7 +3138,9 @@ mod tests {
             test_event("dup", EventResult::Dup, 700, 650, 400, "kdup"),
             test_event("d", EventResult::Miss, 1000, 950, 500, "k3"),
             test_event("e", EventResult::Error, 5, 0, 0, "k4"),
-            test_event("f", EventResult::Skipped, 0, 0, 0, "k5"),
+            declined,
+            keyless,
+            test_event("legacy", EventResult::Skipped, 45, 40, 0, "k6"),
             test_event("g", EventResult::Passthrough, 25, 0, 0, ""),
         ];
 
@@ -2959,14 +3149,15 @@ mod tests {
         assert_eq!(stats.prefetch_hits, 1);
         assert_eq!(stats.remote_hits, 1);
         assert_eq!(stats.dups, 1);
-        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.misses, 2);
         assert_eq!(stats.errors, 1);
         assert_eq!(stats.total_size, 1350);
-        assert_eq!(stats.total_elapsed_ms, 1770);
+        assert_eq!(stats.total_elapsed_ms, 1791);
         assert_eq!(stats.hit_elapsed_ms, 65);
-        assert_eq!(stats.miss_elapsed_ms, 1700);
+        assert_eq!(stats.miss_elapsed_ms, 1721);
         assert_eq!(stats.hit_compile_time_ms, 1450);
-        assert_eq!(stats.miss_compile_time_ms, 1600);
+        assert_eq!(stats.miss_compile_time_ms, 1621);
+        assert_eq!(stats.waited_other_elapsed_ms, 0);
     }
 
     #[test]
@@ -3582,6 +3773,51 @@ mod tests {
             actual_polled.last()
         );
     }
+
+    #[test]
+    fn compute_stats_counts_the_scheduler_waits_of_passthrough_skipped_and_failed_runs() {
+        // Distinct powers of two per field: a dropped or doubled event changes each sum it enters.
+        let mut passthrough = BuildEvent::new_for_test("seed", EventResult::Passthrough);
+        passthrough.passthrough_reason = "adaptive seed".into();
+        passthrough.elapsed_ms = 64;
+        passthrough.flight_wait_ms = 1;
+        passthrough.permit_wait_ms = 128;
+        let mut keyless = BuildEvent::new_for_test("keyless", EventResult::Skipped);
+        keyless.elapsed_ms = 128;
+        keyless.flight_wait_ms = 2;
+        keyless.permit_wait_ms = 16;
+        // A keyed skip is already a miss: counted once, as a miss.
+        let mut keyed = test_event("keyed", EventResult::Skipped, 256, 0, 0, "k");
+        keyed.skip_reason = "admission-threshold".into();
+        keyed.flight_wait_ms = 4;
+        keyed.permit_wait_ms = 32;
+        // A compile that waited, then failed: its time is outside hit and miss time.
+        let mut failed = BuildEvent::new_for_test("failed", EventResult::Error);
+        failed.elapsed_ms = 512;
+        failed.permit_wait_ms = 64;
+        // A pass-through that took no permit stays out of the waited time.
+        let mut idle = BuildEvent::new_for_test("idle", EventResult::Passthrough);
+        idle.elapsed_ms = 1024;
+
+        let idle_clone = idle.clone();
+        let stats = compute_stats(&[passthrough, keyless, keyed, failed, idle]);
+        assert_eq!(stats.total_flight_wait_ms, 7);
+        assert_eq!(stats.total_permit_wait_ms, 240);
+        assert_eq!(stats.waited_other_elapsed_ms, 704);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.miss_elapsed_ms, 256);
+        assert_eq!(stats.total_elapsed_ms, 768);
+        assert_eq!(stats.longest_scheduler_wait.unwrap().crate_name, "seed");
+
+        // A pass-through that took no permit has no longest wait.
+        assert!(
+            compute_stats(&[idle_clone])
+                .longest_scheduler_wait
+                .is_none()
+        );
+    }
+
     #[test]
     fn stats_keep_the_longest_wait_and_its_original_decisions_across_segments() {
         use kache_protocol::{SchedulerDecision, SchedulerOutcome, SchedulerPhase};

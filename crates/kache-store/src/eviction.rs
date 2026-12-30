@@ -68,9 +68,8 @@ pub struct EntryFeatures {
     pub committed: bool,
     /// What a miss on this entry would cost to rebuild, in milliseconds
     /// (kunobi-ninja/kache#594). `0` means unknown — either a pre-#594 entry
-    /// not yet backfilled, or a compile too fast to register. No policy ships
-    /// today that reads this; it is here so a value-aware policy can be
-    /// written and shadow-evaluated against the current one.
+    /// not yet backfilled, or a compile too fast to register.
+    /// [`size_pressure_score`] gives an unknown cost unit weight.
     pub compile_time_ms: i64,
     /// Physical bytes evicting this entry would actually free right now:
     /// the sizes of blobs it holds every remaining reference to
@@ -86,6 +85,12 @@ pub struct EntryFeatures {
     /// an automatic sweep; always false for a sweep the user asked for.
     /// Eviction keeps it (kunobi-ninja/kache#1008).
     pub recently_imported: bool,
+    /// Built from a registry package version that no tracked checkout's
+    /// `Cargo.lock` lists any more. A deleted worktree can cause this too.
+    pub outdated: bool,
+    /// A program or test executable, but not a build script, which builds
+    /// share as often as libraries.
+    pub executable: bool,
 }
 
 /// Ranks or filters eviction candidates. Pure: no I/O, no store mutation.
@@ -100,9 +105,9 @@ pub trait EvictionPolicy {
 
 /// Priority score for size-pressure eviction; **lower is evicted first**.
 ///
-/// `(hit_count + 1) / (idle_hours * reclaimable_mb)` — prefers evicting stale,
-/// rarely-hit entries whose removal actually frees bytes, degrading to LRU
-/// with a size tiebreaker when ages are similar. The size term is the entry's
+/// `(hit_count + 1) * sqrt(1 + compile_seconds) / (idle_hours * reclaimable_mb)`
+/// prefers evicting stale, rarely-hit entries whose removal frees bytes.
+/// The size term is the entry's
 /// *marginal reclaimable* bytes (blobs it holds the last references to), not
 /// its logical size: a 500 MB entry whose blobs are all shared frees nothing,
 /// while a 200 MB entry with unique blobs frees 200 MB, and a size-pressure
@@ -113,32 +118,111 @@ pub trait EvictionPolicy {
 /// from dividing by zero — a fully-shared entry thus ranks as if it were
 /// tiny, i.e. last among equally stale candidates.
 ///
-/// Note this score has no notion of what an entry costs to *rebuild*; see #594.
+/// Protected fresh entries keep their original order during a burst of builds.
+/// For the others, sublinear weighting limits the influence of a single
+/// compile measured under contention. Unknown costs retain unit weight.
+///
+/// The score falls in proportion to size, so on its own it ranks a large
+/// entry stored minutes ago below a small one idle for a week.
+/// [`SizePressurePolicy`] therefore ranks entries stored or hit in the last
+/// two hours after stale ones, except executables that were never hit; its
+/// docs give the full order.
 pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     let idle = e.idle_hours.max(0.01);
     let bytes = e.reclaimable_bytes.unwrap_or(e.size);
     let size_mb = (bytes as f64 / 1_048_576.0).max(0.001);
-    (e.hit_count as f64 + 1.0) / (idle * size_mb)
+    let rebuild = if is_protected(e) {
+        1.0
+    } else {
+        (1.0 + e.compile_time_ms.max(0) as f64 / 1000.0).sqrt()
+    };
+    (e.hit_count as f64 + 1.0) * rebuild / (idle * size_mb)
 }
 
-/// Size-pressure eviction: rank every entry by [`size_pressure_score`].
+/// How long after its last store or hit an entry counts as fresh.
+///
+/// Another checkout of the same revision usually asks for an output within
+/// this window: worktrees of one branch build in turn, and a test run
+/// follows its build. Two hours covers that wait. It is still short enough
+/// that the stale part of a store at its cap holds what one sweep frees.
+const FRESH_ENTRY_HOURS: f64 = 2.0;
+
+/// Whether `e` was stored or hit within [`FRESH_ENTRY_HOURS`]. A clock
+/// skewed into the future reads as fresh.
+pub(crate) fn is_fresh(e: &EntryFeatures) -> bool {
+    e.idle_hours < FRESH_ENTRY_HOURS
+}
+
+/// Whether `e` keeps its place behind the stale entries. A [fresh](is_fresh)
+/// executable earns it with its first hit. Without that condition one build
+/// that writes many large test executables pushes every stale entry out,
+/// including the small libraries that later builds reuse.
+fn is_protected(e: &EntryFeatures) -> bool {
+    is_fresh(e) && (!e.executable || e.hit_count > 0)
+}
+
+/// The size-pressure order of `e`; **lower is evicted first**: obsolete
+/// entries, then the others before [protected](is_protected) ones, ordered within
+/// each tier by [`size_pressure_score`]. Fresh entries can still be evicted,
+/// so a store full of them still frees bytes.
+fn size_pressure_rank(e: &EntryFeatures) -> (bool, bool, f64) {
+    // A short-lived worktree can disappear between daily builds. Keep
+    // measured dependencies in the normal ranking for that interval.
+    let obsolete = e.outdated && (e.compile_time_ms <= 0 || e.idle_hours >= 24.0);
+    (!obsolete, is_protected(e), size_pressure_score(e))
+}
+
+/// Size-pressure eviction: obsolete entries first, then entries idle for two
+/// hours or more and executables never hit, then the remaining entries stored
+/// or hit in the last two hours. [`size_pressure_score`] orders the entries
+/// within each group.
 pub struct SizePressurePolicy;
+
+/// The live size-pressure ranking, as eviction records name it. Rename it
+/// when the ranking changes: the #594 comparison reads only records of the
+/// current name, so victims of two rankings are never pooled.
+pub const SIZE_PRESSURE_POLICY: &str = "size-pressure-first-hit";
 
 impl EvictionPolicy for SizePressurePolicy {
     fn name(&self) -> &'static str {
-        "size-pressure"
+        SIZE_PRESSURE_POLICY
     }
 
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
-        let mut ranked: Vec<&EntryFeatures> = candidates.iter().collect();
-        // Total order: NaN cannot arise from the clamped score, but sort_by
-        // demands a total comparator, so fall back to Equal rather than panic.
-        ranked.sort_by(|a, b| {
-            size_pressure_score(a)
-                .partial_cmp(&size_pressure_score(b))
-                .unwrap_or(Ordering::Equal)
-        });
-        ranked.into_iter().map(|e| e.key.clone()).collect()
+        RevisionPressurePolicy::default().select(candidates)
+    }
+}
+
+pub(crate) const LARGE_REVISION_BYTES: i64 = 32 << 20;
+
+#[derive(Default)]
+pub(crate) struct RevisionPressurePolicy {
+    pub superseded: std::collections::HashSet<String>,
+}
+
+impl EvictionPolicy for RevisionPressurePolicy {
+    fn name(&self) -> &'static str {
+        SizePressurePolicy.name()
+    }
+
+    fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
+        let mut ranked: Vec<_> = candidates
+            .iter()
+            .map(|e| {
+                let (current, fresh, score) = size_pressure_rank(e);
+                let superseded = !fresh
+                    && e.hit_count == 0
+                    && e.reclaimable_bytes
+                        .is_some_and(|n| n >= LARGE_REVISION_BYTES)
+                    && self.superseded.contains(&e.key);
+                // One reuse doubles the baseline score. Give a superseded
+                // build the inverse adjustment so rebuild cost still matters.
+                let adjusted = if superseded { score * 0.5 } else { score };
+                ((current, fresh, adjusted), &e.key)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        ranked.into_iter().map(|(_, key)| key.clone()).collect()
     }
 }
 
@@ -352,6 +436,8 @@ mod tests {
             reclaimable_bytes: None,
             recently_accessed: false,
             recently_imported: false,
+            outdated: false,
+            executable: false,
         }
     }
 
@@ -367,8 +453,142 @@ mod tests {
         assert_eq!(order, vec!["big", "small"]);
     }
 
-    /// A just-accessed entry (idle ~0) and a zero-size entry must not produce a
-    /// division blow-up — the reason the SQL carried MAX() clamps.
+    #[test]
+    fn revision_priority_requires_stale_unused_and_exclusive_bytes() {
+        let policy = RevisionPressurePolicy {
+            superseded: ["old".to_owned()].into(),
+        };
+        let current = feat("current", 40 << 20, 0, 2.0);
+        for (hits, age, bytes, first) in [
+            (0, 2.0, Some(32 << 20), "old"),
+            (1, 2.0, Some(32 << 20), "current"),
+            (0, 1.9, Some(32 << 20), "current"),
+            (0, 2.0, Some((32 << 20) - 1), "current"),
+            (0, 2.0, Some(0), "current"),
+            (0, 2.0, None, "current"),
+        ] {
+            let mut old = feat("old", 32 << 20, hits, age);
+            old.reclaimable_bytes = bytes;
+            assert_eq!(policy.select(&[old, current.clone()])[0], first);
+        }
+        let mut costly = feat("old", 32 << 20, 0, 2.0);
+        costly.reclaimable_bytes = Some(32 << 20);
+        costly.compile_time_ms = 300_000;
+        assert_eq!(policy.select(&[costly, current])[0], "current");
+    }
+
+    #[test]
+    fn missing_lockfile_does_not_demote_a_recent_measured_dependency() {
+        let mut dependency = feat("dependency", 1 << 20, 0, 6.5);
+        dependency.outdated = true;
+        dependency.compile_time_ms = 8000;
+        let local = feat("local", 64 << 20, 0, 4.0);
+        for (age, first) in [(6.5, "local"), (23.99, "local"), (24.0, "dependency")] {
+            dependency.idle_hours = age;
+            let order = SizePressurePolicy.select(&[dependency.clone(), local.clone()]);
+            assert_eq!(order[0], first);
+        }
+    }
+
+    #[test]
+    fn rebuild_cost_offsets_size_without_overriding_age_hits_or_freshness() {
+        let mut expensive = feat("expensive", 8 << 20, 0, 6.0);
+        expensive.compile_time_ms = 15_000;
+        let mut cheap = feat("cheap", 4 << 20, 0, 6.0);
+        cheap.compile_time_ms = 100;
+        assert!(size_pressure_score(&expensive) > size_pressure_score(&cheap));
+        cheap.hit_count = 3;
+        assert!(size_pressure_score(&expensive) < size_pressure_score(&cheap));
+        cheap.hit_count = 0;
+        expensive.idle_hours = 48.0;
+        assert!(size_pressure_score(&expensive) < size_pressure_score(&cheap));
+        cheap.idle_hours = 1.0;
+        expensive.compile_time_ms = i64::MAX;
+        assert_eq!(
+            SizePressurePolicy.select(&[cheap, expensive])[0],
+            "expensive"
+        );
+    }
+
+    /// Idle hours times MiB divide the score, and `sqrt(1 + seconds)`
+    /// multiplies it: three seconds of compile time double it.
+    #[test]
+    fn size_pressure_score_uses_mebibytes_and_seconds() {
+        let unknown = feat("unknown", 8 << 20, 0, 6.0);
+        assert_eq!(size_pressure_score(&unknown), 1.0 / 48.0);
+        let mut measured = unknown.clone();
+        measured.compile_time_ms = 3000;
+        assert_eq!(
+            size_pressure_score(&measured),
+            2.0 * size_pressure_score(&unknown)
+        );
+    }
+
+    #[test]
+    fn size_pressure_takes_outdated_entries_first_then_by_score() {
+        let hot_outdated = EntryFeatures {
+            outdated: true,
+            ..feat("hot-outdated", 1 << 20, 50, 0.5)
+        };
+        let stale_current = feat("stale-current", 500 << 20, 0, 400.0);
+        let small_outdated = EntryFeatures {
+            outdated: true,
+            ..feat("small-outdated", 1 << 10, 0, 1.0)
+        };
+        let order = SizePressurePolicy.select(&[stale_current, hot_outdated, small_outdated]);
+        // Among outdated entries the usual score decides: a tiny entry frees
+        // too little to go before a larger one.
+        assert_eq!(
+            order,
+            vec!["hot-outdated", "small-outdated", "stale-current"]
+        );
+    }
+
+    /// A large output stored minutes ago goes after every stale entry,
+    /// however small: another checkout is about to ask for it. Among fresh
+    /// entries the score still decides.
+    #[test]
+    fn size_pressure_takes_stale_entries_before_fresh_large_ones() {
+        let fresh_big = feat("fresh-big", 700 << 20, 0, 0.3);
+        let stale_small = feat("stale-small", 1 << 20, 0, 150.0);
+        let fresh_small = feat("fresh-small", 1 << 20, 0, 0.3);
+        assert!(size_pressure_score(&fresh_big) < size_pressure_score(&stale_small));
+        let order = SizePressurePolicy.select(&[fresh_small, fresh_big, stale_small]);
+        assert_eq!(order, vec!["stale-small", "fresh-big", "fresh-small"]);
+    }
+
+    /// A fresh executable that was never hit competes with the stale entries.
+    /// One that was hit, and any fresh library, stays behind them.
+    #[test]
+    fn size_pressure_protects_a_fresh_executable_only_after_a_hit() {
+        let mut unused = feat("unused-executable", 200 << 20, 0, 1.0);
+        unused.executable = true;
+        let mut reused = feat("reused-executable", 200 << 20, 1, 1.0);
+        reused.executable = true;
+        let library = feat("fresh-library", 200 << 20, 0, 1.0);
+        let stale = feat("stale-reused", 1 << 20, 1, 150.0);
+        let order = SizePressurePolicy.select(&[stale, reused, library, unused]);
+        assert_eq!(
+            order,
+            [
+                "unused-executable",
+                "stale-reused",
+                "fresh-library",
+                "reused-executable"
+            ]
+        );
+    }
+
+    /// Freshness ends at exactly two hours idle. An entry with a negative
+    /// idle time, from a clock skewed into the future, counts as fresh.
+    #[test]
+    fn is_fresh_ends_at_fresh_entry_hours() {
+        assert!(is_fresh(&feat("just-below", 1 << 20, 0, 1.99)));
+        assert!(!is_fresh(&feat("exactly", 1 << 20, 0, 2.0)));
+        assert!(!is_fresh(&feat("just-above", 1 << 20, 0, 2.01)));
+        assert!(is_fresh(&feat("future-clock", 1 << 20, 0, -3.0)));
+    }
+
     #[test]
     fn size_pressure_score_is_finite_at_the_clamps() {
         assert!(size_pressure_score(&feat("fresh", 1024, 0, 0.0)).is_finite());
@@ -609,6 +829,8 @@ mod tests {
                             reclaimable_bytes: [None, Some(0), Some(size)][reclaim as usize],
                             recently_accessed: false,
                             recently_imported: false,
+                            outdated: false,
+                            executable: false,
                         },
                     )
                     .collect()
@@ -632,16 +854,16 @@ mod tests {
                 (list, shuffled) in candidates().prop_flat_map(|c| (Just(c.clone()), Just(c).prop_shuffle())),
             ) {
                 let score = |key: &String| {
-                    size_pressure_score(list.iter().find(|e| &e.key == key).unwrap())
+                    size_pressure_rank(list.iter().find(|e| &e.key == key).unwrap())
                 };
                 let ranked = SizePressurePolicy.select(&list);
                 prop_assert_eq!(&ranked, &SizePressurePolicy.select(&list));
                 let mut keys = ranked.clone();
                 keys.sort();
                 prop_assert_eq!(keys, list.iter().map(|e| e.key.clone()).collect::<Vec<_>>());
-                let scores: Vec<f64> = ranked.iter().map(score).collect();
+                let scores: Vec<_> = ranked.iter().map(score).collect();
                 prop_assert!(scores.is_sorted(), "{scores:?}");
-                let reordered: Vec<f64> = SizePressurePolicy.select(&shuffled).iter().map(score).collect();
+                let reordered: Vec<_> = SizePressurePolicy.select(&shuffled).iter().map(score).collect();
                 prop_assert_eq!(scores, reordered);
 
                 let duplicates = DuplicatePolicy.select(&list);

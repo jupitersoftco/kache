@@ -194,6 +194,73 @@ jobs:
           path: tmp/llvm-cov/html
           retention-days: 14
 
+  freebsd:
+    # FreeBSD builds from source but ships no release artifact. Clippy checks
+    # the workspace against a pinned FreeBSD base system so it keeps
+    # compiling. Nothing runs on FreeBSD itself. The C dependencies (aws-lc,
+    # ring, SQLite, zstd) compile even under clippy, hence clang and the
+    # sysroot. The archive URL serves releases after their end of life.
+    name: Check (FreeBSD)
+    runs-on: ${{ fromJSON(!github.event.repository.private && '"ubuntu-latest"' || vars.CI_RUNNER_LINUX) }}
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.tests == 'true'
+    timeout-minutes: 95
+    env:
+      FREEBSD_RELEASE: 14.5-RELEASE
+      FREEBSD_BASE_SHA256: d16b68fe0e9e136ce67ab1084042c848bbffecd1eb295f206bd1c6785deb45a4
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          install: true
+          version: 2026.6.9
+          install_args: rust
+          cache: false
+      - name: Cache the FreeBSD base archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/freebsd-base.txz
+          key: freebsd-base-${{ env.FREEBSD_BASE_SHA256 }}
+      - name: Prepare the FreeBSD sysroot
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/freebsd-base.txz"
+          verify_base() {
+            echo "$FREEBSD_BASE_SHA256  $base" | sha256sum -c -
+          }
+          fetch_base() {
+            echo "Downloading $1"
+            curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 \
+              --max-time 1800 --write-out 'HTTP %{http_code}, %{size_download} bytes in %{time_total}s\n' \
+              -o "$base" "$1" && verify_base
+          }
+          # At 100 KiB/s the 155 MiB archive takes about 27 minutes per mirror.
+          if [[ ! -f "$base" ]] || ! verify_base; then
+            fetch_base "https://download.freebsd.org/releases/amd64/$FREEBSD_RELEASE/base.txz" ||
+              fetch_base "https://archive.freebsd.org/old-releases/amd64/$FREEBSD_RELEASE/base.txz"
+          fi
+          sysroot="$RUNNER_TEMP/freebsd-sysroot"
+          mkdir -p "$sysroot"
+          tar -xf "$base" -C "$sysroot" ./lib ./usr/include ./usr/lib
+          echo "FREEBSD_SYSROOT=$sysroot" >> "$GITHUB_ENV"
+        timeout-minutes: 65
+      - name: Clippy for x86_64-unknown-freebsd
+        env:
+          RUSTC_WRAPPER: ""
+          RUSTC_WORKSPACE_WRAPPER: ""
+          CC_x86_64_unknown_freebsd: clang
+          CXX_x86_64_unknown_freebsd: clang++
+          AR_x86_64_unknown_freebsd: ar
+        run: |
+          set -euo pipefail
+          flags="--target=x86_64-unknown-freebsd${FREEBSD_RELEASE%%-*} --sysroot=$FREEBSD_SYSROOT"
+          export CFLAGS_x86_64_unknown_freebsd="$flags"
+          export CXXFLAGS_x86_64_unknown_freebsd="$flags"
+          rustup target add x86_64-unknown-freebsd
+          cargo clippy --locked --workspace --all-targets \
+            --target x86_64-unknown-freebsd -- -D warnings
+        timeout-minutes: 30
+
   # Plan a bounded changed-line mutation matrix. Large Rust PRs can expose
   # hundreds of mutants; one in-place cargo-mutants process is deliberately
   # serial and cannot finish that scope inside a useful CI timeout.
@@ -632,8 +699,6 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
       - name: Check routes and source parity
         run: bash scripts/check-docs.sh
-      - name: Test documentation install pins
-        run: python3 scripts/test-docs.py
       - name: Keep working notes out of the repository
         run: |
           tracked=$(git ls-files -- notes docs/internal)
@@ -823,7 +888,9 @@ jobs:
     if: github.event_name != 'pull_request' || needs.changes.outputs.nix == 'true'
     # A cold macOS build compiles the optimized binary and tests separately;
     # allow time for the full test suite after both compilations finish.
-    timeout-minutes: ${{ matrix.os == 'macOS' && 75 || 40 }}
+    # Successful runs on hosted Macs took 49-72 minutes in November 2026, and
+    # compiling the release tests alone took 48-62.
+    timeout-minutes: ${{ matrix.os == 'macOS' && 100 || 40 }}
     strategy:
       fail-fast: false
       matrix:
@@ -852,11 +919,28 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         if: runner.environment != 'self-hosted' || runner.os != 'macOS'
         timeout-minutes: 10
-      - name: Restore Nix store
+        # Keep warm builds until cache-nix-action supports the 3.25.0 store.
+        with:
+          source-tag: v3.24.5
+      # cache-nix-action v7 copies ValidPaths by position into nine columns.
+      # https://github.com/nix-community/cache-nix-action/issues/372
+      - name: Check Nix store cache compatibility
+        id: nix_schema
         if: runner.environment != 'self-hosted' || runner.os != 'macOS'
+        shell: bash
+        run: |
+          if columns=$(sudo -n sqlite3 -readonly /nix/var/nix/db/db.sqlite \
+              "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info('ValidPaths') ORDER BY cid)") &&
+              [[ "$columns" == "id,path,hash,registrationTime,deriver,narSize,ultimate,sigs,ca" ]]; then
+            echo "compatible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Nix store cache because the ValidPaths schema is incompatible or unreadable."
+          fi
+      - name: Restore Nix store
+        if: steps.nix_schema.outputs.compatible == 'true'
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}
+          primary-key: nix-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}
           # PRs can read the default branch cache; only main replenishes it.
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # `--all-systems` is the point: without it the check only evaluates the
@@ -1169,10 +1253,9 @@ jobs:
             "$RUNNER_TEMP/mise-state"
           rm -rf "$RUNNER_TEMP/mise"
           # Fresh, per-(instance,run) scratch for mise-action's download/extract,
-          # exported as MISE_DL_TMPDIR for the install step below. On Windows
-          # mise-action extracts with chocolatey `unzip.exe`, which can prompt
-          # on overwrite and hang forever in CI (no stdin). Use a unique path;
-          # Windows ignores $TMPDIR, so the install step also sets %TEMP%/%TMP%.
+          # exported as MISE_DL_TMPDIR for the install step below. Use a
+          # unique path per runner and attempt. On Windows the install step
+          # supplies %TEMP%/%TMP% too.
           safe_runner=$(printf '%s' "$RUNNER_NAME" | tr -c 'A-Za-z0-9_.-' '_')
           rm -rf "$RUNNER_TEMP"/mise-dl-"$safe_runner"-* 2>/dev/null || true
           mise_dl="$RUNNER_TEMP/mise-dl-$safe_runner-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -1183,6 +1266,10 @@ jobs:
           echo "MISE_DATA_DIR=$RUNNER_TEMP/mise-data" >> "$GITHUB_ENV"
           echo "MISE_CACHE_DIR=$RUNNER_TEMP/mise-cache" >> "$GITHUB_ENV"
           echo "MISE_STATE_DIR=$RUNNER_TEMP/mise-state" >> "$GITHUB_ENV"
+      - name: Ensure mise can extract ZIPs on Windows
+        if: env.RUN_E2E == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ensure-mise-unzip.ps1
       # `cache: false` keeps this a reproducible clean install. The state dirs
       # above are fresh per job, so there are no old shims to repair.
       # mise installs rust + sccache (the latter backs the
@@ -1521,6 +1608,9 @@ jobs:
           echo "MISE_DATA_DIR=$RUNNER_TEMP/mise-data" >> "$GITHUB_ENV"
           echo "MISE_CACHE_DIR=$RUNNER_TEMP/mise-cache" >> "$GITHUB_ENV"
           echo "MISE_STATE_DIR=$RUNNER_TEMP/mise-state" >> "$GITHUB_ENV"
+      - name: Ensure mise can extract ZIPs on Windows
+        shell: pwsh
+        run: ./scripts/ensure-mise-unzip.ps1
       - name: Install Rust via mise
         uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
         env:

@@ -179,6 +179,51 @@ fn changed_timestamp(hermetic: bool, directory: bool) {
 }
 
 #[test]
+fn damaged_sealed_output_falls_back_to_the_original_generated_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    fixture(&source, false);
+    std::fs::write(
+        source.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rerun-if-changed=build.rs");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::write(out.join("generated"), "original").unwrap();
+    }"#,
+    )
+    .unwrap();
+    let consumer = source.join("src/main.rs");
+    let print =
+        r#"fn main() { println!("{}", include_str!(concat!(env!("OUT_DIR"), "/generated"))); }"#;
+    std::fs::write(&consumer, print).unwrap();
+    let cache = root.join("cache");
+    configure(&cache);
+    let _daemon = DaemonGuard::new(kache_binary(), &cache);
+    build(&source, &root.join("t0"), &cache, true, false, "original");
+    build(&source, &root.join("t1"), &cache, true, false, "original");
+    let tree = cache.join("out-dirs/v2");
+    let pattern = format!(
+        "{}/**/generated",
+        glob::Pattern::escape(tree.to_str().unwrap())
+    );
+    let shared = glob::glob(&pattern).unwrap().next().unwrap().unwrap();
+    let permissions = shared.metadata().unwrap().permissions();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&shared, "modified").unwrap();
+    std::fs::set_permissions(&shared, permissions).unwrap();
+    // Make rustc consume the generated file again in a fresh target.
+    std::fs::write(&consumer, format!("{print}\n// new consumer")).unwrap();
+    build(&source, &root.join("t2"), &cache, true, false, "original");
+    assert_eq!(
+        std::fs::read(&shared).unwrap(),
+        b"modified",
+        "existing consumers keep their tree"
+    );
+}
+
+#[test]
 fn declared_file_timestamp_changes_do_not_replay_stale_outputs() {
     changed_timestamp(false, false);
 }
@@ -422,13 +467,7 @@ fn a_fresh_unpack_in_the_cargo_home_keeps_the_script_run() {
     let cargo_home = root.join("home");
     let data = registry_fixture(&source, &cargo_home).join("data");
     let cache = root.join("cache");
-    let config = configure(&cache);
-    let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        format!("{text}build_script_omit_cargo_source_dir_mtime=true\n"),
-    )
-    .unwrap();
+    configure(&cache);
     let _daemon = DaemonGuard::new(kache_binary(), &cache);
     let home = Some(cargo_home.as_path());
     let old = OLD.to_string();
@@ -443,8 +482,9 @@ fn a_fresh_unpack_in_the_cargo_home_keeps_the_script_run() {
     assert_eq!(script(&changed)["result"], "miss");
 }
 
-/// An explicit declaration may observe the directory's own timestamp.
-/// Fresh files with unchanged contents do not make that observation equal.
+/// An explicit declaration may observe the directory's own timestamp. With
+/// the omission turned off, fresh files with unchanged contents do not make
+/// that observation equal.
 fn assert_explicit_cargo_source_directory_keeps_its_observed_time(hermetic: bool) {
     build_kache();
     let temp = tempfile::tempdir().unwrap();
@@ -466,7 +506,13 @@ fn assert_explicit_cargo_source_directory_keeps_its_observed_time(hermetic: bool
     let data = package.join("data");
     timestamp(&data, OLD);
     let cache = root.join("cache");
-    configure(&cache);
+    let config = configure(&cache);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}build_script_omit_cargo_source_dir_mtime=false\n"),
+    )
+    .unwrap();
     let _daemon = DaemonGuard::new(kache_binary(), &cache);
     let home = Some(cargo_home.as_path());
     build_in_home(
@@ -492,11 +538,43 @@ fn assert_explicit_cargo_source_directory_keeps_its_observed_time(hermetic: bool
 }
 
 #[test]
-fn an_explicit_cargo_source_directory_keeps_its_observed_time_by_default() {
+fn an_explicit_cargo_source_directory_keeps_its_observed_time_when_turned_off() {
     assert_explicit_cargo_source_directory_keeps_its_observed_time(false);
 }
 
 #[test]
-fn a_hermetic_cargo_source_directory_keeps_its_observed_time_by_default() {
+fn a_hermetic_cargo_source_directory_keeps_its_observed_time_when_turned_off() {
     assert_explicit_cargo_source_directory_keeps_its_observed_time(true);
+}
+
+/// A fresh clone gives every file in the checkout a new time. With
+/// `build_script_omit_checkout_mtime`, the script's run is reused over the
+/// same contents, and a changed content still runs it.
+#[test]
+fn a_fresh_clone_keeps_the_script_run_when_checkout_times_are_omitted() {
+    build_kache();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    fixture(&source, false);
+    let cache = root.join("cache");
+    let config = configure(&cache);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}build_script_omit_checkout_mtime=true\n"),
+    )
+    .unwrap();
+    let _daemon = DaemonGuard::new(kache_binary(), &cache);
+    build(&source, &root.join("t0"), &cache, false, false, "constant");
+    for path in ["data/input.txt", "data", "build.rs", "Cargo.toml", "src"] {
+        timestamp(&source.join(path), OLD + 60);
+    }
+    let cloned = build(&source, &root.join("t1"), &cache, false, false, "constant");
+    assert_eq!(script(&cloned)["result"], "local_hit");
+
+    std::fs::write(source.join("data/input.txt"), "changed bytes\n").unwrap();
+    timestamp(&source.join("data/input.txt"), OLD + 60);
+    let changed = build(&source, &root.join("t2"), &cache, false, false, "constant");
+    assert_eq!(script(&changed)["result"], "miss");
 }

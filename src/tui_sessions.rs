@@ -30,7 +30,6 @@
 
 use crate::events::{BuildEvent, EventResult};
 use crate::miss_chain;
-use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
@@ -97,7 +96,7 @@ pub(crate) struct Tally {
 /// share, or a chronic-miss count may be built from.
 fn is_lookup(event: &BuildEvent) -> bool {
     matches!(
-        event.result,
+        crate::events::cache_outcome(event),
         EventResult::LocalHit
             | EventResult::PrefetchHit
             | EventResult::RemoteHit
@@ -107,23 +106,30 @@ fn is_lookup(event: &BuildEvent) -> bool {
 }
 
 fn is_miss(event: &BuildEvent) -> bool {
-    matches!(event.result, EventResult::Miss | EventResult::Dup)
+    matches!(
+        crate::events::cache_outcome(event),
+        EventResult::Miss | EventResult::Dup
+    )
 }
 
 impl Tally {
     pub(crate) fn add(&mut self, event: &BuildEvent) {
-        match event.result {
+        match crate::events::cache_outcome(event) {
             EventResult::LocalHit | EventResult::PrefetchHit | EventResult::RemoteHit => {
                 self.hits = self.hits.saturating_add(1);
                 self.saved_ms = self.saved_ms.saturating_add(event.compile_time_ms);
             }
             EventResult::Miss => {
                 self.misses = self.misses.saturating_add(1);
-                self.miss_ms = self.miss_ms.saturating_add(event.compile_time_ms);
+                self.miss_ms = self
+                    .miss_ms
+                    .saturating_add(crate::events::miss_compile_ms(event));
             }
             EventResult::Dup => {
                 self.dups = self.dups.saturating_add(1);
-                self.miss_ms = self.miss_ms.saturating_add(event.compile_time_ms);
+                self.miss_ms = self
+                    .miss_ms
+                    .saturating_add(crate::events::miss_compile_ms(event));
             }
             EventResult::Passthrough if is_probe(event) => {
                 self.probes = self.probes.saturating_add(1);
@@ -188,8 +194,8 @@ pub(crate) struct Session {
     pub root: String,
     /// Grouped by idle gap rather than by a recorded id.
     pub inferred: bool,
-    pub started: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
+    pub started: jiff::Timestamp,
+    pub last_activity: jiff::Timestamp,
     /// Indices into the monitor's event list, in log order.
     pub events: Vec<usize>,
     pub tally: Tally,
@@ -233,11 +239,11 @@ fn is_probe(event: &BuildEvent) -> bool {
             == "not-a-compile"
 }
 
-fn event_start(event: &BuildEvent) -> DateTime<Utc> {
+fn event_start(event: &BuildEvent) -> jiff::Timestamp {
     let elapsed = i64::try_from(event.elapsed_ms).unwrap_or(i64::MAX);
     event
         .ts
-        .checked_sub_signed(chrono::Duration::milliseconds(elapsed))
+        .checked_sub(jiff::SignedDuration::from_millis(elapsed))
         .unwrap_or(event.ts)
 }
 
@@ -247,7 +253,7 @@ fn event_start(event: &BuildEvent) -> DateTime<Utc> {
 #[cfg(test)]
 pub(crate) fn group_sessions(
     events: &[BuildEvent],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
     live_roots: &HashSet<String>,
     idle_gap: Duration,
 ) -> Vec<Session> {
@@ -266,7 +272,7 @@ pub(crate) fn group(events: &[BuildEvent], idle_gap: Duration) -> Vec<Session> {
     let mut sessions: Vec<Session> = Vec::new();
     let mut by_id: HashMap<&str, usize> = HashMap::new();
     let mut inferred_by_root: HashMap<&str, usize> = HashMap::new();
-    let idle_gap = chrono::Duration::from_std(idle_gap).unwrap_or(chrono::Duration::MAX);
+    let idle_gap = jiff::SignedDuration::try_from(idle_gap).unwrap_or(jiff::SignedDuration::MAX);
 
     for (index, event) in events.iter().enumerate() {
         let slot = if !event.session_id.is_empty() {
@@ -289,9 +295,7 @@ pub(crate) fn group(events: &[BuildEvent], idle_gap: Duration) -> Vec<Session> {
                 // Same rule as `kache report`: a gap of at least the timeout
                 // is a new build. A backwards timestamp (clock step) joins
                 // the current session rather than opening a phantom one.
-                Some(slot)
-                    if event.ts.signed_duration_since(sessions[slot].last_activity) < idle_gap =>
-                {
+                Some(slot) if event.ts.duration_since(sessions[slot].last_activity) < idle_gap => {
                     slot
                 }
                 _ => {
@@ -339,7 +343,7 @@ pub(crate) fn group(events: &[BuildEvent], idle_gap: Duration) -> Vec<Session> {
 /// a running build.
 pub(crate) fn refresh_state(
     sessions: &mut [Session],
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
     live_roots: &HashSet<String>,
 ) {
     // Owned keys: the map outlives the shared borrow it is built from.
@@ -354,10 +358,10 @@ pub(crate) fn refresh_state(
             .and_modify(|newest| *newest = (*newest).max(last))
             .or_insert(last);
     }
-    let grace = chrono::Duration::from_std(LIVE_GRACE).unwrap_or(chrono::Duration::MAX);
+    let grace = jiff::SignedDuration::try_from(LIVE_GRACE).unwrap_or(jiff::SignedDuration::MAX);
     for session in sessions.iter_mut() {
-        let age = now.signed_duration_since(session.last_activity);
-        let recent = age >= chrono::Duration::zero() && age < grace;
+        let age = now.duration_since(session.last_activity);
+        let recent = age >= jiff::SignedDuration::ZERO && age < grace;
         let compiling = live_roots.contains(&session.root)
             && newest_by_root.get(&session.root) == Some(&session.last_index());
         session.state = if recent || compiling {
@@ -382,6 +386,8 @@ pub(crate) enum Cause {
     /// `Store::put` failed after the compile (kunobi-ninja/kache#629). The
     /// output was built and not cached.
     StoreFailed(String),
+    /// The compile finished but its output was ineligible for storage.
+    StoreDeclined(String),
     /// An entry for this exact key existed but could not serve the
     /// invocation (kunobi-ninja/kache#655).
     LookupRejected(String),
@@ -404,12 +410,35 @@ pub(crate) enum Cause {
         groups: Vec<String>,
         baseline_root: String,
     },
+    /// The unit was built before under another Cargo file-name hash, in
+    /// another tree (`baseline_root`) or, without one, in this tree. Every
+    /// crate above one with another name gets another name too, so they share
+    /// this cause. `other_groups` are inputs that differ besides.
+    OtherFileName {
+        baseline_root: Option<String>,
+        other_groups: Vec<String>,
+    },
     /// No earlier compile of this crate in this build tree is in the loaded
     /// history. A cold cache or the `--since` cutoff; the events cannot tell.
     NoHistory,
-    /// Earlier compiles exist but the wrapper recorded nothing that
-    /// explains the change. Recording is off, the event predates it, or the
-    /// root is unknown.
+    /// The crate compiled in this build tree before, but never as this Cargo
+    /// unit. Cargo gives a crate a new unit (`-C extra-filename`) when its
+    /// dependencies, features, profile or target change, and every crate
+    /// built on it gets one too, so there is no earlier compile to diff.
+    NewUnit,
+    /// A C or C++ compile of an object the same Kache version compiled before
+    /// under another key. Its events do not record which input changed.
+    CcInputs,
+    /// A C or C++ compile of a file compiled before, with no earlier compile
+    /// that is certain to be of the same object by the same Kache version.
+    CcInconclusive,
+    /// What was recorded does not explain the miss: the last compile of the
+    /// unit recorded no details or had the same key, or there is no unit id or
+    /// build tree to find it by.
+    NoRecordedDiff,
+    /// Earlier compiles exist but this one recorded no details to compare:
+    /// recording was off, the event predates it, or Kache records none for
+    /// this kind of compile.
     Unexplained,
 }
 
@@ -417,6 +446,7 @@ impl Cause {
     /// One line a reader can act on.
     pub(crate) fn describe(&self) -> String {
         match self {
+            Cause::StoreDeclined(reason) => format!("store declined: {reason}"),
             Cause::StoreFailed(reason) => format!("compiled but not cached: {reason}"),
             Cause::LookupRejected(reason) => format!("entry rejected at lookup: {reason}"),
             Cause::Evicted => {
@@ -430,17 +460,53 @@ impl Cause {
                 root,
                 complete: false,
             } => format!("downstream of {root} (and more; cascade not fully resolved)"),
-            Cause::OwnInputs(groups) => format!("own inputs changed: {}", groups.join(", ")),
+            Cause::OwnInputs(groups) => {
+                format!("own inputs changed: {}", group_names(groups))
+            }
             Cause::OtherCheckout {
                 groups,
                 baseline_root,
             } => format!(
                 "differs from the build in {baseline_root}: {}",
-                groups.join(", ")
+                group_names(groups)
             ),
+            Cause::OtherFileName {
+                baseline_root,
+                other_groups,
+            } => {
+                let mut words = match baseline_root {
+                    Some(root) => {
+                        format!("Cargo's file-name hash differs from the build in {root}")
+                    }
+                    None => "Cargo's file-name hash differs from an earlier build of this tree"
+                        .to_string(),
+                };
+                if !other_groups.is_empty() {
+                    words.push_str("; also differs: ");
+                    words.push_str(&group_names(other_groups));
+                }
+                words
+            }
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
+            Cause::NewUnit => {
+                "first compile of this Cargo unit: dependencies, features, profile, version, rustflags or command differ".to_string()
+            }
+            Cause::CcInputs => {
+                "C or C++ object compiled before under another key".to_string()
+            }
+            Cause::NoRecordedDiff | Cause::CcInconclusive => {
+                "no input change found in recorded details".to_string()
+            }
             Cause::Unexplained => "miss details were not recorded".to_string(),
         }
+    }
+
+    /// Whether the cause leaves the miss without an explanation.
+    pub(crate) fn is_unexplained(&self) -> bool {
+        matches!(
+            self,
+            Cause::Unexplained | Cause::NoRecordedDiff | Cause::CcInconclusive
+        )
     }
 
     /// Whether the cause is a caching failure rather than a changed input:
@@ -451,6 +517,24 @@ impl Cause {
             Cause::StoreFailed(_) | Cause::LookupRejected(_) | Cause::Evicted
         )
     }
+}
+
+/// The group the wrapper records when the keys differ but no recorded group
+/// does. The key salt, extra inputs and configured environment variables are
+/// folded in after the groups.
+pub(crate) const SALT_OR_EXTRA_INPUTS: &str = "salt_or_extra_inputs";
+
+/// Key input groups on one line, by their recorded names except the one that
+/// is not a group.
+pub(crate) fn group_names(groups: &[String]) -> String {
+    let names: Vec<&str> = groups
+        .iter()
+        .map(|group| match group.as_str() {
+            SALT_OR_EXTRA_INPUTS => "an input outside the recorded groups",
+            other => other,
+        })
+        .collect();
+    names.join(", ")
 }
 
 /// Misses sharing one cause.
@@ -509,6 +593,7 @@ pub(crate) struct Analysis {
     /// digests, so cascade roots were possible. When false and there were
     /// misses, the reader should be told what recording is missing.
     pub cascade_recorded: bool,
+    pub unrecorded_rustc: usize,
     /// The crate whose analyzed miss cost the most compile time, the first
     /// one in log order on a tie.
     pub costliest: Option<String>,
@@ -542,10 +627,16 @@ pub(crate) fn analyze_session(
 
     let history = History::of(events);
 
+    let mut unrecorded_rustc = 0;
     let mut groups: BTreeMap<Cause, (CauseGroup, Vec<(String, u64)>)> = BTreeMap::new();
     for &index in &analyzed {
         let event = &events[index];
         let cause = cause_of(events, index, &history);
+        // Only rustc records key groups even with explain_miss off.
+        // Build script runs and rustdoc leave them empty.
+        if cause == Cause::Unexplained && !event.key_fields.is_empty() {
+            unrecorded_rustc += 1;
+        }
         let (group, crates) = groups.entry(cause.clone()).or_insert_with(|| {
             (
                 CauseGroup {
@@ -559,8 +650,9 @@ pub(crate) fn analyze_session(
             )
         });
         group.count += 1;
-        group.compile_ms = group.compile_ms.saturating_add(event.compile_time_ms);
-        add_crate_cost(crates, &event.crate_name, event.compile_time_ms);
+        let compile_ms = crate::events::miss_compile_ms(event);
+        group.compile_ms = group.compile_ms.saturating_add(compile_ms);
+        add_crate_cost(crates, &event.crate_name, compile_ms);
     }
     let mut causes: Vec<CauseGroup> = groups
         .into_values()
@@ -617,6 +709,7 @@ pub(crate) fn analyze_session(
         misses_total,
         misses_analyzed: analyzed.len(),
         cascade_recorded,
+        unrecorded_rustc,
         costliest,
     }
 }
@@ -651,7 +744,9 @@ pub(crate) fn sort_costliest_first(causes: &mut [CauseGroup]) {
 fn costliest_miss<'a>(misses: impl Iterator<Item = &'a BuildEvent>) -> Option<String> {
     let mut costliest: Option<&BuildEvent> = None;
     for miss in misses {
-        if costliest.is_none_or(|best| miss.compile_time_ms > best.compile_time_ms) {
+        if costliest.is_none_or(|best| {
+            crate::events::miss_compile_ms(miss) > crate::events::miss_compile_ms(best)
+        }) {
             costliest = Some(miss);
         }
     }
@@ -674,13 +769,15 @@ pub(crate) fn passthrough_parts(reason: &str) -> (&str, &str) {
 /// A passthrough reason in one line: `kind: detail`, or plain words for a
 /// reason that has no kind.
 pub(crate) fn passthrough_words(reason: &str) -> String {
-    let (kind, detail) = passthrough_parts(reason);
-    let detail = known_bug(reason).map_or(detail, |bug| bug.current_words);
-    if kind.is_empty() {
-        crate::report::uncached_reason_words(detail)
-    } else {
-        format!("{kind}: {detail}")
+    if let Some(bug) = known_bug(reason) {
+        let (kind, _) = passthrough_parts(reason);
+        return if kind.is_empty() {
+            bug.current_words.to_string()
+        } else {
+            format!("{kind}: {}", bug.current_words)
+        };
     }
+    crate::report::uncached_reason_words(reason)
 }
 
 struct KnownBug {
@@ -741,23 +838,40 @@ pub(crate) fn passthrough_fixed_in(reason: &str, version: &str) -> Option<&'stat
 /// What the log knew before each event, built in one pass so every miss is
 /// classified without rescanning the prefix.
 struct History<'a> {
-    /// First compile of each crate in each build tree.
-    first_compile: HashMap<(&'a str, &'a str), usize>,
+    /// First compile of each crate, C or C++ object or build script in each
+    /// build tree ([`compiled_as`]).
+    first_compile: HashMap<(&'a str, &'a str, &'a str), usize>,
     /// First event that stored or served each cache key.
     first_stored: HashMap<&'a str, usize>,
+    /// For each event, the last earlier event of the same Cargo unit, or the
+    /// last keyed one of the same C or C++ object, in the same build tree.
+    /// `None` when the event names neither for certain.
+    previous_unit: Vec<Option<usize>>,
 }
 
 impl<'a> History<'a> {
     fn of(events: &'a [BuildEvent]) -> Self {
         let mut first_compile = HashMap::new();
         let mut first_stored = HashMap::new();
+        let mut last_unit = HashMap::new();
+        let mut previous_unit = Vec::with_capacity(events.len());
         for (index, event) in events.iter().enumerate() {
+            // A relative object name can be another object: the event does not
+            // record the directory it is relative to.
+            let object_known = !event.cache_key.is_empty()
+                && std::path::Path::new(&event.object_output).is_absolute();
+            let id = if object_known {
+                event.object_output.as_str()
+            } else {
+                event.unit_id.as_str()
+            };
+            let unit =
+                (!id.is_empty()).then_some((event.root.as_str(), event.crate_name.as_str(), id));
+            previous_unit.push(unit.and_then(|unit| last_unit.insert(unit, index)));
             let compiled = is_lookup(event)
                 || (matches!(event.result, EventResult::Passthrough) && !is_probe(event));
             if compiled && !event.root.is_empty() {
-                first_compile
-                    .entry((event.root.as_str(), event.crate_name.as_str()))
-                    .or_insert(index);
+                first_compile.entry(compiled_as(event)).or_insert(index);
             }
             if stored_or_served(event) {
                 first_stored
@@ -768,6 +882,7 @@ impl<'a> History<'a> {
         Self {
             first_compile,
             first_stored,
+            previous_unit,
         }
     }
 
@@ -781,6 +896,26 @@ impl<'a> History<'a> {
     }
 }
 
+/// What an event compiled, for telling a repeat from a first compile: build
+/// tree, crate, and what tells compiles of one crate name apart. A build
+/// script's C and C++ compiles all carry its package's name, and every build
+/// script run carries the same one.
+fn compiled_as(event: &BuildEvent) -> (&str, &str, &str) {
+    let within_crate = if event.crate_name == crate::build_script::CRATE_NAME {
+        &event.package
+    } else {
+        &event.object_output
+    };
+    (&event.root, &event.crate_name, within_crate)
+}
+
+/// Whether the event is a C or C++ compile: it names its object file or, when
+/// the command did not, its source file, whose name has a dot no Rust crate
+/// name can have.
+pub(crate) fn is_c_compile(event: &BuildEvent) -> bool {
+    !event.object_output.is_empty() || event.crate_name.contains('.')
+}
+
 /// A lookup that left its key in the store: a hit, or a miss whose result
 /// was stored.
 fn stored_or_served(event: &BuildEvent) -> bool {
@@ -791,8 +926,16 @@ fn stored_or_served(event: &BuildEvent) -> bool {
     }
 }
 
+/// The cause of one miss, as the build report gives it.
+pub(crate) fn miss_cause(events: &[BuildEvent], index: usize) -> Cause {
+    cause_of(events, index, &History::of(events))
+}
+
 fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     let event = &events[index];
+    if event.result == EventResult::Skipped {
+        return Cause::StoreDeclined(event.skip_reason.clone());
+    }
     if !event.store_error.is_empty() {
         return Cause::StoreFailed(event.store_error.clone());
     }
@@ -835,6 +978,12 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         groups.dedup();
         return Cause::OwnInputs(groups);
     }
+    // The wrapper diffs only against the unit's last hit. A unit that missed
+    // last time too is diffed here against that compile's recorded groups.
+    let previous_unit = history.previous_unit[index];
+    if let Some(groups) = previous_unit.and_then(|before| changed_groups(&events[before], event)) {
+        return Cause::OwnInputs(groups);
+    }
     // The first compile in a new worktree has no same-tree diff; another build
     // tree of the same unit can still name the inputs that differ.
     if let Some(checkout) = miss_chain::compare_checkout(events, index)
@@ -845,30 +994,124 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
             baseline_root: checkout.baseline_root,
         };
     }
+    if let Some(renamed) = miss_chain::renamed_unit(events, index) {
+        return Cause::OtherFileName {
+            baseline_root: renamed.baseline_root,
+            other_groups: renamed.other_groups,
+        };
+    }
     if event.root.is_empty() {
         // "Here" has no identity; two unknown-root events with one crate
         // name may be unrelated workspaces.
-        return Cause::Unexplained;
+        return unexplained_cause(event);
     }
     let seen_before = history
         .first_compile
-        .get(&(event.root.as_str(), event.crate_name.as_str()))
+        .get(&compiled_as(event))
         .is_some_and(|&first| first < index);
-    if seen_before {
-        Cause::Unexplained
-    } else {
+    if !seen_before {
         Cause::NoHistory
+    } else if is_c_compile(event) {
+        // Another Kache version can compute another key from the same inputs.
+        let rekeyed = previous_unit.is_some_and(|before| {
+            let before = &events[before];
+            before.cache_key != event.cache_key && before.version == event.version
+        });
+        let same_key =
+            previous_unit.is_some_and(|before| events[before].cache_key == event.cache_key);
+        if rekeyed {
+            Cause::CcInputs
+        } else if same_key {
+            Cause::NoRecordedDiff
+        } else {
+            Cause::CcInconclusive
+        }
+    } else if event.unit_id.is_empty() || previous_unit.is_some() {
+        unexplained_cause(event)
+    } else if events[..index].iter().any(|before| {
+        before.root == event.root
+            && before.crate_name == event.crate_name
+            && !before.unit_id.is_empty()
+    }) {
+        Cause::NewUnit
+    } else {
+        // The earlier compiles recorded no unit: this can be the same one.
+        Cause::NoRecordedDiff
     }
 }
 
-/// Misses in `indices` whose cause is [`Cause::Unexplained`].
+/// The cause of a miss nothing recorded explains. Whether recording more would
+/// have helped depends on this compile. Its key groups do not tell: Kache
+/// records them with `explain_miss` off too.
+fn unexplained_cause(event: &BuildEvent) -> Cause {
+    if event.key_externs_recorded {
+        Cause::NoRecordedDiff
+    } else {
+        Cause::Unexplained
+    }
+}
+
+/// The recorded key groups that differ between two compiles, sorted. A group
+/// only one of them has counts, except the two that say how messages were
+/// rendered: older releases do not record them, and a compile that rendered
+/// nothing has none.
+pub(crate) fn differing_groups(
+    before: &std::collections::BTreeMap<String, String>,
+    now: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let groups: std::collections::BTreeSet<&String> = before.keys().chain(now.keys()).collect();
+    groups
+        .into_iter()
+        .filter(|group| match (before.get(*group), now.get(*group)) {
+            (Some(before), Some(now)) => before != now,
+            _ => !matches!(
+                group.as_str(),
+                "diagnostic_width" | "diagnostic_presentation"
+            ),
+        })
+        .cloned()
+        .collect()
+}
+
+/// The key groups whose digests differ between two compiles of one unit,
+/// sorted, or [`SALT_OR_EXTRA_INPUTS`] when they all match and the keys do
+/// not. `None` when the keys match too, either compile recorded no groups, or
+/// only one was stored under a key bound to its checkout.
+fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> {
+    if before.key_fields.is_empty() || now.key_fields.is_empty() {
+        return None;
+    }
+    let groups = differing_groups(&before.key_fields, &now.key_fields);
+    if !groups.is_empty() {
+        return Some(groups);
+    }
+    let (before, now) = (&before.cache_key, &now.cache_key);
+    let comparable = !before.is_empty()
+        && !now.is_empty()
+        && kache_format::is_checkout_key(before) == kache_format::is_checkout_key(now);
+    (comparable && before != now).then(|| vec![SALT_OR_EXTRA_INPUTS.to_string()])
+}
+
+/// Misses in `indices` with no known cause, whether or not they recorded
+/// their details.
 pub(crate) fn unexplained_misses(events: &[BuildEvent], indices: &[usize]) -> usize {
+    count_causes(events, indices, Cause::is_unexplained)
+}
+
+/// Misses in `indices` that recorded no details to compare.
+pub(crate) fn unrecorded_misses(events: &[BuildEvent], indices: &[usize]) -> usize {
+    count_causes(events, indices, |cause| *cause == Cause::Unexplained)
+}
+
+fn count_causes(
+    events: &[BuildEvent],
+    indices: &[usize],
+    counted: impl Fn(&Cause) -> bool,
+) -> usize {
     let history = History::of(events);
     indices
         .iter()
-        .filter(|&&index| {
-            is_miss(&events[index]) && cause_of(events, index, &history) == Cause::Unexplained
-        })
+        .filter(|&&index| is_miss(&events[index]) && counted(&cause_of(events, index, &history)))
         .count()
 }
 
@@ -886,7 +1129,12 @@ pub(crate) fn other_checkout_misses(
         if !is_miss(&events[index]) {
             continue;
         }
-        if let Cause::OtherCheckout { baseline_root, .. } = cause_of(events, index, &history) {
+        if let Cause::OtherCheckout { baseline_root, .. }
+        | Cause::OtherFileName {
+            baseline_root: Some(baseline_root),
+            ..
+        } = cause_of(events, index, &history)
+        {
             count += 1;
             match &baseline {
                 None => baseline = Some(baseline_root),
@@ -978,10 +1226,9 @@ fn chronic_misses(events: &[BuildEvent], sessions: &[Session], root: &str) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn ts(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn ts(secs: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn event(
@@ -1168,7 +1415,7 @@ mod tests {
         assert_eq!(sessions[0].events, vec![4, 5], "newest first");
         assert_eq!(
             sessions[0].started,
-            ts(699) - chrono::Duration::milliseconds(100)
+            ts(699) - jiff::SignedDuration::from_millis(100)
         );
         assert_eq!(sessions[1].events, vec![0, 1, 3], "last active at 399s");
         assert_eq!(sessions[2].events, vec![2], "last active at 150s");
@@ -1220,6 +1467,37 @@ mod tests {
         refresh_state(&mut cached, ts(5_000), &live);
         assert_eq!(cached, group_sessions(&events, ts(5_000), &live, gap()));
         assert_eq!(cached[0].key, "id:s1");
+    }
+
+    #[test]
+    fn session_rates_and_causes_include_a_declined_store() {
+        let mut declined = event("a", EventResult::Skipped, 0, "/w", "s");
+        declined.cache_key = "key".into();
+        declined.skip_reason = "admission-threshold".into();
+        declined.elapsed_ms = 700;
+        declined.compile_time_ms = 0;
+        let mut keyless = declined.clone();
+        keyless.cache_key.clear();
+        let events = [
+            declined,
+            keyless,
+            event("b", EventResult::LocalHit, 1, "/w", "s"),
+        ];
+        let sessions = group(&events, gap());
+        let session = &sessions[0];
+        assert_eq!(session.tally.hit_rate(), Some(50.0));
+        assert_eq!(session.tally.miss_ms, 700);
+        assert_eq!(session.tally.lookup_elapsed_ms, 800);
+        assert_eq!(session.tally.skipped, 1);
+        let analysis = analyze_session(&events, session, &sessions);
+        assert_eq!(analysis.misses_total, 1);
+        assert_eq!(analysis.causes[0].compile_ms, 700);
+        assert_eq!(
+            analysis.causes[0].cause.describe(),
+            "store declined: admission-threshold"
+        );
+        assert!(!analysis.causes[0].cause.is_failure());
+        assert!(!stored_or_served(&events[0]));
     }
 
     #[test]
@@ -1473,6 +1751,328 @@ mod tests {
         );
     }
 
+    /// A unit with no earlier hit is diffed against its last compile, even a
+    /// miss, and a crate that compiled before under another Cargo unit gets
+    /// its own cause. Neither reads as details that were not recorded.
+    #[test]
+    fn misses_without_an_earlier_hit_are_explained_from_the_unit_history() {
+        let unit = |e: BuildEvent, unit: &str, sources: &str| {
+            let mut e = with_fields(e, &[("args", "a1"), ("sources", sources)]);
+            e.unit_id = unit.to_string();
+            e
+        };
+        let events = vec![
+            unit(
+                event("edited", EventResult::Miss, 0, "/w", "before"),
+                "u1",
+                "s1",
+            ),
+            unit(
+                event("rewired", EventResult::Miss, 0, "/w", "before"),
+                "u2",
+                "s1",
+            ),
+            unit(
+                event("again", EventResult::Miss, 0, "/w", "before"),
+                "u3",
+                "s1",
+            ),
+            // Only its sources changed, and the last compile of its unit missed.
+            unit(
+                event("edited", EventResult::Miss, 100, "/w", "now"),
+                "u1",
+                "s2",
+            ),
+            // A dependency changed, so Cargo gave it a new unit.
+            unit(
+                event("rewired", EventResult::Miss, 100, "/w", "now"),
+                "u9",
+                "s1",
+            ),
+            // The same unit with the same recorded groups: nothing to name.
+            unit(
+                event("again", EventResult::Dup, 100, "/w", "now"),
+                "u3",
+                "s1",
+            ),
+        ];
+        let analysis = analyze_one(&events);
+        let cause = |name: &str| -> Cause {
+            analysis
+                .causes
+                .iter()
+                .find(|g| g.examples.iter().any(|e| e == name))
+                .map(|g| g.cause.clone())
+                .unwrap()
+        };
+        assert_eq!(cause("edited"), Cause::OwnInputs(vec!["sources".into()]));
+        assert_eq!(cause("rewired"), Cause::NewUnit);
+        // An earlier compile that recorded no unit can be of the same one.
+        let mut unnamed = events.clone();
+        unnamed[1].unit_id.clear();
+        assert_eq!(
+            cause_of(&unnamed, 4, &History::of(&unnamed)),
+            Cause::NoRecordedDiff
+        );
+        assert_eq!(cause("again"), Cause::Unexplained);
+        let now: Vec<usize> = (3..events.len()).collect();
+        assert_eq!(unexplained_misses(&events, &now), 1);
+        assert_eq!(unrecorded_misses(&events, &now), 1);
+        // The same compile with its details recorded: recording more would not
+        // help, and it is still without a cause.
+        let mut recorded = events.clone();
+        recorded[5].key_externs_recorded = true;
+        let analysis = analyze_one(&recorded);
+        assert!(
+            analysis
+                .causes
+                .iter()
+                .any(|g| g.cause == Cause::NoRecordedDiff && g.examples == ["again"]),
+            "{:?}",
+            analysis.causes
+        );
+        assert_eq!(unexplained_misses(&recorded, &now), 1);
+        assert_eq!(unrecorded_misses(&recorded, &now), 0);
+        assert_eq!(
+            Cause::NewUnit.describe(),
+            "first compile of this Cargo unit: dependencies, features, profile, version, rustflags or command differ"
+        );
+        assert_eq!(
+            Cause::NoRecordedDiff.describe(),
+            "no input change found in recorded details"
+        );
+        assert!(Cause::NoRecordedDiff.is_unexplained());
+        assert!(Cause::CcInconclusive.is_unexplained());
+        assert!(Cause::Unexplained.is_unexplained());
+        assert!(!Cause::NewUnit.is_unexplained());
+    }
+
+    /// Misses that recorded their own details do not report missing recording
+    /// when no comparison can be made.
+    #[test]
+    fn recorded_misses_without_a_diff_do_not_report_missing_details() {
+        let mut no_root_recorded = event("nr_rec", EventResult::Miss, 10, "", "now");
+        no_root_recorded.key_externs_recorded = true;
+        let no_root_unrecorded = event("nr_raw", EventResult::Miss, 10, "", "now");
+
+        let before_no_fields = event("prev_empty", EventResult::Miss, 0, "/w", "before");
+        let mut after_externs_only = event("prev_empty", EventResult::Miss, 10, "/w", "now");
+        after_externs_only.key_externs_recorded = true;
+
+        let mut before_unit_empty = event("no_uid", EventResult::Miss, 0, "/w", "before");
+        before_unit_empty.unit_id.clear();
+        let after_fields_only = with_fields(
+            event("no_uid", EventResult::Miss, 10, "/w", "now"),
+            &[("args", "a1")],
+        );
+
+        let before_unit_empty_raw = event("no_uid_raw", EventResult::Miss, 0, "/w", "before");
+        let after_unit_empty_raw = event("no_uid_raw", EventResult::Miss, 10, "/w", "now");
+
+        let events = vec![
+            before_no_fields,
+            before_unit_empty,
+            before_unit_empty_raw,
+            no_root_recorded,
+            no_root_unrecorded,
+            after_externs_only,
+            after_fields_only,
+            after_unit_empty_raw,
+        ];
+        let analysis = analyze_one(&events);
+        let cause = |name: &str| -> Cause {
+            analysis
+                .causes
+                .iter()
+                .find(|g| g.examples.iter().any(|e| e == name))
+                .map(|g| g.cause.clone())
+                .unwrap()
+        };
+        assert_eq!(cause("nr_rec"), Cause::NoRecordedDiff);
+        assert_eq!(cause("nr_raw"), Cause::Unexplained);
+        assert_eq!(cause("prev_empty"), Cause::NoRecordedDiff);
+        // Key groups alone are what a build without `explain_miss` records.
+        assert_eq!(cause("no_uid"), Cause::Unexplained);
+        assert_eq!(cause("no_uid_raw"), Cause::Unexplained);
+        assert_eq!(unexplained_misses(&events, &[3, 4, 5, 6, 7]), 5);
+    }
+
+    /// A repeat C or C++ miss says what can have changed. Objects of one build
+    /// script share its package's name, which the Rust crate has too, so only
+    /// an earlier compile of the same object makes a miss a repeat.
+    #[test]
+    fn a_repeat_c_miss_gets_its_own_cause() {
+        let cc = |name: &str, object: &str, session: &str, at: i64, key: &str| {
+            let mut e = event(name, EventResult::Dup, at, "/w", session);
+            // `/w` alone is not absolute on Windows.
+            let drive = if cfg!(windows) && object.starts_with('/') {
+                "C:"
+            } else {
+                ""
+            };
+            e.object_output = format!("{drive}{object}");
+            e.cache_key = key.to_string();
+            e
+        };
+        let script = |package: &str, session: &str, at: i64, key: &str| {
+            let mut e = event(
+                crate::build_script::CRATE_NAME,
+                EventResult::Dup,
+                at,
+                "/w",
+                session,
+            );
+            e.package = package.to_string();
+            e.cache_key = key.to_string();
+            e
+        };
+        let events = vec![
+            cc("native_sys", "/w/a.o", "before", 0, "a1"),
+            cc("native_sys", "/w/same.o", "before", 1, "s1"),
+            cc("util.c", "util.o", "before", 2, "u1"),
+            script("one", "before", 3, "b1"),
+            cc("native_sys", "/w/a.o", "now", 100, "a2"),
+            cc("native_sys", "/w/new.o", "now", 101, "n1"),
+            cc("native_sys", "/w/same.o", "now", 102, "s1"),
+            cc("util.c", "util.o", "now", 103, "u2"),
+            event("native_sys", EventResult::Miss, 104, "/w", "now"),
+            script("one", "now", 105, "b2"),
+            script("two", "now", 106, "b3"),
+        ];
+        let history = History::of(&events);
+        let causes: Vec<Cause> = (4..events.len())
+            .map(|index| cause_of(&events, index, &history))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                Cause::CcInputs,
+                Cause::NoHistory,
+                Cause::NoRecordedDiff,
+                // A relative name: `cd b2` may have come before it.
+                Cause::CcInconclusive,
+                Cause::NoHistory,
+                Cause::Unexplained,
+                Cause::NoHistory,
+            ]
+        );
+        // What the last compile must be for its key to say anything.
+        let mut now = cc("a.c", "/w/a.o", "now", 100, "a2");
+        now.version = "2.6.0".to_string();
+        let after = |change: &dyn Fn(&mut BuildEvent)| {
+            let mut before = cc("a.c", "/w/a.o", "before", 0, "a1");
+            before.version = "2.6.0".to_string();
+            change(&mut before);
+            let events = [before, now.clone()];
+            cause_of(&events, 1, &History::of(&events))
+        };
+        assert_eq!(after(&|_| {}), Cause::CcInputs);
+        assert_eq!(
+            after(&|e| {
+                e.result = EventResult::Passthrough;
+                e.cache_key.clear();
+            }),
+            Cause::CcInconclusive,
+            "a passthrough computed no key"
+        );
+        assert_eq!(
+            after(&|e| e.version = "2.5.1".to_string()),
+            Cause::CcInconclusive,
+            "an upgrade can change the key by itself"
+        );
+        // A passthrough in between does not hide the keyed compile.
+        let mut keyed = cc("a.c", "/w/a.o", "before", 0, "a1");
+        keyed.version = "2.6.0".to_string();
+        let mut passed = cc("a.c", "/w/a.o", "before", 1, "");
+        passed.result = EventResult::Passthrough;
+        let events = [keyed, passed, now];
+        assert_eq!(cause_of(&events, 2, &History::of(&events)), Cause::CcInputs);
+    }
+
+    /// Groups that only one of two compiles recorded count as changed.
+    #[test]
+    fn changed_groups_cover_groups_on_either_side() {
+        let before = with_fields(
+            event("c", EventResult::Miss, 0, "/w", "a"),
+            &[("args", "1"), ("link", "1")],
+        );
+        let now = with_fields(
+            event("c", EventResult::Miss, 1, "/w", "b"),
+            &[("args", "1"), ("sources", "1")],
+        );
+        assert_eq!(
+            changed_groups(&before, &now),
+            Some(vec!["link".to_string(), "sources".to_string()])
+        );
+        assert_eq!(changed_groups(&before, &before), None);
+        // The same groups under another key: something outside every group.
+        let keyed = |key: &str| {
+            let mut e = before.clone();
+            e.cache_key = key.to_string();
+            e
+        };
+        let salted = Some(vec!["salt_or_extra_inputs".to_string()]);
+        assert_eq!(changed_groups(&keyed("k1"), &keyed("k2")), salted);
+        assert_eq!(changed_groups(&keyed("k1"), &keyed("k1")), None);
+        assert_eq!(changed_groups(&keyed(""), &keyed("k2")), None);
+        assert_eq!(changed_groups(&keyed("k1"), &keyed("")), None);
+        // A key bound to the checkout differs from the shared one by itself.
+        let bound = |digit: &str| format!("checkout-{}", digit.repeat(64));
+        assert_eq!(changed_groups(&keyed("k1"), &keyed(&bound("a"))), None);
+        assert_eq!(
+            changed_groups(&keyed(&bound("a")), &keyed(&bound("b"))),
+            salted
+        );
+        // `explain_miss` was off for one of them: nothing to compare.
+        let unrecorded = event("c", EventResult::Miss, 0, "/w", "a");
+        assert_eq!(changed_groups(&unrecorded, &now), None);
+        assert_eq!(changed_groups(&before, &unrecorded), None);
+    }
+
+    /// A rendering group on one side only is a compile that did not record it,
+    /// not a change.
+    #[test]
+    fn a_rendering_group_on_one_side_is_not_a_change() {
+        for group in ["diagnostic_presentation", "diagnostic_width"] {
+            let compile = |key: &str, fields: &[(&str, &str)]| {
+                let mut e = with_fields(event("c", EventResult::Miss, 0, "/w", "a"), fields);
+                e.cache_key = key.to_string();
+                e
+            };
+            let with = compile("k1", &[("sources", "1"), (group, "80")]);
+            let without = compile("k2", &[("sources", "1")]);
+            let edited = compile("k3", &[("sources", "2")]);
+            let wider = compile("k4", &[("sources", "1"), (group, "120")]);
+            let changed = |a: &BuildEvent, b: &BuildEvent| changed_groups(a, b).unwrap();
+            for (a, b) in [(&with, &without), (&without, &with)] {
+                assert_eq!(changed(a, b), ["salt_or_extra_inputs"], "{group}");
+            }
+            for (a, b) in [(&with, &edited), (&edited, &with)] {
+                assert_eq!(changed(a, b), ["sources"], "{group}");
+            }
+            assert_eq!(changed(&with, &wider), [group]);
+        }
+    }
+
+    /// A changed key salt moves the key and no recorded group.
+    #[test]
+    fn a_change_outside_every_group_reads_in_plain_words() {
+        let build = |session: &str, at: i64, key: &str| {
+            let mut e = with_fields(
+                with_externs(event("a", EventResult::Miss, at, "/w", session), &[]),
+                &[("args", "a1"), ("sources", "s1")],
+            );
+            e.unit_id = "u1".to_string();
+            e.cache_key = key.to_string();
+            e
+        };
+        let analysis = analyze_one(&[build("before", 0, "k1"), build("now", 100, "k2")]);
+        assert_eq!(
+            analysis.causes[0].cause.describe(),
+            "own inputs changed: an input outside the recorded groups"
+        );
+    }
+
     fn with_externs(mut e: BuildEvent, externs: &[(&str, &str)]) -> BuildEvent {
         e.key_externs = externs
             .iter()
@@ -1659,6 +2259,63 @@ mod tests {
             other_checkout_misses(&events, &[2, 3]),
             (2, Some("/first".to_string()))
         );
+    }
+
+    /// Other rustflags rename every unit. The leaf and the crates above it are
+    /// one cause, not one each.
+    #[test]
+    fn different_rustflags_are_one_cause_for_the_whole_graph() {
+        let build = |root: &str, session: &str, at: i64, tag: &str| {
+            let unit = |name: &str, at: i64, externs: &[(&str, &str)]| {
+                let args = format!("args-{tag}");
+                let mut e = with_fields(
+                    with_externs(event(name, EventResult::Miss, at, root, session), externs),
+                    &[("args", &args), ("sources", "s1")],
+                );
+                e.unit_id = format!("{name}-{tag}");
+                e.unit_metadata = format!("{name}-metadata");
+                e.cache_key = format!("{name}-key-{tag}");
+                e
+            };
+            let leaf_out = format!("leaf-out-{tag}");
+            let mut app = unit("app", at + 1, &[("leaf", &leaf_out)]);
+            app.extern_units = [("leaf".to_string(), format!("leaf-{tag}"))].into();
+            [unit("leaf", at, &[]), app]
+        };
+        let mut events = build("/first", "before", 0, "1").to_vec();
+        events.extend(build("/second", "now", 100, "2"));
+
+        let analysis = analyze_one(&events);
+        assert_eq!(analysis.causes.len(), 1, "{:?}", analysis.causes);
+        assert_eq!(
+            analysis.causes[0].cause,
+            Cause::OtherFileName {
+                baseline_root: Some("/first".into()),
+                other_groups: Vec::new(),
+            }
+        );
+        assert_eq!(analysis.causes[0].examples, ["leaf", "app"]);
+        assert_eq!(
+            analysis.causes[0].cause.describe(),
+            "Cargo's file-name hash differs from the build in /first"
+        );
+        assert_eq!(
+            other_checkout_misses(&events, &[2, 3]),
+            (2, Some("/first".to_string()))
+        );
+        // The same change within one tree is no difference between checkouts.
+        let mut events = build("/first", "before", 0, "1").to_vec();
+        events.extend(build("/first", "now", 100, "2"));
+        assert_eq!(
+            analyze_one(&events).causes[0].cause.describe(),
+            "Cargo's file-name hash differs from an earlier build of this tree"
+        );
+        assert_eq!(other_checkout_misses(&events, &[2, 3]), (0, None));
+        let edited = Cause::OtherFileName {
+            baseline_root: Some("/first".into()),
+            other_groups: vec!["sources".into()],
+        };
+        assert!(edited.describe().ends_with("; also differs: sources"));
     }
 
     /// A miss below two changed leaves names both, not the first one the

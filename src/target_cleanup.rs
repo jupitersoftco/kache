@@ -31,6 +31,8 @@
 //! volume is back above the floor. [`plan`] reports what the next pass would
 //! do to one target, from the same checks.
 
+pub(crate) mod pending;
+
 use crate::config::Config;
 use crate::maintenance::{Trigger, is_quiet, unix_now_secs};
 use crate::store::{Store, TrackedTargetRoot};
@@ -153,6 +155,8 @@ pub(crate) fn due(
     let enabled = config.auto_clean_orphaned_targets
         || config.auto_clean_idle_targets_days > 0
         || config.auto_clean_unused_units_days > 0
+        || config.auto_clean_superseded_executables > 0
+        || config.auto_clean_outdated_units
         || recovers_free_space(config);
     enabled
         && matches!(trigger, Trigger::Periodic(_))
@@ -228,6 +232,11 @@ pub(crate) struct Swept {
     pub(crate) reclaimed: Vec<(PathBuf, u64)>,
 }
 
+/// Builds kept per executable by superseded-executable cleanup, `0` when off.
+fn superseded_keep(config: &Config) -> usize {
+    usize::try_from(config.auto_clean_superseded_executables).unwrap_or(usize::MAX)
+}
+
 /// How long a unit may go unused before it is removed, `None` when
 /// unused-unit cleanup is off or the window cannot be expressed.
 pub(crate) fn unit_window(days: u64) -> Option<Duration> {
@@ -245,6 +254,7 @@ pub(crate) fn unit_window(days: u64) -> Option<Duration> {
 /// the sweep stays.
 pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
     let store = Store::open(config)?;
+    pending::finish(&config.cache_dir, false);
     let programs = crate::target_processes::ActivePrograms::default();
     let window = unit_window(config.auto_clean_unused_units_days);
     let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(now);
@@ -288,8 +298,16 @@ pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
         );
         let intact = intact(&tracked);
         let Some(reason) = reason(config, orphaned, idle) else {
-            if let Some(window) = window.filter(|_| intact && !tracked.discovered) {
-                let pruned = prune_units(config, &tracked, window, at);
+            if intact && !tracked.discovered {
+                let mut pruned = outdated_units(config, &tracked)
+                    + crate::unit_prune::prune_superseded(
+                        &config.cache_dir,
+                        &tracked.path,
+                        superseded_keep(config),
+                    );
+                if let Some(window) = window {
+                    pruned = pruned + prune_units(config, &tracked, window, at);
+                }
                 if pruned.units > 0 {
                     swept.pruned.push((tracked.path, pruned));
                 }
@@ -334,6 +352,7 @@ pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
     }
     let used = prune_under_pressure(config, &store, at, &mut swept, &programs)?;
     recover_under_pressure(config, &store, now, &unused, &used, &mut swept, &programs)?;
+    crate::target_use::prune_locks(&config.cache_dir);
     Ok(swept)
 }
 
@@ -413,12 +432,35 @@ pub(crate) fn plan(config: &Config, tracked: &TrackedTargetRoot, now: u64) -> Pl
             && pressure_eligible(config, tracked, now)
             && crate::cli::target_reclaimable_bytes(&tracked.path) > 0)
             .then_some(Reason::Pressure),
-        units: window
-            .filter(|_| !tracked.discovered)
-            .map_or_else(Default::default, |window| {
-                preview_units(config, tracked, window, at)
-            }),
+        units: if tracked.discovered {
+            Default::default()
+        } else {
+            // A target selected for removal but kept for now is not pruned.
+            let keep = if reason.is_some() {
+                0
+            } else {
+                superseded_keep(config)
+            };
+            let outdated = if reason.is_some() || !config.auto_clean_outdated_units {
+                Default::default()
+            } else {
+                crate::unit_outdated::preview(&tracked.path, &tracked.workspace_root)
+            };
+            outdated
+                + crate::unit_prune::preview_superseded(&tracked.path, keep)
+                + window.map_or_else(Default::default, |window| {
+                    preview_units(config, tracked, window, at)
+                })
+        },
     }
+}
+
+/// Remove the outdated units of a target that stays, when that cleanup is on.
+fn outdated_units(config: &Config, tracked: &TrackedTargetRoot) -> crate::unit_prune::Pruned {
+    if !config.auto_clean_outdated_units {
+        return Default::default();
+    }
+    crate::unit_outdated::prune(&config.cache_dir, &tracked.path, &tracked.workspace_root)
 }
 
 fn prune_units(
@@ -688,7 +730,7 @@ fn recover_under_pressure(
     let mut candidates = Vec::new();
     for tracked in store.tracked_target_roots(0)? {
         let since = unused.get(&tracked.path).copied().flatten();
-        if used.contains(&tracked.path)
+        if used.iter().any(|path| path.starts_with(&tracked.path))
             || !pressure_eligible_with(config, &tracked, now, since)
             || programs.uses(&tracked.path)
         {
@@ -827,38 +869,40 @@ fn remove_after_rename(
     after_rename: impl FnOnce(&Path),
     delete: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    let Some(reservation) = crate::target_use::try_exclusive(cache_dir)? else {
+    let Some(reservation) = crate::target_use::try_exclusive(cache_dir, target)? else {
         return Ok(false);
     };
     if crate::machine::directory_identity(target) != Some(expected) || recorded() {
         return Ok(false);
     }
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let aside = target.with_file_name(format!(
-        ".{name}.kache-removing-{}-{now}",
-        std::process::id()
-    ));
-    if let Err(error) = std::fs::rename(target, &aside) {
+    let removal = pending::Pending::begin(cache_dir, target, expected, now);
+    let aside = removal.aside.as_path();
+    if let Err(error) = std::fs::rename(target, aside) {
+        removal.forget();
         return refused(error, crate::cli::target_in_use(target));
     }
-    after_rename(&aside);
-    let unchanged = crate::machine::directory_identity(&aside) == Some(expected)
-        && std::fs::symlink_metadata(&aside).is_ok_and(|meta| meta.file_type().is_dir())
-        && !looks_like_a_source_root(&aside);
-    if !unchanged
-        || crate::cli::target_in_use(&aside)
-        || crate::target_processes::ActivePrograms::default().uses(&aside)
-    {
+    after_rename(aside);
+    let unchanged = crate::machine::directory_identity(aside) == Some(expected)
+        && std::fs::symlink_metadata(aside).is_ok_and(|meta| meta.file_type().is_dir());
+    if !unchanged || keep_renamed_target(aside) {
         if std::fs::symlink_metadata(target).is_err() {
-            std::fs::rename(&aside, target)?;
+            std::fs::rename(aside, target)?;
+            removal.forget();
         }
         return Ok(false);
     }
     // A build that starts now gets a new directory and never sees this one,
     // so it need not wait for the deletion.
     drop(reservation);
-    delete(&aside)?;
+    delete(aside)?;
+    removal.forget();
     Ok(true)
+}
+
+fn keep_renamed_target(aside: &Path) -> bool {
+    looks_like_a_source_root(aside)
+        || crate::cli::target_in_use(aside)
+        || crate::target_processes::ActivePrograms::default().uses(aside)
 }
 
 /// A rename that fails while a build holds the directory means it is in
@@ -1199,6 +1243,116 @@ mod tests {
             assert_eq!(removed.bytes, preview.bytes);
             assert!(!graph.exists());
         }
+    }
+
+    #[test]
+    fn superseded_executable_cleanup_turns_the_check_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keep = config(dir.path(), false, 0);
+        let quiet = RequestClock::idle();
+        assert!(!due(&keep, Trigger::Periodic(&quiet), Some(0), 0, 10_000));
+        keep.auto_clean_superseded_executables = 1;
+        assert!(due(&keep, Trigger::Periodic(&quiet), Some(0), 0, 10_000));
+        assert_eq!(superseded_keep(&keep), 1);
+    }
+
+    #[test]
+    fn a_target_that_stays_loses_superseded_test_binaries() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let mut policy = config(cache.path(), false, 0);
+        policy.auto_clean_superseded_executables = 2;
+        let store = Store::open(&policy).unwrap();
+        let (_, live) = tracked_target(&store, root.path(), "live");
+        std::fs::write(
+            live.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n\
+             # This file is a cache directory tag created by cargo.\n",
+        )
+        .unwrap();
+        let now = unix_now_secs();
+        let build = |hash: &str, days: u64| {
+            let fingerprint = live.join(format!("debug/.fingerprint/app-{hash}"));
+            std::fs::create_dir_all(&fingerprint).unwrap();
+            std::fs::create_dir_all(live.join("debug/deps")).unwrap();
+            std::fs::write(fingerprint.join("test-lib-app.json"), "{}").unwrap();
+            std::fs::write(live.join(format!("debug/deps/app-{hash}")), "exe").unwrap();
+            let at = filetime::FileTime::from_unix_time((now - days * DAY_SECS) as i64, 0);
+            filetime::set_file_times(fingerprint.join("test-lib-app.json"), at, at).unwrap();
+            live.join(format!("debug/deps/app-{hash}"))
+        };
+        let oldest = build("1111111111111111", 3);
+        let kept = [build("2222222222222222", 2), build("3333333333333333", 1)];
+        let tracked = store
+            .tracked_target_roots(0)
+            .unwrap()
+            .into_iter()
+            .find(|tracked| tracked.path == live)
+            .unwrap();
+        assert_eq!(plan(&policy, &tracked, now).units.units, 1);
+
+        let swept = sweep(&policy, now).unwrap();
+
+        assert!(swept.removed.is_empty());
+        assert_eq!(swept.pruned.len(), 1);
+        assert_eq!(swept.pruned[0].1.units, 1);
+        assert!(!oldest.exists());
+        assert!(kept.iter().all(|path| path.exists()));
+        assert_eq!(plan(&policy, &tracked, now).units.units, 0);
+    }
+
+    #[test]
+    fn a_target_that_stays_loses_outdated_dependency_units_when_that_is_on() {
+        use crate::unit_outdated::tests::{Layout, bumped_workspace};
+        let cache = tempfile::tempdir().unwrap();
+        let mut policy = config(cache.path(), false, 0);
+        let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+        let target = dir.path().join("target");
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let store = Store::open(&policy).unwrap();
+        store.remember_target_root(&target, dir.path()).unwrap();
+        let tracked = store.tracked_target_roots(0).unwrap().pop().unwrap();
+        let now = unix_now_secs();
+        assert!(!policy.auto_clean_outdated_units);
+        assert_eq!(plan(&policy, &tracked, now).units.units, 0);
+        assert!(sweep(&policy, now).unwrap().pruned.is_empty());
+        assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
+
+        policy.auto_clean_outdated_units = true;
+        let quiet = RequestClock::idle();
+        assert!(due(&policy, Trigger::Periodic(&quiet), Some(0), 0, 10_000));
+        assert_eq!(plan(&policy, &tracked, now).units.units, 2);
+        let swept = sweep(&policy, now).unwrap();
+        assert_eq!(swept.pruned.len(), 1);
+        assert_eq!(swept.pruned[0].1.units, 2);
+        assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+        assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
+    }
+
+    #[test]
+    fn pruned_counts_add_up() {
+        let one = crate::unit_prune::Pruned {
+            units: 1,
+            bytes: 10,
+            used: 2,
+        };
+        let two = crate::unit_prune::Pruned {
+            units: 3,
+            bytes: 30,
+            used: 4,
+        };
+        assert_eq!(
+            one + two,
+            crate::unit_prune::Pruned {
+                units: 4,
+                bytes: 40,
+                used: 6,
+            }
+        );
     }
 
     #[test]
@@ -1938,6 +2092,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_target_survives_disk_pressure_while_one_inside_it_is_used() {
+        let root = tempfile::tempdir().unwrap();
+        if !reads_show(root.path()) {
+            return;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let mut policy = config(cache.path(), false, 0);
+        let store = Store::open(&policy).unwrap();
+        let (workspace, target) = tracked_target(&store, root.path(), "live");
+        let wasm = target.join("wasm");
+        std::fs::create_dir_all(wasm.join("debug")).unwrap();
+        std::fs::copy(target.join("CACHEDIR.TAG"), wasm.join("CACHEDIR.TAG")).unwrap();
+        store.remember_target_root(&wasm, &workspace).unwrap();
+        old_unit(&target, "0123456789abcdef");
+        let used = old_unit(&wasm, "fedcba9876543210");
+        std::fs::write(target.join("debug/artifact"), vec![7; 64 * 1024]).unwrap();
+        age(&store, 2 * DAY_SECS);
+        policy.auto_recover_min_free_bytes = kache_fs::volume_usage(&target).unwrap().total - 1;
+        policy.auto_recover_targets = true;
+        let now = unix_now_secs();
+        assert_eq!(
+            sweep(&policy, now - 2 * DAY_SECS).unwrap(),
+            Swept::default()
+        );
+        let read = filetime::FileTime::from_unix_time(now as i64, 0);
+        filetime::set_file_atime(used.join("fingerprint/lib-dep"), read).unwrap();
+        let swept = sweep(&policy, now).unwrap();
+        assert!(swept.removed.is_empty(), "{swept:?}");
+        assert!(used.exists() && target.exists());
+
+        // The same when only pruning the inner target saw the use.
+        let long_ago = SystemTime::now() - Duration::from_secs(9 * DAY_SECS);
+        old_unit(&target, "0123456789abcdef");
+        let unused = [&target, &wasm].map(|path| (path.clone(), Some(long_ago)));
+        let mut swept = Swept::default();
+        recover_under_pressure(
+            &policy,
+            &store,
+            now as i64,
+            &unused.into(),
+            &[wasm.clone()].into(),
+            &mut swept,
+            &crate::target_processes::ActivePrograms::default(),
+        )
+        .unwrap();
+        assert_eq!(swept, Swept::default());
+        assert!(used.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_target_found_only_through_git_is_never_orphaned() {
         // Discovery found it in a worktree; the deleted-workspace rule needs a
         // recorded build, so only the idle rule can take it.
@@ -2173,6 +2378,193 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_removal_record_goes_when_a_removal_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let identity = crate::machine::directory_identity(&target).unwrap();
+        assert!(remove(&target, identity, 7, &cache).unwrap());
+        let mut records = std::fs::read_dir(cache.join("pending-target-removals")).unwrap();
+        assert!(records.next().is_none());
+    }
+
+    #[test]
+    fn removal_succeeds_without_a_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("pending-target-removals"), "").unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let identity = crate::machine::directory_identity(&target).unwrap();
+        assert!(remove_unless(&target, identity, 7, &cache, || false).unwrap());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn interrupted_removal_ignores_an_invalid_receipt_name() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let records = cache.join("pending-target-removals");
+        let receipt = std::fs::read_dir(&records)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let copy = records.join("invalid");
+        std::fs::copy(receipt.path(), &copy).unwrap();
+        assert_eq!(pending::finish(&cache, false), [aside]);
+        assert!(copy.is_file());
+    }
+
+    #[test]
+    fn interrupted_removal_survives_a_confirmed_scan() {
+        use crate::cli::{CleanScope, clean};
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let scope = CleanScope::Scan(root.path().to_owned());
+        clean(&config(&cache, true, 0), false, true, false, scope).unwrap();
+        assert!(aside.is_dir());
+    }
+
+    fn interrupt(cache: &Path, target: &Path) -> PathBuf {
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let identity = crate::machine::directory_identity(target).unwrap();
+        let mut renamed = PathBuf::new();
+        let error = remove_after_rename(
+            target,
+            identity,
+            7,
+            cache,
+            || false,
+            |aside| renamed = aside.to_owned(),
+            |aside| {
+                assert!(
+                    !pending::finish(cache, false)
+                        .iter()
+                        .any(|path| path == aside)
+                );
+                std::fs::remove_dir(aside.join("debug"))?;
+                Err(std::io::ErrorKind::Interrupted.into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        renamed
+    }
+
+    #[test]
+    fn interrupted_removal_survives_a_rebuild_and_finishes_on_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        let aside = interrupt(&cache, &target);
+        assert!(aside.exists());
+        let other = interrupt(&cache, &target);
+        assert!(!aside.exists());
+        assert!(other.exists());
+        std::fs::create_dir(&target).unwrap();
+        let fake = root
+            .path()
+            .join(".target.kache-removing-7-0123456789abcdef0123456789abcdef");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(
+            fake.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        sweep(&config(&cache, true, 0), unix_now_secs()).unwrap();
+        assert!(!aside.exists());
+        assert!(!other.exists());
+        assert!(target.is_dir());
+        assert!(fake.join("CACHEDIR.TAG").exists());
+        assert_eq!(
+            std::fs::read_dir(cache.join("pending-target-removals"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn interrupted_removal_checks_identity_source_and_cargo_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let saved = root.path().join("saved");
+        std::fs::rename(&aside, &saved).unwrap();
+        std::fs::create_dir(&aside).unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        std::fs::remove_dir(&aside).unwrap();
+        std::fs::rename(saved, &aside).unwrap();
+        let manifest = aside.join("Cargo.toml");
+        std::fs::write(&manifest, "").unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        std::fs::remove_file(manifest).unwrap();
+        std::fs::create_dir(aside.join("debug")).unwrap();
+        let lock = std::fs::File::create(aside.join("debug/.cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        lock.unlock().unwrap();
+        drop(lock);
+        assert_eq!(pending::finish(&cache, false), [aside]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn interrupted_removal_keeps_a_symlink_and_never_follows_children() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        let aside = interrupt(&cache, &target);
+        std::fs::rename(&aside, &target).unwrap();
+        symlink(&target, &aside).unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        assert!(aside.is_symlink());
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::rename(&target, &aside).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "").unwrap();
+        symlink(&target, aside.join("link")).unwrap();
+        assert_eq!(pending::finish(&cache, false), [aside]);
+        assert!(target.join("keep").exists());
+    }
+
+    #[test]
+    fn interrupted_removal_forgets_a_missing_directory_only_after_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let records = cache.join("pending-target-removals");
+        std::fs::remove_dir(&aside).unwrap();
+        assert!(pending::finish(&cache, true).is_empty());
+        assert_eq!(std::fs::read_dir(&records).unwrap().count(), 1);
+        assert!(pending::finish(&cache, false).is_empty());
+        assert_eq!(std::fs::read_dir(&records).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn interrupted_removal_preview_and_confirmed_clean() {
+        use crate::cli::{CleanScope, TrackedSelection, clean};
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let config = config(&cache, true, 0);
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let scope = || CleanScope::Tracked(TrackedSelection::StaleOrOrphaned(0));
+        assert_eq!(pending::finish(&cache, true), std::slice::from_ref(&aside));
+        clean(&config, true, true, false, scope()).unwrap();
+        clean(&config, false, false, true, scope()).unwrap();
+        assert!(aside.is_dir());
+        clean(&config, false, true, false, scope()).unwrap();
+        assert!(!aside.exists());
+    }
+
+    #[test]
     fn guarded_remove_rechecks_directory_identity_after_rename() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("target");
@@ -2215,7 +2607,8 @@ mod tests {
             || false,
             |_| {},
             |aside| {
-                deleted_unlocked = crate::target_use::try_exclusive(cache.path())?.is_some();
+                deleted_unlocked =
+                    crate::target_use::try_exclusive(cache.path(), &target)?.is_some();
                 std::fs::remove_dir_all(aside)
             },
         )

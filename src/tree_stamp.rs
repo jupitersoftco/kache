@@ -9,14 +9,29 @@ use std::path::{Path, PathBuf};
 
 /// A digest of every entry a [`Stamper`] walked: name, kind, size,
 /// modification and change time, and the link text of a symlink.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct TreeStamp {
     pub(crate) digest: String,
     /// [`Self::digest`] without the roots' own metadata
     /// ([`StampRules::root_metadata`]): the same where none was stamped.
     pub(crate) entries: String,
+    /// How many directories the walk could not list and entries it could not
+    /// stat ([`StampRules::unreadable_entries`]). A content digest that met
+    /// more or fewer met a failure this stamp does not show.
+    pub(crate) unreadable: usize,
     /// The newest modification time seen in the walk.
     newest: std::time::SystemTime,
+    /// [`Self::digest`] without directory sizes or change times, retaining directory identity.
+    listing: blake3::Hash,
+    /// Each directory the walk reached, in walk order ([`Self::holds_since`]).
+    dirs: std::sync::Arc<[DirStamp]>,
+}
+
+/// A directory's own metadata, and the entries a walk left out of it.
+#[derive(Debug)]
+struct DirStamp {
+    own: blake3::Hash,
+    skipped: blake3::Hash,
 }
 
 impl TreeStamp {
@@ -40,6 +55,21 @@ impl TreeStamp {
         } else {
             &self.digest
         }
+    }
+
+    /// Does this stamp, from a later walk with the same rules, still match
+    /// `earlier`? A directory's own times move whenever a name in it is
+    /// created or removed, also one the walk leaves out; they count only
+    /// where no entry left out of that directory changed meanwhile.
+    pub(crate) fn holds_since(&self, earlier: &TreeStamp) -> bool {
+        self.digest == earlier.digest
+            || self.listing == earlier.listing
+                && self.dirs.len() == earlier.dirs.len()
+                && self
+                    .dirs
+                    .iter()
+                    .zip(earlier.dirs.iter())
+                    .all(|(now, then)| now.own == then.own || now.skipped != then.skipped)
     }
 }
 
@@ -88,6 +118,12 @@ pub(crate) struct Stamper {
     hasher: blake3::Hasher,
     /// The roots' own metadata, kept apart from the entries.
     roots: Option<blake3::Hasher>,
+    // Root identities belong to the guard, never to the entries-only memo.
+    root_ids: Vec<blake3::Hash>,
+    /// The other directories' own metadata, kept apart from the listing.
+    dir_times: blake3::Hasher,
+    dirs: Vec<DirStamp>,
+    unreadable: usize,
     newest: std::time::SystemTime,
 }
 
@@ -96,6 +132,10 @@ impl Stamper {
         Self {
             hasher: blake3::Hasher::new(),
             roots: None,
+            root_ids: Vec::new(),
+            dir_times: blake3::Hasher::new(),
+            dirs: Vec::new(),
+            unreadable: 0,
             newest: std::time::SystemTime::UNIX_EPOCH,
         }
     }
@@ -167,17 +207,26 @@ impl Stamper {
         budget: &mut usize,
         observe: &mut dyn FnMut(PathBuf, &std::fs::Metadata),
     ) -> WalkOutcome {
+        let mut own = blake3::Hasher::new();
         if rules.root_metadata {
             let Ok(metadata) = std::fs::metadata(root) else {
                 return WalkOutcome::Unreadable;
             };
+            fold_identity(&mut own, &metadata);
+            self.root_ids.push(own.finalize());
+            own.reset();
+            fold_metadata_stamp(&mut own, &metadata);
             let roots = self.roots.get_or_insert_with(blake3::Hasher::new);
             roots.update(b"top");
             fold_metadata_stamp(roots, &metadata);
             self.saw(&metadata);
         }
-        let mut pending = vec![root.to_path_buf()];
-        while let Some(directory) = pending.pop() {
+        let mut pending = vec![(root.to_path_buf(), self.dirs.len())];
+        self.dirs.push(DirStamp {
+            own: own.finalize(),
+            skipped: blake3::hash(b""),
+        });
+        while let Some((directory, index)) = pending.pop() {
             let listed = std::fs::read_dir(&directory)
                 .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>());
             let mut entries = match listed {
@@ -192,6 +241,7 @@ impl Stamper {
                         "unlisted",
                         relative.as_os_str().as_encoded_bytes(),
                     );
+                    self.unreadable += 1;
                     continue;
                 }
                 Err(error)
@@ -207,11 +257,21 @@ impl Stamper {
             if rules.skip_build_dirs && directory != root {
                 keep_only_build_tag(&mut entries);
             }
+            let mut skipped = blake3::Hasher::new();
             for entry in entries {
                 let child = entry.path();
-                if skips(&child, &entry)
-                    || rules.top_files_only && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                {
+                if skips(&child, &entry) {
+                    fold(
+                        &mut skipped,
+                        "skipped",
+                        entry.file_name().as_encoded_bytes(),
+                    );
+                    if let Ok(metadata) = entry.metadata() {
+                        fold_identity(&mut skipped, &metadata);
+                    }
+                    continue;
+                }
+                if rules.top_files_only && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
                 let Some(left) = budget.checked_sub(1) else {
@@ -237,6 +297,7 @@ impl Stamper {
                             "unreadable",
                             relative.as_os_str().as_encoded_bytes(),
                         );
+                        self.unreadable += 1;
                         continue;
                     }
                     Err(_) => return WalkOutcome::Unreadable,
@@ -263,16 +324,27 @@ impl Stamper {
                             .update(if metadata.is_dir() { b"dir" } else { b"fil" });
                     }
                 }
-                fold_metadata_stamp(&mut self.hasher, &metadata);
                 self.saw(&metadata);
                 if metadata.is_dir() {
+                    // A skipped child cannot explain replacement of its parent.
+                    fold_identity(&mut self.hasher, &metadata);
+                    let mut own = blake3::Hasher::new();
+                    fold_metadata_stamp(&mut own, &metadata);
+                    let own = own.finalize();
+                    self.dir_times.update(own.as_bytes());
                     if !rules.top_files_only {
-                        pending.push(child);
+                        pending.push((child, self.dirs.len()));
                     }
+                    self.dirs.push(DirStamp {
+                        own,
+                        skipped: blake3::hash(b""),
+                    });
                 } else {
+                    fold_metadata_stamp(&mut self.hasher, &metadata);
                     observe(child, &metadata);
                 }
             }
+            self.dirs[index].skipped = skipped.finalize();
         }
         WalkOutcome::Fits
     }
@@ -285,7 +357,11 @@ impl Stamper {
     }
 
     pub(crate) fn finish(self) -> TreeStamp {
-        let entries = self.hasher.finalize();
+        let listing = self.hasher.finalize();
+        let mut entries = blake3::Hasher::new();
+        entries.update(listing.as_bytes());
+        entries.update(self.dir_times.finalize().as_bytes());
+        let entries = entries.finalize();
         let digest = match self.roots {
             Some(roots) => {
                 let mut hasher = blake3::Hasher::new();
@@ -295,10 +371,17 @@ impl Stamper {
             }
             None => entries,
         };
+        let mut guard = self.hasher;
+        for id in self.root_ids {
+            guard.update(id.as_bytes());
+        }
         TreeStamp {
             digest: digest.to_hex().to_string(),
             entries: entries.to_hex().to_string(),
+            unreadable: self.unreadable,
             newest: self.newest,
+            listing: guard.finalize(),
+            dirs: self.dirs.into(),
         }
     }
 }
@@ -385,9 +468,41 @@ pub(crate) fn fold_metadata_stamp(hasher: &mut blake3::Hasher, metadata: &std::f
     }
 }
 
-/// The digest recorded at `memo`, when it was recorded under `stamp`.
+/// When an entry was created, and its inode where the platform has one:
+/// what changes when its name is removed and made again, and not when what
+/// it holds changes. NTFS keeps the creation time of a file, not of a
+/// directory, recreated within 15 s.
+fn fold_identity(hasher: &mut blake3::Hasher, metadata: &std::fs::Metadata) {
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    hasher.update(&created.to_le_bytes());
+    #[cfg(unix)]
+    hasher.update(&std::os::unix::fs::MetadataExt::ino(metadata).to_le_bytes());
+}
+
+/// The digest recorded at `memo`, when it was recorded under `stamp` in this
+/// boot. A hard stop can lose the last writes to a tree's files while their
+/// stamps survive, so a memo written before the boot
+/// ([`kache_store::file_hash::memo_rows_valid_since`], by its modification
+/// time) is not served: the tree is read again, and the memo recorded then
+/// is.
 pub(crate) fn memoised_digest(memo: &Path, stamp: &str) -> Option<String> {
-    let memo = std::fs::read_to_string(memo).ok()?;
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(memo).ok()?;
+    let recorded = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |age| i64::try_from(age.as_secs()).unwrap_or(i64::MAX));
+    if recorded < kache_store::file_hash::memo_rows_valid_since() {
+        return None;
+    }
+    let mut memo = String::new();
+    file.read_to_string(&mut memo).ok()?;
     let (recorded_stamp, digest) = memo.trim_end().split_once('\n')?;
     (recorded_stamp == stamp).then(|| digest.to_string())
 }
@@ -426,6 +541,41 @@ mod tests {
     fn write(path: &Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
+    }
+
+    /// A hard stop can lose the last writes to a tree's files while their
+    /// stamps survive, so a digest memoised before the boot is not served.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_digest_memoised_before_this_boot_is_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let memo = dir.path().join("memo");
+        record_digest(&memo, "stamp", "digest");
+        assert_eq!(memoised_digest(&memo, "stamp").as_deref(), Some("digest"));
+        let boot = kache_store::file_hash::memo_rows_valid_since();
+        assert!(boot > 0, "/proc/stat names the boot time");
+        let recorded_at = |secs: i64| {
+            filetime::set_file_mtime(&memo, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+        };
+        recorded_at(boot - 1);
+        assert_eq!(
+            memoised_digest(&memo, "stamp"),
+            None,
+            "a memo from before the boot is not served"
+        );
+        recorded_at(boot);
+        assert_eq!(
+            memoised_digest(&memo, "stamp").as_deref(),
+            Some("digest"),
+            "a memo written in the boot second is from this boot"
+        );
+        recorded_at(boot - 1);
+        record_digest(&memo, "stamp", "read again");
+        assert_eq!(
+            memoised_digest(&memo, "stamp").as_deref(),
+            Some("read again"),
+            "the memo recorded after the boot is served"
+        );
     }
 
     #[test]
@@ -523,7 +673,10 @@ mod tests {
         let stamp = TreeStamp {
             digest: String::new(),
             entries: String::new(),
+            unreadable: 0,
             newest,
+            listing: blake3::hash(b""),
+            dirs: Vec::new().into(),
         };
         assert!(stamp.settled_at(newest + TreeStamp::SETTLE));
         assert!(stamp.settled_at(newest + TreeStamp::SETTLE * 3));
@@ -622,6 +775,33 @@ mod tests {
         assert_ne!(walk(dir.path(), text, 10).1, before, "retargeted");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_root_is_not_a_change_to_an_excluded_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let target = root.join("target");
+        std::fs::create_dir(&root).unwrap();
+        let stamp = || {
+            let mut stamper = Stamper::new();
+            let rules = StampRules {
+                root_metadata: true,
+                ..StampRules::default()
+            };
+            assert_eq!(
+                stamper.walk(&root, std::slice::from_ref(&target), rules, &mut 10),
+                WalkOutcome::Fits
+            );
+            stamper.finish()
+        };
+        let before = stamp();
+        std::fs::rename(&root, dir.path().join("original")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let after = stamp();
+        assert_eq!(before.entries, after.entries);
+        assert!(!after.holds_since(&before));
+    }
+
     /// A name created and removed again directly under the root leaves every
     /// entry as it was, and only the root's own times show it. The entries'
     /// stamp leaves them out: it is the stamp of a walk without them.
@@ -666,7 +846,8 @@ mod tests {
     }
 
     /// A directory that cannot be listed, or an entry that cannot be stat'ed,
-    /// refuses the tree unless the rules stamp it as unreadable.
+    /// refuses the tree unless the rules stamp it as unreadable. The stamp
+    /// then counts it.
     #[cfg(unix)]
     #[test]
     fn what_cannot_be_read_is_stamped_as_unreadable_or_refuses_the_tree() {
@@ -692,6 +873,11 @@ mod tests {
             unreadable_entries: true,
             ..StampRules::default()
         };
+        let counted = || {
+            let mut stamper = Stamper::new();
+            stamper.walk(dir.path(), &[], unreadable, &mut 10);
+            stamper.finish().unreadable
+        };
         assert_eq!(
             walk(dir.path(), StampRules::default(), 10).0,
             WalkOutcome::Unreadable
@@ -702,6 +888,7 @@ mod tests {
             (WalkOutcome::Fits, 3),
             "`src`, its file, `data`"
         );
+        assert_eq!(counted(), 1, "`data`");
 
         // Listed, but its entries cannot be stat'ed.
         mode(0o444).unwrap();
@@ -712,11 +899,13 @@ mod tests {
         let (outcome, unstated, spent) = walk(dir.path(), unreadable, 10);
         assert_eq!((outcome, spent), (WalkOutcome::Fits, 4));
         assert_ne!(unstated, unlisted);
+        assert_eq!(counted(), 1, "`PG_VERSION`");
 
         mode(0o755).unwrap();
         let (outcome, readable, _) = walk(dir.path(), unreadable, 10);
         assert_eq!(outcome, WalkOutcome::Fits);
         assert_ne!(readable, unstated);
+        assert_eq!(counted(), 0);
         assert_eq!(
             walk(dir.path(), StampRules::default(), 10).0,
             WalkOutcome::Fits

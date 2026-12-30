@@ -12,14 +12,14 @@ steps:
   - uses: actions/checkout@v4
   - uses: dtolnay/rust-toolchain@stable
   - uses: kunobi-ninja/kache-action@v1
-    with:
-      version: v2.1.1
   - run: cargo build --locked
 ```
 
 See the [kache-action repository](https://github.com/kunobi-ninja/kache-action) for its current input reference and release notes.
 
-The version input pins v2.1.1; omitting it selects the latest stable release.
+The action selects the latest stable Kache release. To keep a job on a specific
+Kache version, set its `version` input to a published release tag from
+[GitHub Releases](https://github.com/kunobi-ninja/kache/releases).
 The action installs the matching client/engine pair. Its `cache-executables`
 input defaults to `false`, independently of the CLI's Linux/macOS default; set
 that input explicitly if the job should cache eligible Rust executable outputs.
@@ -64,7 +64,7 @@ For a project that uses [PyO3/maturin-action](https://github.com/PyO3/maturin-ac
 
 The action installs Kache and persists its store with GitHub Actions cache for host and manylinux Docker builds. It configures the wrapper for its own build step, so no separate kache-action step is needed.
 
-The example pins the merged Kache integration. The `v1` tag does not yet include these inputs; switch to a release tag once it includes [PyO3/maturin-action#474](https://github.com/PyO3/maturin-action/pull/474).
+The example uses the commit that [added Kache support](https://github.com/PyO3/maturin-action/pull/474). The action ref selects the integration. Its `kache-version` input selects the Kache release.
 
 The `save-cache` input above belongs to kache-action. maturin-action has no equivalent restore-only input; use `cache: none` in release and publishing jobs that must not save caches.
 
@@ -72,9 +72,30 @@ The `save-cache` input above belongs to kache-action. maturin-action has no equi
 
 Treat write credentials for any remote as trusted build credentials. The permissions they grant depend on the backend.
 
-On GitHub Actions and GitLab CI, Kache suppresses remote writes unless the job is a **push to a protected branch**. Pull requests, merge requests, tags, unprotected branches, `workflow_dispatch`, and scheduled runs are read-only even if the job has a write credential, and `KACHE_REMOTE_READONLY=0` does not turn that off. The one exception is a pull request job with a prefix of its own, described below.
+On GitHub Actions and GitLab CI, a **push to a protected branch** can write to the remote cache. Other jobs are read-only by default. `KACHE_REMOTE_READONLY=0` still respects this policy. The exceptions are scheduled and merge group GitHub Actions jobs that opt in, and pull request jobs with a prefix of their own.
 
-A push counts as protected only when GitHub sets `GITHUB_REF_PROTECTED=true` or GitLab sets `CI_COMMIT_REF_PROTECTED=true`, so a branch the CI system does not report as protected never publishes, even the default branch. When a push does not publish, the `Remote writes` row of `kache doctor` says why.
+To warm the shared cache from GitHub Actions, choose the events your workflow uses. Set the list on the job:
+
+```yaml
+env:
+  KACHE_GITHUB_WRITES: "schedule,merge_group"
+```
+
+Or set it in the runner's TOML config:
+
+```toml
+[cache]
+github_writes = ["schedule", "merge_group"]
+```
+
+- `schedule` allows scheduled runs on a protected branch.
+- `merge_group` allows merge queue jobs on their temporary branch. An ordinary push to a branch named `gh-readonly-queue/...` still follows the push rule.
+
+For a merge queue, Kache ignores `github_writes` in an automatically discovered project `.kache.toml` because the checkout contains the proposed changes. Use the job environment or the runner's host config. A user config also works when it is the selected file or the project inherits it. To select a file explicitly, point `KACHE_CONFIG` at a file managed by the workflow outside the checkout.
+
+The job environment replaces the TOML list. An empty list disables both exceptions. An unknown event disables both exceptions and `kache doctor` reports the invalid name on a schedule or merge group job. Existing workflows can keep `KACHE_GITHUB_SCHEDULE_WRITES=1` until they switch to the list. An explicit read-only mode still suppresses uploads, and the job needs credentials that can write to the remote.
+
+For a branch to count as protected, GitHub must set `GITHUB_REF_PROTECTED=true` or GitLab must set `CI_COMMIT_REF_PROTECTED=true`. Check the `Remote writes` row of `kache doctor` for the effective mode.
 
 Kache recognizes only GitHub Actions (`GITHUB_ACTIONS`) and GitLab CI (`GITLAB_CI`). Every other process is left as configured, including jobs on other CI systems: they write whenever their credentials allow, so give their pull request jobs read-only credentials or set `KACHE_REMOTE_READONLY=1`. On a laptop `kache sync --push` still works; set `remote_readonly = true` under `[cache]` there when you want reads without writes.
 
@@ -108,12 +129,33 @@ prefix = "artifacts"
 pull_request_prefix = "artifacts-pr"
 ```
 
-`KACHE_PULL_REQUEST_PREFIX` sets the same value. In a pull request job (a GitHub `pull_request` event or a GitLab merge request pipeline), Kache then:
+For an S3-compatible service with bucket-scoped permissions, such as R2, put
+the PR prefix in a second bucket. Both buckets use the configured endpoint and
+region, and can use the same prefix:
+
+```toml
+[cache.remote]
+type = "s3"
+bucket = "build-cache"
+prefix = "artifacts"
+pull_request_bucket = "build-cache-pr"
+pull_request_prefix = "artifacts"
+```
+
+Give the PR job read access to the base bucket. Set
+`KACHE_PULL_REQUEST_S3_ACCESS_KEY` and `KACHE_PULL_REQUEST_S3_SECRET_KEY`
+in its environment to credentials with read and write access to the PR
+bucket. With both variables unset, the PR bucket uses the base credential
+chain. A partial pair disables the remote operation. The bucket name can
+also be set with `KACHE_PULL_REQUEST_BUCKET`. Protected pushes use only
+the base bucket.
+
+`KACHE_PULL_REQUEST_PREFIX` sets `pull_request_prefix`. In a pull request job (a GitHub `pull_request` event or a GitLab merge request pipeline), Kache then:
 
 - reads the base prefix first and the pull request prefix for what the base lacks;
 - writes entries, build manifests, shards and prediction rows only under the pull request prefix.
 
-Every other job ignores the setting: protected-branch pushes never read the pull request prefix, and tags, unprotected branches and `pull_request_target` jobs stay read-only. The pull request prefix must differ from `prefix`, neither may contain the other, and `prefix` must not be empty, because an empty prefix contains every other. Otherwise the job stays read-only and Kache logs why.
+Every other job ignores the setting: protected-branch pushes, scheduled runs and merge groups never read the pull request prefix, and tags, unprotected branches and `pull_request_target` jobs stay read-only. When both prefixes share a bucket, the pull request prefix must differ from `prefix`, neither may contain the other, and `prefix` must not be empty, because an empty prefix contains every other. Otherwise the job stays read-only and Kache logs why.
 
 A pull request job with a prefix runs its own daemon. Its socket and upload queue carry a name derived from the prefix (`daemon-pr-<hash>.sock`, `upload-queue-pr-<hash>`), so it never hands uploads to a protected-branch job's daemon or reads through one. It still must not share a local store with trusted jobs: an artifact it compiles there would be a local hit for the next trusted build. Keep pull request jobs off the persistent disk described in [Ephemeral and persistent runners](#ephemeral-and-persistent-runners).
 
@@ -150,7 +192,7 @@ cargo build --locked
 kache daemon stop
 ```
 
-Kache reads one config file: `KACHE_CONFIG` if set, else the nearest `.kache.toml` in or above the working directory, else `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`. If the repository has a `.kache.toml`, the file written above is ignored. Point `KACHE_CONFIG` at the file you write instead (it then replaces the repository's file for this job), or put the remote in the runner's `/etc/kache/config.toml`, which applies when the `.kache.toml` declares no `[cache.remote]`. See [Config file](/docs/getting-started/configuration#config-file).
+Kache reads one config file: `KACHE_CONFIG` if set, else the nearest `.kache.toml` in or above the working directory, else `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`. If the repository has a `.kache.toml`, the file written above is ignored unless that `.kache.toml` sets [`inherit = true`](/docs/getting-started/configuration#inherit-the-user-config) and declares no `[cache.remote]`. Otherwise, point `KACHE_CONFIG` at the file you write instead (it then replaces the repository's file for this job), or put the remote in the runner's `/etc/kache/config.toml` (`%ProgramData%\kache\config.toml` on Windows), which applies when the `.kache.toml` declares no `[cache.remote]`. See [Config file](/docs/getting-started/configuration#config-file).
 
 `--no-service` keeps the daemon out of a login service. Without it, `init` installs one on macOS, on Windows and on Linux hosts with a systemd user session, and that daemon runs with the service's environment instead of the job's credentials.
 
@@ -176,6 +218,28 @@ Concurrent jobs may share a persistent local store, but each job should have a d
 A job that should read a shared store without writing to it can mount it read-only and set `KACHE_READONLY_STORE` to the directory that holds its `index.db`. Kache checks it after the job's own store and restores hits from it by copy. See [Read-only store](/docs/getting-started/configuration#read-only-store).
 
 On a trusted builder that keeps a disk across jobs, point `KACHE_CACHE_DIR` at that disk and set `KACHE_TRUST_DOMAIN` to one label for the trust domain (for example `github.kunobi-ninja.kache`). Kache stores under `$KACHE_CACHE_DIR/<label>/`. Keep `KACHE_RUNTIME_DIR` on the job's scratch disk so sockets die with the pod. Do not mount that disk or export `KACHE_TRUST_DOMAIN` on public or fork jobs. An unusable label leaves `KACHE_CACHE_DIR` unchanged.
+
+### Keep space free between jobs
+
+If Cargo's build directories survive a job, give them a cleanup schedule too. `cache.local_max_size` limits the store. Build outputs can still hold the same files through hardlinks, so evicting a cache entry may free no disk space.
+
+A daemon that exits with each job can miss the quiet cleanup pass, which runs at most once an hour. Run a long-lived daemon with [target cleanup](/docs/getting-started/configuration#target-directory-cleanup) configured, or schedule `kache clean` between jobs. Run maintenance as the runner user with the same store, trust domain and filesystem paths as the builds. A container that cannot see a workspace can mistake it for a deleted one. Disable `cache.auto_clean_orphaned_targets` in that case and avoid orphan-based cleanup.
+
+For example, on a runner that can see all the workspaces, preview targets idle for a week and check the selection before automating removal.
+
+```bash
+kache clean --stale 7d --dry-run
+kache clean --stale 7d --yes
+```
+
+CI defaults to zero reserved free space. Set a floor in the configuration used by the jobs and any maintenance daemon. For example, to start evicting eligible store entries below 20 GiB free, use
+
+```toml
+[cache]
+auto_recover_min_free_bytes = "20GiB"
+```
+
+The floor alone does not remove build directories. Enable `cache.auto_recover_targets` only if the daemon may remove idle build outputs.
 
 ## Progress and reports
 

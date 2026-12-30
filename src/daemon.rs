@@ -26,6 +26,12 @@ mod execution;
 #[cfg(windows)]
 #[path = "daemon_execution_windows.rs"]
 mod execution;
+#[cfg(any(unix, windows))]
+#[path = "daemon_execution_policy.rs"]
+mod execution_policy;
+#[cfg(any(windows, test))]
+#[path = "daemon_image.rs"]
+mod image;
 #[path = "daemon_control.rs"]
 mod lifecycle_control;
 use serde::{Deserialize, Serialize};
@@ -242,17 +248,27 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 /// Read timeout for a stats round trip. Generous: a busy daemon may be holding
 /// the index lock when the request lands.
 const STATS_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `Stats` waits for the shared store before it reads through a
+/// private connection. Well inside [`STATS_READ_TIMEOUT`].
+const STATS_STORE_WAIT: Duration = Duration::from_millis(500);
 /// Read timeout for the stats refetch after a stale daemon was replaced. The
 /// replacement has just bound its socket and has nothing queued, so a slow
 /// answer here means something is wrong rather than busy.
 const STATS_REFETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const DAEMON_COORD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// How long shutdown waits for a heartbeat beat in progress (its state write
+/// can wait on a saturated disk) before it goes on without it.
+const HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the daemon re-checks its config file for changes. On a change it
 /// schedules a graceful restart so the new config (e.g. `local_max_size`) takes
 /// effect — no manual `kache daemon stop`. Cheap (one small-file read); rare to
 /// fire, so a coarse interval is fine.
 const DAEMON_CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the daemon checks that its socket, control socket, run lock and
+/// cache directory are still the ones it started with. A `stat` per path, so a
+/// short interval.
+const DAEMON_ENDPOINT_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 const DAEMON_COORD_STALE_AFTER: Duration = Duration::from_secs(15);
 const VERSION: &str = crate::VERSION;
 const FILE_HASH_MEMORY_CACHE_CAP: usize = 4096;
@@ -295,6 +311,12 @@ struct DaemonCoordState {
     control_version: Option<u32>,
 }
 
+impl DaemonCoordState {
+    fn belongs_to(&self, pid: u32, build_epoch: u64) -> bool {
+        self.pid == pid && self.build_epoch == build_epoch
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DaemonCoordFile {
     control_version: Option<u32>,
@@ -313,15 +335,33 @@ impl DaemonCoordFile {
         }
     }
 
-    fn write_phase(&self, phase: DaemonPhase) -> Result<()> {
-        let state = DaemonCoordState {
+    fn state(&self, phase: DaemonPhase) -> DaemonCoordState {
+        DaemonCoordState {
             pid: self.pid,
             build_epoch: self.build_epoch,
             phase,
             updated_at_ms: unix_time_ms(),
             control_version: self.control_version,
-        };
-        write_json_atomically(&self.path, &state)
+        }
+    }
+
+    fn write_phase(&self, phase: DaemonPhase) -> Result<()> {
+        write_json_atomically(&self.path, &self.state(phase))
+    }
+
+    fn refresh_ready(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.state(DaemonPhase::Ready))?;
+        // A blocking beat can start after the shutdown wait expires. Check
+        // ownership under the same lock as cleanup and successor publication.
+        kunobi_daemon::RecordSlot::new(&self.path).replace_if(&bytes, |current| {
+            current
+                .and_then(|record| serde_json::from_slice::<DaemonCoordState>(record).ok())
+                .is_some_and(|state| {
+                    state.belongs_to(self.pid, self.build_epoch)
+                        && state.phase == DaemonPhase::Ready
+                })
+        })?;
+        Ok(())
     }
 }
 
@@ -358,14 +398,65 @@ impl DaemonCoordGuard {
 
 impl Drop for DaemonCoordGuard {
     fn drop(&mut self) {
-        if let Ok(bytes) = std::fs::read(&self.path)
-            && serde_json::from_slice::<DaemonCoordState>(&bytes).is_ok_and(|state| {
-                state.pid == std::process::id() && state.build_epoch == build_epoch()
-            })
-        {
-            let _ = kunobi_daemon::RecordSlot::new(&self.path).remove_if_matches(&bytes);
-        }
+        let _ = kunobi_daemon::RecordSlot::new(&self.path).remove_if(|bytes| {
+            serde_json::from_slice::<DaemonCoordState>(bytes)
+                .is_ok_and(|state| state.belongs_to(std::process::id(), build_epoch()))
+        });
     }
+}
+
+/// Create a missing socket parent privately before opening daemon locks. The
+/// transport also verifies the owner and binds the socket with mode 0600.
+pub(crate) fn prepare_daemon_socket_dir(config: &Config, socket: &Path) -> Result<()> {
+    let dir = socket.parent().context("daemon socket has no parent")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if dir.parent() == Some(config.cache_dir.as_path()) {
+            // Readers may traverse the store, but may not replace an IPC
+            // directory or an ancestor. A sticky temp parent protects its
+            // children when they belong to root or this user.
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&config.cache_dir)?;
+            anyhow::ensure!(
+                std::fs::symlink_metadata(&config.cache_dir)?.is_dir(),
+                "daemon IPC needs a real cache directory; set KACHE_RUNTIME_DIR to a private directory"
+            );
+            kache_config::config::unix_ipc::check_store_ancestry(&config.cache_dir, uid)?;
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        let is_store = std::fs::metadata(&config.cache_dir)
+            .is_ok_and(|store| store.dev() == meta.dev() && store.ino() == meta.ino());
+        if is_store {
+            anyhow::ensure!(
+                meta.mode() & 0o7777 == 0o700,
+                "daemon socket shares a cache directory with non-private permissions; set KACHE_RUNTIME_DIR to a private directory"
+            );
+        } else {
+            anyhow::ensure!(
+                meta.mode() & 0o022 == 0,
+                "daemon socket directory {} is writable by other users; set KACHE_RUNTIME_DIR or KACHE_SOCKET_PATH to a private location",
+                dir.display()
+            );
+        }
+        // The library checks the directory owner and rejects symlinks.
+        // It also secures a separate socket parent created with an ordinary mkdir.
+        kunobi_daemon::ensure_private_dir(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 fn daemon_state_path(socket_path: &Path) -> PathBuf {
@@ -378,6 +469,36 @@ fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
     kunobi_daemon::RecordSlot::new(path).replace(&serde_json::to_vec(value)?)?;
     Ok(())
+}
+
+/// The daemon's heartbeat: every `period`, runs `beat` until `stop` is
+/// notified. A beat in progress finishes before a stop takes effect.
+///
+/// `beat` runs on the blocking pool, never on a runtime worker. The state
+/// write fsyncs its temporary file, and on a saturated disk an fsync can wait
+/// seconds for the filesystem's journal. A worker held that long, when it is
+/// the one polling the I/O and timer driver, holds up every task of the
+/// daemon (accepts, replies, timers) until the fsync returns.
+async fn run_heartbeat(
+    period: Duration,
+    stop: Arc<Notify>,
+    beat: impl Fn() -> Result<()> + Clone + Send + 'static,
+) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.notified() => return,
+            _ = interval.tick() => {}
+        }
+        match tokio::task::spawn_blocking(beat.clone()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("daemon coordinator heartbeat failed: {e}"),
+            Err(e) => tracing::warn!("daemon coordinator heartbeat beat failed: {e}"),
+        }
+    }
 }
 
 fn read_daemon_state(socket_path: &Path) -> Option<DaemonCoordState> {
@@ -642,6 +763,14 @@ where
 /// Persist an upload intent before acknowledging/sending it. The file name is
 /// the already-validated content key, and the entry directory is re-derived
 /// from daemon/client config rather than trusting serialized path text.
+///
+/// Takes no `gc.lock`: a sweep holds that for as long as it ranks and
+/// evicts, and what waits here may hold up compiles (the daemon's publish
+/// worker holds the key locks of what it stored). The intent goes first and
+/// the entry is looked at once more behind it, as a sweep looks for the
+/// intent right before it removes an entry. The one order left over is an
+/// entry removed just after that second look, and it costs an upload that
+/// finds nothing to send and gives up, as any failed upload does.
 fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     let normalized = normalize_upload_job(config, job)?;
     let dir = config.upload_spool_dir();
@@ -659,18 +788,6 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     }
 
     let store = Store::open(config).context("opening store for upload intent publication")?;
-    let _gc_lock = store
-        .acquire_gc_lock()
-        .context("locking GC for upload intent publication")?;
-    // Another publisher may have won while this process waited for GC.
-    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
-        existing.client_epoch = normalized.client_epoch;
-        existing.client_version = normalized.client_version.clone();
-        return Ok(existing);
-    }
-    // This check and the first durable publication are one critical section
-    // with every production GC sweep. A GC that won first may have removed the
-    // entry; never leave behind an unreplayable intent in that case.
     if !store.contains(&normalized.key) {
         anyhow::bail!("local cache entry missing before upload intent publication");
     }
@@ -688,6 +805,12 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     }
     let path = upload_spool_path(config, &normalized.key);
     if publish_upload_job_create_only(&path, &bytes)? {
+        // A sweep that removed the entry before this intent was there to see
+        // leaves an intent with nothing to replay: take it back.
+        if !store.contains(&normalized.key) {
+            let _ = unlink_upload_job(config, &normalized.key);
+            anyhow::bail!("local cache entry removed during upload intent publication");
+        }
         Ok(normalized)
     } else {
         let mut existing = existing_upload_job(config, &normalized.key)?
@@ -980,10 +1103,14 @@ impl PackPrefetchContext {
 
     fn from_intent(intent: &kache_core::BuildIntent) -> Option<Self> {
         let namespace = intent.namespace.as_deref()?;
-        let manifest_key = crate::identity::manifest_lookup_keys(intent.identity_key.as_deref())
-            .into_iter()
-            .next()
-            .unwrap_or_else(crate::identity::host_target_triple);
+        let manifest_key = crate::identity::manifest_lookup_keys_for(
+            intent.manifest_key.as_deref(),
+            intent.identity_key.as_deref(),
+            &[],
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(crate::identity::host_target_triple);
         Self::from_deps(manifest_key, namespace, &intent.cargo_lock_deps).ok()
     }
 }
@@ -1822,6 +1949,8 @@ pub(crate) struct Daemon {
     publish_queue: crate::daemon_publish::PublishQueue,
     /// macOS executables whose `.dSYM` is built before they are stored.
     debug_bundle_queue: crate::debug_bundle_handoff::DebugBundleQueue,
+    /// Uploads of what the publish worker stored, waiting for their intents.
+    upload_intake: Arc<crate::upload_intake::UploadIntake>,
     /// Keys with an in-flight download, each mapped to the per-key [`Notify`]
     /// that wakes waiters when the leader's [`DownloadingGuard`] drops.
     /// Claiming is an atomic insert-if-absent (see [`claim_download`]).
@@ -1949,7 +2078,7 @@ fn warn_window_open(last: &mut Option<Instant>, now: Instant, every: Duration) -
 /// on a shared runner a pull request job can leave one behind.
 fn readonly_upload_skip_message() -> String {
     let reason = crate::policy::forced_remote_readonly().map_or_else(
-        || "KACHE_REMOTE_READONLY or cache.remote_readonly".to_string(),
+        || "KACHE_REMOTE_READONLY, cache.remote_readonly or cache.remote.anonymous".to_string(),
         |forced| forced.reason,
     );
     format!(
@@ -1966,6 +2095,7 @@ struct FileHashCacheKey {
     mtime_ns: i64,
     ctime_ns: i64,
     inode: i64,
+    refs_id: Option<[u8; 24]>,
 }
 
 const HASH_WARMUP_REQUEST_LIMIT: usize = 64;
@@ -1980,6 +2110,7 @@ impl From<&HashFileRequest> for FileHashCacheKey {
             mtime_ns: file.mtime_ns,
             ctime_ns: file.ctime_ns,
             inode: file.inode,
+            refs_id: file.refs_id,
         }
     }
 }
@@ -1992,6 +2123,7 @@ impl FileHashCacheKey {
             mtime_ns: self.mtime_ns,
             ctime_ns: self.ctime_ns,
             inode: self.inode,
+            refs_id: self.refs_id,
         }
     }
 
@@ -2002,6 +2134,7 @@ impl FileHashCacheKey {
             mtime_ns: self.mtime_ns,
             ctime_ns: self.ctime_ns,
             inode: self.inode,
+            refs_id: self.refs_id,
             cache_hit: hash.is_some(),
             hash,
             bytes_hashed: 0,
@@ -2021,7 +2154,7 @@ fn hash_warmup_keys(files: &[HashFileRequest]) -> Result<Vec<FileHashCacheKey>> 
             anyhow::ensure!(
                 Path::new(&file.path).is_absolute()
                     && file.size > 0
-                    && file.inode != 0
+                    && (file.inode != 0 || file.refs_id.is_some())
                     && file.mtime_ns >= 0
                     && file.ctime_ns > 0,
                 "file hash warmup requires a strong absolute fingerprint"
@@ -2228,7 +2361,9 @@ fn prepare_hash_warmup_with(
 ) -> Result<Option<String>> {
     let path = Path::new(&key.path);
     let before = observe(path)?;
-    if before.fingerprint != key.fingerprint() || before.fingerprint.inode == 0 || !before.settled()
+    if before.fingerprint != key.fingerprint()
+        || (before.fingerprint.inode == 0 && before.fingerprint.refs_id.is_none())
+        || !before.settled()
     {
         return Ok(None);
     }
@@ -2337,6 +2472,55 @@ impl GcRunReport {
     }
 }
 
+/// How long a periodic sweep that found a store's `gc.lock` held waits
+/// before it asks again. Size-pressure sweeps take the same lock.
+const PERIODIC_GC_RETRY: Duration = Duration::from_secs(600);
+
+/// How many times a periodic sweep asks again for the stores it found held,
+/// [`PERIODIC_GC_RETRY`] apart: an hour, well inside the six-hour interval.
+const PERIODIC_GC_RETRIES: u32 = 6;
+/// How often the daemon reads its resident memory to see whether a heap
+/// trim is due (`HeapTrimGate`): one small `/proc` read.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const HEAP_TRIM_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// One periodic sweep: `sweep(None)` sweeps every store and returns those
+/// another GC held; while any are left, `pause(retry)`, then
+/// `sweep(Some(left))` sweeps just those, at most `retries` more times.
+/// Returns how many sweeps it started.
+async fn run_periodic_gc<S, SF, P, PF>(
+    mut sweep: S,
+    mut pause: P,
+    retry: Duration,
+    retries: u32,
+) -> u32
+where
+    S: FnMut(Option<Vec<PathBuf>>) -> SF,
+    SF: std::future::Future<Output = Vec<PathBuf>>,
+    P: FnMut(Duration) -> PF,
+    PF: std::future::Future<Output = ()>,
+{
+    let mut started = 1;
+    let mut held = sweep(None).await;
+    while !held.is_empty() {
+        if started > retries {
+            tracing::info!(
+                stores = held.len(),
+                "periodic GC: gc.lock still held after {retries} more tries; the next sweep is on the timer"
+            );
+            break;
+        }
+        tracing::info!(
+            stores = held.len(),
+            "periodic GC: gc.lock held; trying again in {retry:?} ({started}/{retries})"
+        );
+        pause(retry).await;
+        held = sweep(Some(held)).await;
+        started += 1;
+    }
+    started
+}
+
 fn identity_publish_context(
     identity_key: Option<&str>,
     session_id: &str,
@@ -2385,6 +2569,9 @@ impl Daemon {
             pending_uploads: Arc::new(RwLock::new(HashSet::new())),
             publish_queue: crate::daemon_publish::PublishQueue::new(),
             debug_bundle_queue: crate::debug_bundle_handoff::DebugBundleQueue::new(),
+            upload_intake: crate::upload_intake::UploadIntake::new(
+                crate::upload_intake::UPLOAD_INTAKE_CAPACITY,
+            ),
             downloading: Arc::new(RwLock::new(HashMap::new())),
             warming_tx,
             prefetched_keys: Arc::new(RwLock::new(HashSet::new())),
@@ -2432,6 +2619,37 @@ impl Daemon {
         self.store
             .get()
             .ok_or_else(|| anyhow::anyhow!("daemon store failed to initialize"))
+    }
+
+    /// Run `f` on the shared store, or on a private connection to the same
+    /// index once another holder has kept the shared one for `wait` (a GC
+    /// sweep, an import on a slow disk, a wedged worker). Status readers use
+    /// this so a stuck holder can never make `kache stats` hang with it; the
+    /// index is WAL-mode, so a second reader sees every committed row.
+    pub(crate) fn with_store_or_private<T>(
+        &self,
+        wait: Duration,
+        f: impl FnOnce(&Store) -> Result<T>,
+    ) -> Result<T> {
+        let shared = self.store_lock()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match shared.try_lock() {
+                Ok(guard) => return f(&guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    anyhow::bail!("daemon store mutex poisoned")
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        }
+        tracing::debug!("shared store busy for {wait:?}; reading through a private connection");
+        f(&Store::open_live_read_only(&self.config)?)
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -3036,6 +3254,10 @@ impl Daemon {
         &self.config
     }
 
+    pub(crate) fn upload_intake(&self) -> &Arc<crate::upload_intake::UploadIntake> {
+        &self.upload_intake
+    }
+
     pub(crate) fn publish_queue(&self) -> &crate::daemon_publish::PublishQueue {
         &self.publish_queue
     }
@@ -3175,7 +3397,7 @@ impl Daemon {
 
     /// Handle a stats request — reads store and event log.
     pub fn handle_stats(&self, req: &StatsRequest) -> Response {
-        let inventory = match self.with_store(|store| {
+        let inventory = match self.with_store_or_private(STATS_STORE_WAIT, |store| {
             crate::store_view::read_with_main(
                 &self.config,
                 store,
@@ -3187,7 +3409,7 @@ impl Daemon {
             Err(error) => return Response::err(format!("store open failed: {error}")),
         };
 
-        let since = stats_window(req).cutoff(chrono::Utc::now());
+        let since = stats_window(req).cutoff(jiff::Timestamp::now());
         let es =
             events::event_stats_since(&self.config.event_log_path(), since).unwrap_or_default();
         let recent_summaries = if req.include_summaries {
@@ -3423,10 +3645,15 @@ impl Daemon {
                 mtime_ns: file.mtime_ns,
                 ctime_ns: file.ctime_ns,
                 inode: file.inode,
+                refs_id: file.refs_id,
             };
 
             if let Ok(cache) = self.file_hash_cache.lock()
-                && crate::cache_key::file_hash_memo_eligible(file.inode, cfg!(windows))
+                && crate::cache_key::file_stamp_memo_eligible(
+                    file.inode,
+                    file.refs_id,
+                    cfg!(windows),
+                )
                 && let Some(hash) = cache.get(&key).cloned()
             {
                 results.push(HashFileResult {
@@ -3435,6 +3662,7 @@ impl Daemon {
                     mtime_ns: file.mtime_ns,
                     ctime_ns: file.ctime_ns,
                     inode: file.inode,
+                    refs_id: file.refs_id,
                     hash: Some(hash),
                     cache_hit: true,
                     bytes_hashed: 0,
@@ -3451,7 +3679,8 @@ impl Daemon {
                     if fingerprint.size == file.size
                         && fingerprint.mtime_ns == file.mtime_ns
                         && fingerprint.ctime_ns == file.ctime_ns
-                        && fingerprint.inode == file.inode => {}
+                        && fingerprint.inode == file.inode
+                        && fingerprint.refs_id == file.refs_id => {}
                 Ok(_) => {
                     results.push(HashFileResult {
                         path: file.path.clone(),
@@ -3459,6 +3688,7 @@ impl Daemon {
                         mtime_ns: file.mtime_ns,
                         ctime_ns: file.ctime_ns,
                         inode: file.inode,
+                        refs_id: file.refs_id,
                         hash: None,
                         cache_hit: false,
                         bytes_hashed: 0,
@@ -3473,6 +3703,7 @@ impl Daemon {
                         mtime_ns: file.mtime_ns,
                         ctime_ns: file.ctime_ns,
                         inode: file.inode,
+                        refs_id: file.refs_id,
                         hash: None,
                         cache_hit: false,
                         bytes_hashed: 0,
@@ -3485,17 +3716,19 @@ impl Daemon {
             // A stamp that had changed within the settle window when it was
             // observed can be kept by a second write in the same tick, so
             // its hash goes back to this caller and is remembered nowhere.
-            let settled = crate::cache_key::file_hash_memo_eligible(file.inode, cfg!(windows))
-                && crate::cache_key::stamp_is_settled(
-                    &crate::cache_key::FileFingerprint {
-                        path: file.path.clone(),
-                        size: file.size,
-                        mtime_ns: file.mtime_ns,
-                        ctime_ns: file.ctime_ns,
-                        inode: file.inode,
-                    },
-                    observed_ns,
-                );
+            let settled =
+                crate::cache_key::file_stamp_memo_eligible(file.inode, file.refs_id, cfg!(windows))
+                    && crate::cache_key::stamp_is_settled(
+                        &crate::cache_key::FileFingerprint {
+                            path: file.path.clone(),
+                            size: file.size,
+                            mtime_ns: file.mtime_ns,
+                            ctime_ns: file.ctime_ns,
+                            inode: file.inode,
+                            refs_id: file.refs_id,
+                        },
+                        observed_ns,
+                    );
 
             // #281: hold the store mutex only for the cheap cache lookup and
             // record; run the blake3 read of the whole file OUTSIDE the lock so
@@ -3540,6 +3773,7 @@ impl Daemon {
                         mtime_ns: file.mtime_ns,
                         ctime_ns: file.ctime_ns,
                         inode: file.inode,
+                        refs_id: file.refs_id,
                         hash: Some(hash),
                         cache_hit,
                         bytes_hashed,
@@ -3552,6 +3786,7 @@ impl Daemon {
                     mtime_ns: file.mtime_ns,
                     ctime_ns: file.ctime_ns,
                     inode: file.inode,
+                    refs_id: file.refs_id,
                     hash: None,
                     cache_hit: false,
                     bytes_hashed: 0,
@@ -3623,10 +3858,9 @@ impl Daemon {
         if self.config.remote.is_none() {
             return Response::err("no remote configured");
         }
-        // Intent publication blocks on the cross-process GC lock (a
-        // concurrent sweep can hold it for seconds) plus store open and
-        // `std::fs` work — park it on the blocking pool like the other
-        // store-touching handlers (#281) instead of an async worker.
+        // Intent publication opens the store and flushes files — park it on
+        // the blocking pool like the other store-touching handlers (#281)
+        // instead of an async worker.
         let normalized_job = match persist_upload_job_async(&self.config, job).await {
             Ok(job) => job,
             Err(error) => {
@@ -4712,39 +4946,49 @@ impl Daemon {
         }
     }
 
-    /// Try the manifest-level immutable pack catalog, returning candidate keys
-    /// successfully imported. Every other candidate remains eligible for the
-    /// existing v3 coordinator below.
-    async fn try_packed_prefetch(
-        self: &Arc<Self>,
+    async fn discover_packed_catalog(
+        &self,
         context: &PackPrefetchContext,
         v3: &Arc<crate::cache_remote::V3Remote>,
-        remote: &crate::config::RemoteConfig,
-        candidates: &[(String, String, PathBuf)],
-        bytes_at_plan_start: u64,
-        attribution: &PackedAttribution<'_>,
-    ) -> HashSet<String> {
-        let wanted = candidates
-            .iter()
-            .map(|(key, _, _)| key.clone())
-            .collect::<HashSet<_>>();
-        let mut imported = HashSet::new();
-        // Finding the latest catalog is a LIST, which needs s3:ListBucket.
-        // Without it the entries come one by one, as they would with no catalog.
-        if !self.config.remote_key_listing || self.listing_refused.load(Ordering::Relaxed) {
-            return imported;
-        }
-        let catalog_prefix =
-            match crate::remote_pack::catalog_prefix(&remote.prefix, &context.selector) {
-                Ok(prefix) => prefix,
-                Err(error) => {
-                    tracing::warn!("packed-prefetch selector rejected: {error:#}");
-                    return imported;
-                }
+        prefix: &str,
+        origin: &PrefetchOrigin,
+    ) -> Result<Option<crate::remote_pack::CatalogObjectRef>> {
+        if self.config.prefetch_catalog_head {
+            let key = crate::remote_pack::catalog_head_key(prefix, &context.selector)?;
+            let mut receipt = PrefetchReceipt::new(
+                self.prefetch_receipts.clone(),
+                origin.clone(),
+                &key,
+                "pack_catalog_head",
+                PrefetchOperation::Get,
+            );
+            let Some(object) = self
+                .packed_prefetch_get(
+                    v3,
+                    &key,
+                    crate::remote_pack::MAX_CATALOG_HEAD_BYTES,
+                    "packed-prefetch catalog pointer GET",
+                    &mut receipt,
+                )
+                .await
+                .ok()
+                .flatten()
+            else {
+                return Ok(None);
             };
+            let reference =
+                crate::remote_pack::decode_catalog_head(prefix, &context.selector, &object.body);
+            receipt.finish(if reference.is_ok() {
+                "completed"
+            } else {
+                "validation_error"
+            });
+            return reference.map(Some);
+        }
+        let catalog_prefix = crate::remote_pack::catalog_prefix(prefix, &context.selector)?;
         let mut list_receipt = PrefetchReceipt::new(
             self.prefetch_receipts.clone(),
-            attribution.origin.clone(),
+            origin.clone(),
             &catalog_prefix,
             "pack_catalog",
             PrefetchOperation::List,
@@ -4757,18 +5001,38 @@ impl Daemon {
             Err(error) => {
                 list_receipt.finish("error");
                 tracing::debug!("packed-prefetch catalog discovery failed: {error:#}");
-                self.prefetch_stats
-                    .pack_fallback_entries
-                    .fetch_add(wanted.len() as u64, Ordering::Relaxed);
-                return imported;
+                return Ok(None);
             }
         };
         drop(list_receipt);
-        let catalog_ref = match crate::remote_pack::latest_catalog_object(
-            &remote.prefix,
-            &context.selector,
-            &objects,
-        ) {
+        crate::remote_pack::latest_catalog_object(prefix, &context.selector, &objects)
+    }
+
+    /// Try the manifest-level immutable pack catalog, returning candidate keys
+    /// successfully imported. Other candidates can still be fetched individually.
+    async fn try_packed_prefetch(
+        self: &Arc<Self>,
+        context: &PackPrefetchContext,
+        v3: &Arc<crate::cache_remote::V3Remote>,
+        remote: &crate::config::RemoteConfig,
+        candidates: &[(String, String, PathBuf)],
+        bytes_at_plan_start: u64,
+        attribution: &PackedAttribution<'_>,
+    ) -> HashSet<String> {
+        let mut imported = HashSet::new();
+        if !self.config.prefetch_catalog_head
+            && (!self.config.remote_key_listing || self.listing_refused.load(Ordering::Relaxed))
+        {
+            return imported;
+        }
+        let wanted = candidates
+            .iter()
+            .map(|(key, _, _)| key.clone())
+            .collect::<HashSet<_>>();
+        let catalog_ref = match self
+            .discover_packed_catalog(context, v3, &remote.prefix, attribution.origin)
+            .await
+        {
             Ok(Some(catalog)) => catalog,
             Ok(None) => {
                 self.prefetch_stats
@@ -6080,7 +6344,7 @@ impl Daemon {
         let used_bytes = plan.used_bytes();
         let downloaded_bytes: u64 = plan.downloaded.values().sum();
         let event = crate::events::BuildSummaryEvent {
-            ts: chrono::Utc::now(),
+            ts: jiff::Timestamp::now(),
             schema: 2,
             incomplete,
             session_id: plan.session_id.clone(),
@@ -6586,6 +6850,43 @@ impl Daemon {
         Ok(report)
     }
 
+    /// Sweep each store independently. Only lock contention schedules a retry.
+    fn periodic_gc(&self, pending: Option<Vec<PathBuf>>) -> Vec<PathBuf> {
+        let stores = pending.unwrap_or_else(|| {
+            let mut seen = HashSet::new();
+            std::iter::once(&self.config.cache_dir)
+                .chain(self.config.volume_stores.iter().map(|shard| &shard.store))
+                .filter(|path| seen.insert(*path))
+                .cloned()
+                .collect()
+        });
+        let policy = GcPolicy::Automatic {
+            max_age_hours: self.config.gc_max_age_hours,
+        };
+        let mut held = Vec::new();
+        for path in stores {
+            // A volume can disappear or change between attempts. Check before
+            // opening its store and compute its budget on the mounted filesystem.
+            let config = if path == self.config.cache_dir {
+                self.config.clone()
+            } else if crate::volume_gc::shard_has_index(&path) {
+                self.config
+                    .for_store_dir(&path, crate::volume_gc::filesystem_bytes)
+            } else {
+                tracing::info!(store = %path.display(), "periodic GC: skipping volume shard with no index");
+                continue;
+            };
+            match self.run_gc_store(&config, policy, GcDriver::Periodic) {
+                Ok(report) if report.total.skipped => held.push(path),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(store = %path.display(), "periodic GC failed: {error:#}")
+                }
+            }
+        }
+        held
+    }
+
     /// Core GC logic for the store of `config` with an explicit policy and
     /// per-policy result accounting. Holds that store's `gc.lock`.
     fn run_gc_store(
@@ -6641,13 +6942,6 @@ impl Daemon {
                     Ok((memos, inputs)) => tracing::debug!(memos, inputs, "gc: pruned C/C++ memos"),
                     Err(error) => tracing::warn!("gc: C/C++ memo pruning failed: {error}"),
                 }
-                let markers = crate::wrapper::prune_session_markers(
-                    &self.config,
-                    crate::wrapper::SESSION_MARKER_RETENTION,
-                    std::time::SystemTime::now(),
-                );
-                tracing::debug!(markers, "gc: pruned build-session markers");
-
                 // Bound the post-eviction demand log, and report what it says
                 // so far: a high demand rate means eviction is discarding
                 // entries the build still wants (#594).
@@ -6731,11 +7025,12 @@ impl Daemon {
                 }
 
                 let incremental_cleaned = if self.config.clean_incremental {
-                    store.clean_registered_incremental_dirs().unwrap_or(0)
+                    store
+                        .clean_registered_incremental_dirs(crate::unit_prune::hold_incremental)
+                        .unwrap_or(0)
                 } else {
                     0
                 };
-                crate::build_script::sweep_hermetic_out_dirs_for_gc(&self.config.cache_dir);
 
                 // Reclaim orphaned blob files (crash mid-put, or a meta-less
                 // remove_entry that couldn't decrement refcounts). The grace
@@ -6747,18 +7042,9 @@ impl Daemon {
                 // Same grace for put-phase staging snapshots abandoned by a
                 // crash between staging and publish (review finding #3).
                 let staging_stats = store.sweep_stale_staging(crate::store::STAGING_SWEEP_GRACE);
-                // Handoff request directories the staging sweep does not
-                // enter: a daemon that died with publications queued.
-                let handoffs = crate::daemon_publish::sweep_orphaned_handoffs(
-                    &self.config,
-                    crate::store::STAGING_SWEEP_GRACE,
-                );
-                if handoffs.removed > 0 {
-                    tracing::info!(
-                        "swept {} abandoned cc handoffs ({})",
-                        handoffs.removed,
-                        crate::report::format_bytes(handoffs.bytes_reclaimed)
-                    );
+                let trash_removed = store.sweep_evicted_trash();
+                if trash_removed > 0 {
+                    tracing::info!("removed {trash_removed} items left in the eviction trash");
                 }
                 if staging_stats.removed > 0 {
                     tracing::info!(
@@ -6785,10 +7071,6 @@ impl Daemon {
                 ))
             })()?;
 
-        // Clean up stale tool-version cache files (rustc-ver-*.txt, linker-ver-*.txt).
-        // Each toolchain update leaves behind orphaned files keyed by the old binary mtime.
-        Self::clean_tool_version_caches(&self.config.cache_dir);
-
         // Key lock files and input predictions grow with every distinct key
         // and eviction removes neither (#1126). Still under gc.lock.
         let mut housekeeping = gc_store.sweep_housekeeping();
@@ -6798,8 +7080,9 @@ impl Daemon {
             housekeeping.flights_removed = flights.removed;
             housekeeping.flights_remaining = flights.remaining;
         }
-        let prestage_pruned =
-            crate::prestage::prune(&self.config.cache_dir, std::time::SystemTime::now());
+        if config.cache_dir == self.config.cache_dir {
+            self.sweep_daemon_housekeeping();
+        }
         tracing::info!(
             key_locks_removed = housekeeping.key_locks_removed,
             key_locks_remaining = housekeeping.key_locks_remaining,
@@ -6807,7 +7090,6 @@ impl Daemon {
             flights_remaining = housekeeping.flights_remaining,
             predictions_pruned = housekeeping.predictions_pruned,
             file_hashes_pruned = housekeeping.file_hashes_pruned,
-            prestage_pruned,
             "gc: housekeeping"
         );
 
@@ -6893,25 +7175,78 @@ impl Daemon {
         })
     }
 
-    /// Remove tool-version cache files older than 7 days.
-    fn clean_tool_version_caches(cache_dir: &Path) {
-        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+    /// These files belong to the daemon's main cache or runtime. Only the
+    /// sweep holding the main gc.lock may remove them.
+    fn sweep_daemon_housekeeping(&self) {
+        let now = std::time::SystemTime::now();
+        let markers = crate::wrapper::prune_session_markers(
+            &self.config,
+            crate::wrapper::SESSION_MARKER_RETENTION,
+            now,
+        );
+        crate::build_script::sweep_hermetic_out_dirs_for_gc(&self.config.cache_dir);
+        let handoffs = crate::daemon_publish::sweep_orphaned_handoffs(
+            &self.config,
+            crate::store::STAGING_SWEEP_GRACE,
+        );
+        Self::clean_tool_version_caches(&self.config.cache_dir, now);
+        let prestage_pruned = crate::prestage::prune(&self.config.cache_dir, now);
+        tracing::info!(
+            markers,
+            prestage_pruned,
+            handoffs_removed = handoffs.removed,
+            handoff_bytes_reclaimed = handoffs.bytes_reclaimed,
+            "gc: pruned daemon files"
+        );
+    }
 
-        let Ok(entries) = std::fs::read_dir(cache_dir) else {
-            return;
-        };
-
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if (name.starts_with("rustc-ver-") || name.starts_with("linker-ver-"))
-                && name.ends_with(".txt")
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && modified < cutoff
-            {
-                let _ = std::fs::remove_file(entry.path());
+    fn clean_tool_version_caches(cache_dir: &Path, now: std::time::SystemTime) {
+        let probes = cache_dir.join("probes");
+        for (dir, legacy) in [(cache_dir, true), (probes.as_path(), false)] {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(retention) = Self::probe_retention(name, legacy)
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && let Ok(modified) = meta.modified()
+                    && now
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= retention)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
+        }
+    }
+
+    fn probe_retention(name: &str, legacy: bool) -> Option<Duration> {
+        const WEEK: Duration = Duration::from_secs(604_800);
+        const MONTH: Duration = Duration::from_secs(2_592_000);
+
+        if let Some(stem) = name.strip_suffix(".json") {
+            let key = stem.strip_prefix("version-").unwrap_or(stem);
+            return (!legacy && kache_format::is_blob_hash(key)).then_some(MONTH);
+        }
+        let (kind, hash) = name.strip_suffix(".txt")?.rsplit_once('-')?;
+        let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if kind == "tree" && !legacy && hex(hash, 24) {
+            return Some(MONTH);
+        }
+        if !hex(hash, 16) {
+            return None;
+        }
+        match kind {
+            "rustc-ver" | "linker-ver" => Some(WEEK),
+            "rustc-sysroot" => Some(MONTH),
+            "msvc-banner" | "clippy-ver" if !legacy => Some(MONTH),
+            _ => match kind.rsplit_once('-')? {
+                ("linker-ver", key) if kache_format::is_blob_hash(key) => Some(WEEK),
+                ("rustc-cwd", key) if !legacy && kache_format::is_blob_hash(key) => Some(MONTH),
+                _ => None,
+            },
         }
     }
 }
@@ -6922,6 +7257,7 @@ impl Daemon {
 pub fn run_server(
     config: &Config,
     provenance: &crate::config::ConfigFileProvenance,
+    invocation: &crate::invocation::InvocationEnv,
     readiness: Option<kunobi_daemon::readiness::channel::Notifier>,
 ) -> Result<()> {
     // Acquire an exclusive file lock to guarantee only one daemon process runs
@@ -6931,9 +7267,9 @@ pub fn run_server(
     //
     // The lock is held for the daemon's entire lifetime and is automatically
     // released when this function returns or the process exits/crashes.
-    let socket_path = config.socket_path();
+    let socket_path = config.available_socket_path()?;
     let lock_path = socket_path.with_extension("run.lock");
-    std::fs::create_dir_all(socket_path.parent().unwrap())?;
+    prepare_daemon_socket_dir(config, &socket_path)?;
 
     let Some(_lock) =
         kunobi_daemon::ProcessLock::try_acquire(&lock_path).context("acquiring daemon run lock")?
@@ -6941,6 +7277,12 @@ pub fn run_server(
         tracing::info!("another daemon holds the run lock, exiting");
         return Ok(());
     };
+    // Before the runtime starts its threads, each of which would otherwise
+    // take an arena of its own.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(arenas) = crate::platform::limit_malloc_arenas() {
+        tracing::debug!(arenas, "capped glibc's malloc arenas");
+    }
     #[cfg(unix)]
     match crate::platform::raise_open_file_limit() {
         Ok(Some((before, after))) => {
@@ -6948,6 +7290,12 @@ pub fn run_server(
         }
         Ok(None) => {}
         Err(error) => tracing::warn!("could not raise the open-file limit: {error}"),
+    }
+    #[cfg(windows)]
+    if let Err(error) = crate::platform::disable_execution_speed_throttling() {
+        tracing::warn!(
+            "could not disable Windows execution-speed throttling for the daemon: {error}"
+        );
     }
     let coord = DaemonCoordFile::for_socket(&socket_path);
     coord
@@ -6973,11 +7321,14 @@ pub fn run_server(
         .enable_all()
         .build()?;
 
+    // Here and not in `server_main`, which tests run inside a shared process.
+    crate::memo_writer::enable();
     run_daemon_runtime(
         rt,
         server_main(
             config,
             provenance,
+            crate::config::config_file_watcher_for(provenance, invocation),
             coord,
             readiness,
             manifest_path,
@@ -7125,6 +7476,18 @@ fn publish_drain_warning(unpublished: usize) -> Option<String> {
     })
 }
 
+/// How long shutdown waits for the uploads still in memory to become intents
+/// on disk.
+const UPLOAD_INTAKE_DRAIN: Duration = Duration::from_secs(5);
+
+/// The shutdown warning for `unqueued` uploads whose intents were never
+/// written, or `None` when every one was.
+fn upload_intake_drain_warning(unqueued: usize) -> Option<String> {
+    (unqueued > 0).then(|| {
+        format!("{unqueued} uploads were not queued before shutdown; their entries stay local")
+    })
+}
+
 /// Drain accepted publications until the worker finishes or stops making
 /// progress, and debug bundle jobs within their budget (see
 /// [`crate::debug_bundle_handoff::drain_jobs`]), then close the upload queue.
@@ -7161,6 +7524,12 @@ pub(crate) async fn drain_publications_then_close_uploads(
     if let Some(warning) = crate::debug_bundle_handoff::drain_warning(bundles_drained) {
         tracing::warn!("{warning}");
     }
+    // What the worker stored is queued in memory until its intent is
+    // written; write the rest before uploads close.
+    let unqueued = daemon.upload_intake().drain(UPLOAD_INTAKE_DRAIN).await;
+    if let Some(warning) = upload_intake_drain_warning(unqueued) {
+        tracing::warn!("{warning}");
+    }
     // Graceful shutdown: drop the daemon's sender to close the unbounded buffer.
     // The caller then gives the entire enqueue + worker drain one shared 30s
     // budget. The enqueue task itself can block on a full worker channel during
@@ -7183,17 +7552,159 @@ fn start_debug_bundle_workers(daemon: &Arc<Daemon>) -> Result<tokio::sync::onesh
         .context("starting the debug bundle workers")
 }
 
+/// Close admission once the config file has changed and no request is running,
+/// so the daemon exits and its next start loads the new config. Returns as soon
+/// as admission closes for another reason. `changed` is called once per
+/// `interval`, starting one interval in, until it first returns true. Kept out
+/// of `server_main` so tests can drive it.
+async fn reload_when_config_changes(
+    lifecycle: Arc<Lifecycle>,
+    interval: Duration,
+    mut changed: impl FnMut() -> bool,
+) -> bool {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks.tick().await;
+    let mut change_seen = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = lifecycle.draining() => return false,
+            _ = ticks.tick() => {}
+        }
+        if !change_seen {
+            if !changed() {
+                continue;
+            }
+            change_seen = true;
+            tracing::info!(
+                active = lifecycle.snapshot().active,
+                "config file changed on disk, restarting to reload it once running requests finish"
+            );
+        }
+        // A drain aborts handlers that outlive the drain timeout, and that
+        // fails a compile the daemon has already accepted (#1987), so wait
+        // until no request is running. `Lifecycle` cannot check and close
+        // admission in one step, so a request can still be admitted between
+        // the check and `start_drain`, and it is handled as any drain handles
+        // it. A short request finishes within the drain timeout. On Unix a
+        // compile admitted then is normally sent back to compile locally
+        // before `Prepared`; on Windows the daemon sends `Prepared` before it
+        // looks at the drain, so that compile can fail.
+        if lifecycle.snapshot().active == 0 {
+            let started = lifecycle.start_drain();
+            if started {
+                tracing::info!("no request running, restarting to reload the changed config");
+            }
+            return started;
+        }
+    }
+}
+
+/// The files that make this daemon reachable, as found when it started: its
+/// socket, its control socket and its run lock. Deleting one leaves a daemon
+/// that holds the lock and listens, but that no client can find; under a
+/// service manager nothing replaces it, because the job is still running
+/// (kunobi-ninja/kache#2188).
+///
+/// The cache directory is watched with them. With a runtime directory of its
+/// own, a daemon that loses it stays reachable but keeps an index open that no
+/// build uses any more.
+///
+/// A path is compared by device and inode, so a file put back at the same
+/// path also counts as lost. An existence check would miss a deleted cache
+/// directory, which the daemon's own background writes can create again before
+/// the next check. The index the daemon holds open keeps the old directory's
+/// inode number from being reused. Links are followed, because the cache
+/// directory may be one. Paths missing at startup are not watched, and on
+/// Windows (named pipes, and a lock file that cannot be deleted while it is
+/// open) nothing is.
+struct EndpointFiles(Vec<(PathBuf, (u64, u64))>);
+
+impl EndpointFiles {
+    fn capture(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self(
+            paths
+                .into_iter()
+                .filter_map(|path| endpoint_file_identity(&path).ok().map(|id| (path, id)))
+                .collect(),
+        )
+    }
+
+    /// The first watched path that no longer names the file captured there.
+    fn lost(&self) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(path, id)| match endpoint_file_identity(path) {
+                Ok(current) => current != *id,
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            })
+            .map(|(path, _)| path.as_path())
+    }
+}
+
+fn endpoint_file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Close admission once `lost` reports a deleted or replaced watched path
+/// and no request is running. Returns true when it closed admission, false
+/// when admission closed for another reason first. `lost` is called once per
+/// `interval`, starting one interval in, until it first returns true.
+///
+/// The daemon then exits with an error, so launchd's `KeepAlive` or
+/// systemd's `Restart=on-failure` starts a daemon that recreates the paths,
+/// and an unmanaged daemon is started again by the next build.
+async fn drain_when_endpoint_lost(
+    lifecycle: Arc<Lifecycle>,
+    interval: Duration,
+    mut lost: impl FnMut() -> bool,
+) -> bool {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks.tick().await;
+    let mut loss_seen = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = lifecycle.draining() => return false,
+            _ = ticks.tick() => {}
+        }
+        if !loss_seen {
+            if !lost() {
+                continue;
+            }
+            loss_seen = true;
+        }
+        // Accepted requests still finish: see `reload_when_config_changes`.
+        if lifecycle.snapshot().active == 0 {
+            return lifecycle.start_drain();
+        }
+    }
+}
+
 async fn server_main(
     config: &Config,
     provenance: &crate::config::ConfigFileProvenance,
+    config_changed: impl Fn() -> bool + Send + 'static,
     mut coord: DaemonCoordFile,
     readiness: Option<kunobi_daemon::readiness::channel::Notifier>,
     manifest_path: PathBuf,
     capacity: DaemonCapacity,
 ) -> Result<()> {
     let socket_path = config.socket_path();
-    std::fs::create_dir_all(socket_path.parent().unwrap())?;
-
     let Some(listener) = crate::transport::bind_daemon_listener(&socket_path).await? else {
         tracing::info!("another daemon owns the endpoint");
         return Ok(());
@@ -7204,6 +7715,34 @@ async fn server_main(
     let mut control = lifecycle_control::serve(config, Arc::clone(&lifecycle)).await?;
     coord.control_version = Some(kunobi_daemon::wire::VERSION);
     coord.write_phase(DaemonPhase::Starting)?;
+    // Before the capture, which leaves out paths that do not exist yet. A
+    // failure is only logged here; opening the store reports it again.
+    if let Err(error) = std::fs::create_dir_all(&config.cache_dir) {
+        tracing::warn!(
+            path = %config.cache_dir.display(),
+            "could not create the cache directory: {error}"
+        );
+    }
+    let endpoint_files = EndpointFiles::capture([
+        socket_path.clone(),
+        lifecycle_control::endpoint(config),
+        daemon_run_lock_path(&socket_path),
+        config.cache_dir.clone(),
+    ]);
+    let endpoint_watch_handle = tokio::spawn(drain_when_endpoint_lost(
+        Arc::clone(&lifecycle),
+        DAEMON_ENDPOINT_WATCH_INTERVAL,
+        move || {
+            let Some(path) = endpoint_files.lost() else {
+                return false;
+            };
+            tracing::warn!(
+                path = %path.display(),
+                "a daemon endpoint file or the cache directory was deleted or replaced, so this daemon can no longer serve builds; exiting once running requests finish"
+            );
+            true
+        },
+    ));
 
     let daemon = Arc::new(Daemon::new_with_provenance(
         config.clone(),
@@ -7324,6 +7863,12 @@ async fn server_main(
     // Short interval: until an entry is flushed every hit on it re-reads its
     // blobs to verify them, and the wrapper hands the work here precisely so
     // the build does not wait for the disk.
+    // The index's pages, back in the page cache while the machine has room
+    // for them (`index_residency`): a hit reads them before anything else,
+    // and an evicted page waits for a busy disk.
+    #[cfg(target_os = "linux")]
+    crate::index_residency::spawn(&daemon.config.index_db_path());
+
     let durability_daemon = daemon.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -7342,25 +7887,68 @@ async fn server_main(
         loop {
             interval.tick().await;
             tracing::info!("periodic GC sweep starting");
-            // Offload the blocking sweep so it never stalls an async worker —
-            // the accept loop and in-flight RemoteCheck stay responsive (#281).
-            let gc = gc_daemon.clone();
-            match tokio::task::spawn_blocking(move || {
-                gc.run_gc(
-                    GcPolicy::Automatic {
-                        max_age_hours: gc.config.gc_max_age_hours,
-                    },
-                    GcDriver::Periodic,
-                )
-            })
-            .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::warn!("periodic GC failed: {e}"),
-                Err(e) => tracing::warn!("periodic GC task panicked: {e}"),
-            }
+            let sweep = |stores| {
+                // Offload the blocking sweep so it never stalls an async worker —
+                // the accept loop and in-flight RemoteCheck stay responsive (#281).
+                let gc = gc_daemon.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || gc.periodic_gc(stores))
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!("periodic GC task panicked: {e}");
+                            Vec::new()
+                        })
+                }
+            };
+            run_periodic_gc(
+                sweep,
+                tokio::time::sleep,
+                PERIODIC_GC_RETRY,
+                PERIODIC_GC_RETRIES,
+            )
+            .await;
         }
     });
+
+    // Give back the free heap that sweeps and the builds' requests leave in
+    // glibc's arenas, and once more when the builds stop: see
+    // `HeapTrimGate`.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let trim_daemon = daemon.clone();
+        tokio::spawn(async move {
+            let gate = Arc::new(Mutex::new(crate::platform::HeapTrimGate::default()));
+            let mut interval = tokio::time::interval(HEAP_TRIM_CHECK_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let gate = Arc::clone(&gate);
+                let daemon = trim_daemon.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let Ok(mut gate) = gate.lock() else {
+                        return;
+                    };
+                    let quiet = || {
+                        crate::maintenance::quiet_since(
+                            &daemon.request_clock,
+                            daemon.gc_hint_pending.load(Ordering::Acquire),
+                            || crate::scheduler::permits_in_use(&daemon.config.cache_dir),
+                        )
+                    };
+                    if let Some(run) = gate.trim_if_due(crate::platform::resident_bytes, quiet) {
+                        tracing::info!(
+                            reason = run.trim.as_str(),
+                            before_bytes = run.before,
+                            after_bytes = run.after,
+                            elapsed_ms = run.elapsed.as_millis() as u64,
+                            "gave free heap back"
+                        );
+                    }
+                })
+                .await;
+            }
+        });
+    }
 
     let maintenance_handle = config
         .index_auto_compact
@@ -7426,50 +8014,33 @@ async fn server_main(
     // Readiness is published only after application setup can enter the accept loop.
     control.service.mark_ready();
     coord.write_phase(DaemonPhase::Ready)?;
+    daemon_became_ready(&socket_path);
     if let Some(notifier) = readiness {
         let _ = notifier.ready();
     }
     let heartbeat_coord = coord.clone();
-    let heartbeat_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(DAEMON_COORD_HEARTBEAT_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(e) = heartbeat_coord.write_phase(DaemonPhase::Ready) {
-                tracing::debug!("daemon coordinator heartbeat failed: {e}");
-            }
-        }
-    });
+    // Stop issuing beats and allow an in-flight beat to finish. If it outlives
+    // the stop timeout, it can only refresh a Ready record this daemon owns.
+    let heartbeat_stop = Arc::new(Notify::new());
+    let heartbeat_handle = tokio::spawn(run_heartbeat(
+        DAEMON_COORD_HEARTBEAT_INTERVAL,
+        Arc::clone(&heartbeat_stop),
+        move || heartbeat_coord.refresh_ready(),
+    ));
 
     // Config watchdog: the daemon loads its config once at startup, so an edit
     // to the config file (e.g. `local_max_size`) would otherwise require a
     // manual `kache daemon stop`. Periodically re-fingerprint the active config
-    // file; on a change, schedule a graceful restart so the service manager (or
-    // the next build's auto-spawn) brings the daemon back up with the new
-    // config. This watches only the file the daemon itself resolved — it sends
-    // no per-client signal, so it can't thrash across projects.
-    let config_provenance = provenance.clone();
-    let config_watch_lifecycle = Arc::clone(&lifecycle);
-
-    let config_watch_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(DAEMON_CONFIG_WATCH_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = config_watch_lifecycle.draining() => break,
-                _ = interval.tick() => {}
-            }
-            if crate::config::config_file_has_changed(&config_provenance) {
-                tracing::info!("config file changed on disk, scheduling restart to reload it");
-                config_watch_lifecycle.start_drain();
-
-                break;
-            }
-        }
-    });
+    // file; on a change, wait until no request is running, then schedule a
+    // graceful restart so the service manager (or the next build's auto-spawn)
+    // brings the daemon back up with the new config. A compile that is running
+    // finishes first. This watches only the file the daemon itself resolved and
+    // sends no per-client signal, so it can't thrash across projects.
+    let config_watch_handle = tokio::spawn(reload_when_config_changes(
+        Arc::clone(&lifecycle),
+        DAEMON_CONFIG_WATCH_INTERVAL,
+        config_changed,
+    ));
 
     // Idle watchdog: exit if no connections received for this duration.
     // Prevents zombie daemons from accumulating when the user isn't building.
@@ -7507,8 +8078,15 @@ async fn server_main(
             "prefetch drain incomplete; async tasks joined, blocking imports may still finish"
         );
     }
-    heartbeat_handle.abort();
-    config_watch_handle.abort();
+    heartbeat_stop.notify_one();
+    if tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, heartbeat_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("the heartbeat's state write did not finish in time; shutting down anyway");
+    }
+    let config_reloaded = config_watch_handle.await.unwrap_or(false);
+    let endpoint_lost = endpoint_watch_handle.await.unwrap_or(false);
 
     drain_publications_then_close_uploads(&daemon, publish_done, debug_bundle_workers).await;
     drop(daemon);
@@ -7531,6 +8109,18 @@ async fn server_main(
 
     control.finish().await;
     // Socket file is cleaned up by `_socket_guard` (Drop).
+    anyhow::ensure!(
+        !endpoint_lost,
+        "daemon stopped: its socket, control socket, run lock or cache directory was deleted or replaced"
+    );
+    // launchd's SuccessfulExit=false restarts this job on a nonzero exit.
+    // Only the watcher that won the drain can request that restart.
+    if cfg!(target_os = "macos") {
+        crate::service::finish_launchd_reload(
+            config_reloaded,
+            std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+        )?;
+    }
     tracing::info!("daemon stopped");
     Ok(())
 }
@@ -7983,20 +8573,14 @@ where
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    // The download is polled on the worker thread, but tasks it spawns (the
+    // HTTP connections it puts in the shared pool) go to the daemon runtime.
+    // A runtime owned by this thread would drop those connections when the
+    // download returns, failing whichever request reuses them next.
+    let runtime = tokio::runtime::Handle::current();
     if let Err(error) = std::thread::Builder::new()
         .name("kache-compile-remote".into())
         .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("compile remote runtime")
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = tx.send(Err(error));
-                    return;
-                }
-            };
             let outcome = runtime.block_on(async move {
                 let mut download = std::pin::pin!(download);
                 let mut cancel = cancel_rx;
@@ -8005,10 +8589,7 @@ where
                 })
                 .await
             });
-            // Deliver the result before runtime shutdown. Shutdown only reaps
-            // this thread; the handler must already be free to answer.
             let _ = tx.send(outcome);
-            runtime.shutdown_timeout(Duration::from_millis(50));
         })
     {
         tracing::warn!("compile remote thread did not start: {error}");
@@ -8511,20 +9092,20 @@ where
         if available.is_empty() {
             return Ok((!buf.is_empty()).then(|| decode_request_frame(buf)));
         }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            buf.extend_from_slice(&available[..pos]);
-            std::pin::Pin::new(&mut *reader).consume(pos + 1);
-            return Ok(Some(decode_request_frame(buf)));
-        }
-        buf.extend_from_slice(available);
-        let consumed = available.len();
-        std::pin::Pin::new(&mut *reader).consume(consumed);
-        if buf.len() > MAX_REQUEST_FRAME_BYTES {
+        let newline = available.iter().position(|&b| b == b'\n');
+        let len = newline.unwrap_or(available.len());
+        if len > MAX_REQUEST_FRAME_BYTES - buf.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "request frame exceeds maximum size",
             ));
         }
+        buf.extend_from_slice(&available[..len]);
+        if newline.is_some() {
+            std::pin::Pin::new(&mut *reader).consume(len + 1);
+            return Ok(Some(decode_request_frame(buf)));
+        }
+        std::pin::Pin::new(&mut *reader).consume(len);
     }
 }
 
@@ -8588,8 +9169,21 @@ async fn handle_connection_after_queue(
         tracing::warn!(%error, "rejected IPC connection from another local user");
         return Ok(());
     }
-    let _permit = limiter.acquire_owned().await.ok();
-    handle_connection_started_at(stream, daemon, lifecycle, request_started_at).await
+    handle_connection_started_at(stream, daemon, lifecycle, Some(limiter), request_started_at).await
+}
+
+/// Requests that answer from in-memory state or a bounded read, never wait
+/// on compiler work, and must stay available while every handler slot is
+/// occupied by blocked pipelines: liveness, status and shutdown.
+fn bypasses_handler_limit(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Health
+            | Request::Stats(_)
+            | Request::ExecutionStatus { .. }
+            | Request::Shutdown
+            | Request::GcHint
+    )
 }
 
 #[cfg(test)]
@@ -8598,15 +9192,19 @@ pub(crate) async fn handle_connection(
     daemon: &Arc<Daemon>,
     lifecycle: &Arc<Lifecycle>,
 ) -> Result<()> {
-    handle_connection_started_at(stream, daemon, lifecycle, Instant::now()).await
+    handle_connection_started_at(stream, daemon, lifecycle, None, Instant::now()).await
 }
 
 async fn handle_connection_started_at(
     stream: TokioStream,
     daemon: &Arc<Daemon>,
     lifecycle: &Arc<Lifecycle>,
+    limiter: Option<Arc<tokio::sync::Semaphore>>,
     request_started_at: Instant,
 ) -> Result<()> {
+    // Taken by the first request that needs a handler slot, then held for
+    // the rest of the connection. Control requests never wait for one.
+    let mut handler_slot = None;
     // Use borrow pattern: &TokioStream implements both AsyncRead and AsyncWrite.
     // Do NOT use stream.split() — interprocess docs warn that "dropping a half
     // does not shut it down", which causes the reader to never see EOF and
@@ -8630,11 +9228,21 @@ async fn handle_connection_started_at(
             }
             Err(e) => return Err(e.into()),
         };
+        let parsed = serde_json::from_str::<Request>(&line);
+        if handler_slot.is_none()
+            && !parsed.as_ref().is_ok_and(bypasses_handler_limit)
+            && let Some(limiter) = &limiter
+        {
+            handler_slot = tokio::select! {
+                biased;
+                _ = lifecycle.draining() => break,
+                slot = Arc::clone(limiter).acquire_owned() => Some(slot?),
+            };
+        }
         let Some(_request) = lifecycle.begin() else {
             break;
         };
         let start = Instant::now();
-        let parsed = serde_json::from_str::<Request>(&line);
 
         let client_version = parsed
             .as_ref()
@@ -8872,7 +9480,10 @@ pub fn send_upload_job(
             );
             // Daemon unreachable — try auto-starting it.
             // Swallow errors: never fail the build over daemon startup issues.
-            match start_daemon_background() {
+            match Config::load()
+                .and_then(|config| start_for_wrapper(&config))
+                .map(|outcome| outcome.is_ready())
+            {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
                     tracing::warn!(
@@ -9205,7 +9816,8 @@ fn hash_warmup_results_from_response(
             && result.size == key.size
             && result.mtime_ns == key.mtime_ns
             && result.ctime_ns == key.ctime_ns
-            && result.inode == key.inode;
+            && result.inode == key.inode
+            && result.refs_id == key.refs_id;
         anyhow::ensure!(
             matched && result.error.is_none() && result.bytes_hashed == 0,
             "file hash warmup response does not match its fingerprint"
@@ -9238,7 +9850,11 @@ fn hash_files_results_from_response_line(resp_str: &str) -> Result<Vec<HashFileR
 /// The declared client release lets a daemon finish accepted work and drain
 /// for a newer release. A running daemon needs no readiness round trip.
 pub fn send_build_started(config: &Config, req: BuildStartedRequest) {
-    send_build_started_with(config, req, start_daemon_background);
+    send_build_started_with(config, req, || {
+        Config::load()
+            .and_then(|config| start_for_wrapper(&config))
+            .map(|outcome| outcome.is_ready())
+    });
 }
 
 fn send_build_started_with(
@@ -9291,11 +9907,7 @@ fn handle_seed_target(config: &Config, req: &SeedTargetRequest) -> Response {
             .into_iter()
             .filter(|root| !root.discovered)
             .rev()
-            .map(|root| crate::target_seed::Donor {
-                target_dir: root.path,
-                workspace_root: root.workspace_root,
-                rustc: root.rustc,
-            })
+            .map(|root| crate::target_seed::Donor::new(root.path, root.workspace_root, root.rustc))
             .collect(),
         Err(error) => return Response::err(format!("reading tracked targets: {error:#}")),
     };
@@ -9615,6 +10227,23 @@ fn daemon_is_absent(error: &anyhow::Error, run_lock_held: bool) -> bool {
 /// `kache daemon start`: start the daemon unless a ready one is running.
 pub fn start(config: &Config) -> Result<Ensured> {
     lifecycle_client::ensure_outcome(config, false)
+}
+
+/// The thin compiler client can run locally while a different process starts the daemon.
+pub fn start_for_compiler(config: &Config) -> Result<Ensured> {
+    lifecycle_client::start_for_compiler(config)
+}
+
+/// A ready daemon ends the pause compiler invocations keep after a failed
+/// start, whoever started it: a service, or a start that gave up too early.
+fn daemon_became_ready(socket_path: &Path) {
+    let _ = std::fs::remove_file(lifecycle_client::start_failures_path(socket_path));
+}
+
+/// As [`start`], for a compiler invocation: it waits for another starter, and
+/// leaves startup alone for a while after a start ran out its budget.
+pub fn start_for_wrapper(config: &Config) -> Result<Ensured> {
+    lifecycle_client::start_for_invocation(config, true)
 }
 
 /// Drain and replace this cache's daemon through the shared exclusive coordinator.
@@ -10068,9 +10697,62 @@ fn spawn_detached_daemon(
     exe: &Path,
     stderr_target: kunobi_daemon::launch::DaemonOutput,
 ) -> Result<kunobi_daemon::launch::DaemonChild> {
-    let mut command = daemon_run_command(exe);
+    spawn_detached(daemon_run_command(exe), stderr_target)
+}
+
+/// Start the daemon for the engine at `exe`, logging to what `stderr` opens.
+///
+/// On Windows the daemon runs from a copy of `exe` ([`image`]), so installing
+/// a new release can replace `exe`. When the copy cannot be made or started,
+/// the daemon runs from `exe`, as it did before.
+fn spawn_daemon(
+    exe: &Path,
+    runtime_dir: &Path,
+    deadline: Instant,
+    stderr: impl Fn() -> kunobi_daemon::launch::DaemonOutput,
+) -> Result<kunobi_daemon::launch::DaemonChild> {
+    #[cfg(windows)]
+    {
+        if image::is_image(exe) {
+            // A process the daemon started runs its copy already. That copy
+            // finds its frontend only through the envelope it was given.
+            let frontend =
+                crate::platform::frontend_executable().context("locating the Kache frontend")?;
+            return spawn_detached(image::command(exe, &frontend), stderr());
+        }
+        let root = image::root(runtime_dir);
+        let wait = image::lock_deadline(Instant::now(), deadline);
+        let started = image::lock(&root, wait).and_then(|lock| {
+            let staged = image::stage(exe, &root, &lock)?;
+            spawn_detached(
+                image::command(&staged, &kache_shims::frontend_for(exe)),
+                stderr(),
+            )
+        });
+        match started {
+            Ok(child) => return Ok(child),
+            Err(error) => tracing::warn!(
+                "starting the daemon from a copy of {} failed, so it runs that file and an \
+                 upgrade cannot replace it until the daemon stops: {error:#}",
+                exe.display()
+            ),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (runtime_dir, deadline);
+    spawn_detached_daemon(exe, stderr())
+}
+
+fn spawn_detached(
+    mut command: std::process::Command,
+    stderr_target: kunobi_daemon::launch::DaemonOutput,
+) -> Result<kunobi_daemon::launch::DaemonChild> {
     strip_ambient_remote_env(&mut command);
-    let mut daemon = detached_command(&command);
+    // argv[0] is not carried over: kunobi-daemon cannot set it. That is safe
+    // because `SELF_SPAWN_ENV` and the `daemon` argument already route the
+    // child as a self-spawn before any compiler-shim name is considered, which
+    // is how Windows has always worked.
+    let mut daemon = kunobi_daemon::launch::DaemonCommand::from(&command);
     daemon.stderr(stderr_target).readiness_channel();
     let child = {
         #[cfg(unix)]
@@ -10085,26 +10767,6 @@ fn spawn_detached_daemon(
         );
     }
     Ok(child)
-}
-
-/// The daemon command `command` describes, as kunobi-daemon's detached
-/// spawn: the same program, arguments and environment changes. Its standard
-/// streams start as the null device.
-///
-/// argv[0] is not carried over: kunobi-daemon cannot set it. That is safe
-/// because [`crate::platform::SELF_SPAWN_ENV`] and the `daemon` argument
-/// already route the child as a self-spawn before any compiler-shim name is
-/// considered, which is how Windows has always worked.
-fn detached_command(command: &std::process::Command) -> kunobi_daemon::launch::DaemonCommand {
-    let mut daemon = kunobi_daemon::launch::DaemonCommand::new(command.get_program());
-    daemon.args(command.get_args());
-    for (name, value) in command.get_envs() {
-        match value {
-            Some(value) => daemon.env(name, value),
-            None => daemon.env_remove(name),
-        };
-    }
-    daemon
 }
 
 // ── Tests ────────────────────────────────────────────────────────

@@ -69,19 +69,8 @@ fn past_mtime() -> i64 {
 }
 
 fn reset_fixture_fingerprint(target_dir: &Path) {
-    let fingerprints = target_dir.join("debug/.fingerprint");
-    if fingerprints.is_dir() {
-        for entry in fs::read_dir(&fingerprints).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_dir()
-                && entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with("adaptive-fixture-"))
-            {
-                fs::remove_dir_all(entry.path()).unwrap();
-            }
-        }
+    for fingerprint in common::cargo_fingerprints(&target_dir.join("debug"), "adaptive-fixture") {
+        fs::remove_dir_all(fingerprint).unwrap();
     }
 }
 
@@ -107,6 +96,7 @@ fn run_cargo(
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
         .env("KACHE_SCHEDULER", "1")
@@ -172,22 +162,14 @@ fn build_variant_impl(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    assert_consumer(project, target_dir, answer);
+    only_new_event(cache_dir, event_count)
+}
 
+fn assert_consumer(project: &Path, target_dir: &Path, answer: u64) {
     // Execute a tiny direct consumer of the produced rlib. Event transitions
     // alone would not catch stale incremental output.
-    let deps = target_dir.join("debug/deps");
-    let rlib = fs::read_dir(&deps)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.starts_with("libadaptive_fixture-") && name.ends_with(".rlib")
-                })
-        })
-        .expect("fixture rlib was not produced");
+    let rlib = target_dir.join("debug/libadaptive_fixture.rlib");
     let consumer_source = project.join("consumer.rs");
     let consumer_binary = project.join("consumer");
     fs::write(
@@ -201,7 +183,10 @@ fn build_variant_impl(
         .arg("--extern")
         .arg(format!("adaptive_fixture={}", rlib.display()))
         .arg("-L")
-        .arg(format!("dependency={}", deps.display()))
+        .arg(format!(
+            "dependency={}",
+            target_dir.join("debug/deps").display()
+        ))
         .arg("-o")
         .arg(&consumer_binary)
         .output()
@@ -219,7 +204,37 @@ fn build_variant_impl(
         String::from_utf8_lossy(&consumer.stdout),
         answer.to_string()
     );
-    only_new_event(cache_dir, event_count)
+}
+
+#[test]
+fn reverting_an_inlined_source_checks_the_original_inputs() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let project = project.path();
+    let target = project.join("target");
+    let fallback = create_fixture(project);
+    let answer = project.join("src/answer.rs");
+    let mut tick = future_mtime();
+    let mut build = |body, expected| {
+        tick += 1;
+        write_source(project, tick, body);
+        let before = fixture_events(cache.path()).len();
+        let output = run_cargo(project, cache.path(), &target, Some(&fallback));
+        assert!(output.status.success(), "{output:?}");
+        assert_consumer(project, &target, expected);
+        only_new_event(cache.path(), before)
+    };
+    let included = r#"include!("answer.rs")"#;
+    fs::write(&answer, "41").unwrap();
+    assert_eq!(build(included, 41)["result"], "miss");
+    assert_passthrough(&build("42", 42), "adaptive seed");
+    let restored = build(included, 41);
+    assert_eq!(restored["result"], "local_hit", "{restored:#}");
+    assert_eq!(restored["compiler_runs"], 0);
+    assert_passthrough(&build("43", 43), "adaptive seed");
+    fs::write(&answer, "44").unwrap();
+    assert_ne!(build(included, 44)["result"], "local_hit");
 }
 
 /// Build a variant that fails to type-check and return its one event.
@@ -588,6 +603,72 @@ fn local_source_churn_seeds_from_emitted_dep_info_without_a_pre_pass() {
 }
 
 #[test]
+fn source_churn_under_a_build_script_watched_path_adapts() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let target = project.path().join("target");
+    let policy_root = target.join("debug/incremental.kache-auto");
+    create_fixture(project.path());
+    // A build script that watches src: every edit also moves the unit's
+    // declared build-script inputs. A path dependency keeps them in the key.
+    fs::write(
+        project.path().join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=src\"); }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(project.path().join("dep/src")).unwrap();
+    fs::write(
+        project.path().join("dep/Cargo.toml"),
+        "[package]\nname = \"fixture-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("dep/src/lib.rs"),
+        "pub fn one() -> u64 { 1 }\n",
+    )
+    .unwrap();
+    let manifest = project.path().join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[dependencies]\nfixture-dep = { path = \"dep\" }\n");
+    fs::write(&manifest, text).unwrap();
+
+    let first_mtime = past_mtime();
+    let mut tick = 0;
+    let mut build = |answer| {
+        let event = build_variant_impl(
+            project.path(),
+            cache.path(),
+            &target,
+            None,
+            first_mtime + tick,
+            answer,
+        );
+        tick += 1;
+        event
+    };
+
+    let first = build(1);
+    assert_eq!(first["result"], "miss", "event: {first:#}");
+    assert!(
+        first["key_fields"]["build_script_inputs"].is_string(),
+        "the watched sources should key the unit; event: {first:#}",
+    );
+    // The second build compiles cold with incremental on either way; only a
+    // seed that qualified keeps its private rustc session.
+    build(2);
+    let seeded = newest_finalized_session(&policy_root).expect("the second build did not seed");
+    // The third compiles on that session and publishes a newer one.
+    build(3);
+    let next = newest_finalized_session(&policy_root).expect("no finalized rustc session");
+    assert!(
+        next.file_name() > seeded.file_name(),
+        "the third build did not compile on the private state: {}",
+        next.display()
+    );
+}
+
+#[test]
 fn local_learning_cache_hit_discards_the_provisional_graph() {
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -934,6 +1015,67 @@ fn a_return_to_cached_sources_that_add_a_module_restores_them() {
     assert_eq!(returned["compiler_runs"], 0, "event: {returned:#}");
 }
 
+/// `cargo check` of a binary and of its tests emits metadata only, no
+/// executable, so both are cached even where executables are not
+/// (`cache_executables` off, the Windows default): a second target directory
+/// restores them.
+#[test]
+fn checks_of_executables_are_cached_when_executables_are_not() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    fs::create_dir(project.path().join("src")).unwrap();
+    fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"adaptive-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("src/main.rs"),
+        "fn main() { print!(\"checked\"); }\n\n#[test]\nfn checked() {}\n",
+    )
+    .unwrap();
+    let check = |target: &str| {
+        let output = hermetic_command(
+            "cargo",
+            cache.path(),
+            Some(&project.path().join("missing-kache.toml")),
+        )
+        .args(["check", "--offline", "--quiet", "--all-targets"])
+        .current_dir(project.path())
+        .env("RUSTC_WRAPPER", kache_binary())
+        .env("CARGO_TARGET_DIR", project.path().join(target))
+        .env("CARGO_BUILD_BUILD_DIR", project.path().join(target))
+        .env("KACHE_CACHE_EXECUTABLES", "0")
+        .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
+        .env("KACHE_SEED_NEW_TARGETS", "0")
+        .env_remove("KACHE_FALLBACK")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("KACHE_DISABLED")
+        .output()
+        .expect("failed to check the executable fixture");
+        assert!(
+            output.status.success(),
+            "check failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    };
+    check("first");
+    check("second");
+    let events = fixture_events(cache.path());
+    let mut results: Vec<&str> = events
+        .iter()
+        .map(|event| event["result"].as_str().unwrap_or_default())
+        .collect();
+    results.sort_unstable();
+    assert_eq!(
+        results,
+        ["local_hit", "local_hit", "miss", "miss"],
+        "events: {events:#?}"
+    );
+}
+
 #[test]
 fn user_facing_executable_without_fallback_uses_default_immediate_adaptive_lane() {
     let project = tempfile::tempdir().unwrap();
@@ -961,6 +1103,7 @@ fn user_facing_executable_without_fallback_uses_default_immediate_adaptive_lane(
     .current_dir(project.path())
     .env("RUSTC_WRAPPER", kache_binary())
     .env("CARGO_TARGET_DIR", &target)
+    .env("CARGO_BUILD_BUILD_DIR", &target)
     .env("CARGO_INCREMENTAL", "1")
     .env("KACHE_CACHE_EXECUTABLES", "0")
     .env_remove("KACHE_FALLBACK")
@@ -1046,6 +1189,7 @@ fn user_facing_executable_preserves_configured_fallback_contract() {
     .current_dir(project.path())
     .env("RUSTC_WRAPPER", kache_binary())
     .env("CARGO_TARGET_DIR", &target)
+    .env("CARGO_BUILD_BUILD_DIR", &target)
     .env("CARGO_INCREMENTAL", "1")
     .env("KACHE_CACHE_EXECUTABLES", "0")
     .env("KACHE_FALLBACK", &fallback)

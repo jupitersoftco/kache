@@ -34,10 +34,9 @@
 //!    drive (`C:\…` / `C:/…`) or UNC (`\\…`) path. A codegen-semantic
 //!    `-cc1` token is never an absolute path (they are `-flag`,
 //!    `-flag=word`, `+feature`, or short bare words; none start `/`,
-//!    `\\`, or `<letter>:<sep>`), so the pass cannot blank out anything
-//!    that affects the object. And the failure it *could* produce — an
-//!    over- or under-specific path — only ever costs a cache miss,
-//!    never a miscache, because a path string changes no object bytes.
+//!    `\\`, or `<letter>:<sep>`). After `=` a path is blanked only for
+//!    the flags in [`PATH_NOISE_FLAGS`]: the value of a `-D` or a prefix
+//!    map reaches the object, so the caller has to key it.
 //!
 //!    `windows_aware` is **dialect-gated by the caller**: it is off for
 //!    clang-cl, whose objects keep raw native paths (it ignores
@@ -52,6 +51,31 @@
 /// entry, which is correct: the paths' *content* is keyed elsewhere.
 pub const PATH_SENTINEL: &str = "<path>";
 
+/// Codegen-semantic tokens plus host-local SDK/toolchain paths extracted from
+/// a `cc -###` compile line before path sentinelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedInvocation {
+    pub tokens: Vec<String>,
+    pub isysroot: Option<String>,
+    pub resource_dir: Option<String>,
+}
+
+/// Extract the last non-empty value of a two-token `-flag <value>` pair from
+/// raw (pre-sentinel) `-cc1` / `cc1` tokens.
+fn extract_cc1_flag_value(toks: &[String], flag: &str) -> Option<String> {
+    let mut value = None;
+    let mut iter = toks.iter();
+    while let Some(tok) = iter.next() {
+        if tok == flag
+            && let Some(candidate) = iter.next()
+            && !candidate.is_empty()
+        {
+            value = Some(candidate.clone());
+        }
+    }
+    value
+}
+
 /// Find the `-cc1` command line in `cc -###` output, or `None` if
 /// there isn't one (a failed or non-compile invocation). The caller
 /// then treats the compile as unresolvable — passthrough, not a guess.
@@ -60,6 +84,48 @@ pub fn extract_cc1_line(stderr: &str) -> Option<&str> {
         .lines()
         .map(str::trim)
         .find(|line| line.contains("\"-cc1\""))
+}
+
+/// What a clang driver's `-###` output says about the driver itself.
+pub struct DriverIdentity<'a> {
+    /// Every line before the first command.
+    pub banner: &'a str,
+    /// The program of the `-cc1` command. clang runs `-cc1` in its own
+    /// executable, so for clang this is the driver.
+    pub program: String,
+}
+
+/// The banner and `-cc1` program of `-###` output, or `None` when either is
+/// missing. gcc has no `-cc1` command: it names a separate `cc1`.
+pub fn driver_identity(stderr: &str) -> Option<DriverIdentity<'_>> {
+    Some(DriverIdentity {
+        banner: driver_banner(stderr)?,
+        program: cc1_program(stderr)?,
+    })
+}
+
+/// Every line before the first command, or `None` when none of them carries a
+/// version. clang prints the lines `--version` does, then its commands
+/// indented by a space. A warning printed before the commands stays in.
+fn driver_banner(stderr: &str) -> Option<&str> {
+    let mut end = 0;
+    let mut versioned = false;
+    for line in stderr.split_inclusive('\n') {
+        if line.starts_with(char::is_whitespace) {
+            break;
+        }
+        versioned |= line.contains(" version ");
+        end += line.len();
+    }
+    versioned.then(|| &stderr[..end])
+}
+
+/// The program that runs the `-cc1` command: the token right before `-cc1`
+/// at the head of its line.
+fn cc1_program(stderr: &str) -> Option<String> {
+    let mut tokens = tokenize(extract_cc1_line(stderr)?).into_iter();
+    let program = tokens.next()?;
+    (tokens.next()? == "-cc1").then_some(program)
 }
 
 /// Split one `-###` command line into its tokens.
@@ -119,11 +185,34 @@ fn is_abs_path_start(s: &str, windows_aware: bool) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
+/// The `-flag=<path>` tokens whose path is keyed elsewhere or never reaches
+/// the object. Any other value after `=` stays in the token list: a `-D` or
+/// prefix-map value ends up in the object, and an unknown flag's may.
+const PATH_NOISE_FLAGS: &[&str] = &[
+    // The working directory, which the prefix maps rewrite in the object.
+    // For clang-cl the key folds it when there is debug info.
+    "-fdebug-compilation-dir=",
+    "-fcoverage-compilation-dir=",
+    // The output path. For clang-cl the key folds it with the directory.
+    "-object-file-name=",
+    // An extra line of the dependency file, such as the SDK's settings.
+    "-fdepfile-entry=",
+    // Where gcc looks for plugins.
+    "-iplugindir=",
+];
+
+/// Split a [`PATH_NOISE_FLAGS`] token after its `=`.
+fn path_noise_value(tok: &str) -> Option<(&str, &str)> {
+    let (head, value) = tok.split_at(tok.find('=')? + 1);
+    PATH_NOISE_FLAGS.contains(&head).then_some((head, value))
+}
+
 /// Replace any host-local path inside one token with [`PATH_SENTINEL`].
 ///
 /// A path is recognised only where one can legally begin:
 /// - the whole token is an absolute path (`/Applications/…/clang`);
-/// - an absolute path follows `=` (`-fdebug-compilation-dir=/Users/…`);
+/// - an absolute path is the value of one of [`PATH_NOISE_FLAGS`]
+///   (`-fdebug-compilation-dir=/Users/…`);
 /// - an absolute path follows the `-I` include prefix (`-I/usr/local/include`).
 ///
 /// "Absolute path" includes Windows drive / UNC forms when `windows_aware`
@@ -134,11 +223,10 @@ fn sentinel_token(tok: &str, windows_aware: bool) -> String {
     if is_abs_path_start(tok, windows_aware) {
         return PATH_SENTINEL.to_string();
     }
-    if let Some(eq) = tok.find('=') {
-        let (head, val) = tok.split_at(eq + 1);
-        if is_abs_path_start(val, windows_aware) {
-            return format!("{head}{PATH_SENTINEL}");
-        }
+    if let Some((head, value)) = path_noise_value(tok)
+        && is_abs_path_start(value, windows_aware)
+    {
+        return format!("{head}{PATH_SENTINEL}");
     }
     if let Some(rest) = tok.strip_prefix("-I")
         && is_abs_path_start(rest, windows_aware)
@@ -203,22 +291,64 @@ pub fn semantic_tokens(
     out
 }
 
+/// The arguments of a command line as clang prints it for `-###`: each one
+/// quoted, with `"`, `\` and `$` escaped by a backslash.
+///
+/// `None` for a line that ends inside an argument or escapes anything else.
+/// Unlike [`tokenize`] the arguments come back as the driver was given them,
+/// so one that is a path names the file the driver means.
+fn clang_printed_args(line: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut arg = String::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => arg.push(chars.next().filter(|c| matches!(c, '"' | '\\' | '$'))?),
+                c => arg.push(c),
+            }
+        }
+        args.push(arg);
+    }
+    Some(args)
+}
+
+/// The include directories a `-cc1` line passes as `-internal-isystem` or
+/// `-internal-externc-isystem`, in its order: the ones the driver chose
+/// itself, and those it was given as `/imsvc`.
+///
+/// `None` when the line cannot be read for certain. A user flag whose value
+/// is one of the two spellings reaches the line as written, and the directory
+/// after it would be taken for a flag's value and lost.
+pub fn driver_include_dirs(cc1_line: &str) -> Option<Vec<String>> {
+    let is_flag = |token: &str| matches!(token, "-internal-isystem" | "-internal-externc-isystem");
+    let mut dirs = Vec::new();
+    let mut tokens = clang_printed_args(cc1_line)?.into_iter();
+    while let Some(token) = tokens.next() {
+        if is_flag(&token) {
+            dirs.push(tokens.next().filter(|dir| !is_flag(dir))?);
+        }
+    }
+    Some(dirs)
+}
+
 /// If `tok` is one of the running TU's per-TU paths — either the whole token
-/// or the value of a `flag=value` token — return the head to keep before the
-/// sentinel (`""` for a whole-token match, `"flag="` for the attached form).
+/// or the value of one of [`PATH_NOISE_FLAGS`] — return the head to keep before
+/// the sentinel (`""` for a whole-token match, `"flag="` for the attached form).
+/// A `-D` may name the output file, and that value is object content.
 /// `None` means the token is not a per-TU path and is left to the normal
 /// path-sentinel pass.
 fn per_tu_path_head<'a>(tok: &'a str, per_tu_paths: &[String]) -> Option<&'a str> {
     if per_tu_paths.iter().any(|p| p == tok) {
         return Some("");
     }
-    if let Some(eq) = tok.find('=') {
-        let (head, val) = tok.split_at(eq + 1);
-        if per_tu_paths.iter().any(|p| p == val) {
-            return Some(head);
-        }
-    }
-    None
+    path_noise_value(tok)
+        .filter(|(_, value)| per_tu_paths.iter().any(|path| path == value))
+        .map(|(head, _)| head)
 }
 
 /// Find the gcc/g++ cc1/cc1plus subprocess line in `gcc -###` output.
@@ -434,15 +564,41 @@ fn gnu_semantic_tokens(
 /// gnu `cc1`/`cc1plus` shape, so a single entry point serves both drivers.
 /// `windows_aware` is threaded to the path sentinel — see
 /// [`is_abs_path_start`] (off for clang-cl).
+#[cfg(test)]
 pub fn resolved_semantic_tokens(
     stderr: &str,
     windows_aware: bool,
     per_tu_paths: &[String],
 ) -> Option<Vec<String>> {
+    resolved_invocation(stderr, windows_aware, per_tu_paths).map(|resolved| resolved.tokens)
+}
+
+/// Extract the resolved compile line from raw `-###` output, capturing
+/// `-isysroot` and `-resource-dir` before path sentinelling alongside the
+/// reduced semantic token list.
+pub fn resolved_invocation(
+    stderr: &str,
+    windows_aware: bool,
+    per_tu_paths: &[String],
+) -> Option<ResolvedInvocation> {
     if let Some(line) = extract_cc1_line(stderr) {
-        return Some(semantic_tokens(line, windows_aware, per_tu_paths));
+        let raw_toks = tokenize(line);
+        let flag_toks = &raw_toks[..raw_toks.len().saturating_sub(1)];
+        return Some(ResolvedInvocation {
+            tokens: semantic_tokens(line, windows_aware, per_tu_paths),
+            isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
+            resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+        });
     }
-    extract_gnu_cc1_line(stderr).map(|line| gnu_semantic_tokens(line, windows_aware, per_tu_paths))
+    extract_gnu_cc1_line(stderr).map(|line| {
+        let raw_toks = tokenize_gnu(line);
+        let flag_toks = raw_toks.get(1..).unwrap_or(&[]);
+        ResolvedInvocation {
+            tokens: gnu_semantic_tokens(line, windows_aware, per_tu_paths),
+            isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
+            resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -485,6 +641,79 @@ mod tests {
     }
 
     #[test]
+    fn a_clang_banner_ends_where_its_commands_start() {
+        // By line: a Windows checkout gives the fixture CRLF endings.
+        let banner = driver_banner(O2).unwrap();
+        assert_eq!(
+            banner.lines().collect::<Vec<_>>(),
+            [
+                "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+                "Target: arm64-apple-darwin25.5.0",
+                "Thread model: posix",
+                "InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+            ]
+        );
+        assert!(O2[banner.len()..].starts_with(' '), "the commands follow");
+        // clang-cl announces an in-process job before the command itself.
+        let banner = driver_banner(CL_WIN).unwrap();
+        assert!(banner.starts_with("clang version 19.1.5"));
+        assert!(banner.trim_end().ends_with("\\Llvm\\x64\\bin"));
+    }
+
+    #[test]
+    fn the_cc1_program_is_the_token_before_cc1() {
+        assert_eq!(
+            cc1_program(O2).as_deref(),
+            Some(
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+            )
+        );
+        assert_eq!(
+            cc1_program(CL_WIN).as_deref(),
+            Some(
+                "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\clang-cl.exe"
+            )
+        );
+        // gcc runs a separate `cc1`, and a launcher is not the driver.
+        assert_eq!(cc1_program(GCC_O2), None);
+        assert_eq!(cc1_program(" \"launcher\" \"clang\" \"-cc1\"\n"), None);
+        assert_eq!(cc1_program(" \"-cc1\"\n"), None);
+    }
+
+    #[test]
+    fn a_driver_identity_needs_a_banner_and_a_cc1_program() {
+        let identity = driver_identity(O2).unwrap();
+        assert!(identity.banner.starts_with("Apple clang version 21.0.0"));
+        assert!(identity.program.ends_with("/usr/bin/clang"));
+        assert!(driver_identity(GCC_O2).is_none());
+        assert!(driver_identity(" \"cc\" \"-cc1\"\n").is_none());
+        assert!(driver_identity("clang version 19.1.7\nclang: error: no input files\n").is_none());
+    }
+
+    #[test]
+    fn a_banner_needs_a_version_before_the_first_command() {
+        assert_eq!(driver_banner(""), None);
+        assert_eq!(
+            driver_banner("Using built-in specs.\n /usr/lib/cc1 -quiet\n"),
+            None
+        );
+        assert_eq!(
+            driver_banner(" \"cc\" \"-cc1\"\nclang version 19.1.7\n"),
+            None
+        );
+        // A failed dry run prints no command; what it did print still counts.
+        let failed = "clang version 19.1.7\nclang: error: no input files\n";
+        assert_eq!(driver_banner(failed), Some(failed));
+        // A second line that says "version" does not undo the first.
+        assert_eq!(
+            driver_banner(
+                "clang version 19.1.7\nclang: warning: DWARF version 6 is new\n \"cc\" \"-cc1\"\n"
+            ),
+            Some("clang version 19.1.7\nclang: warning: DWARF version 6 is new\n")
+        );
+    }
+
+    #[test]
     fn extract_cc1_line_is_none_without_a_compile_line() {
         assert!(extract_cc1_line("clang version 1\nThread model: posix").is_none());
         assert!(extract_cc1_line("").is_none());
@@ -518,6 +747,55 @@ mod tests {
             assert_eq!(
                 sentinel_token("-I/usr/local/include", wa),
                 format!("-I{PATH_SENTINEL}")
+            );
+        }
+    }
+
+    /// `-D` and prefix-map values reach the object, and so may those of a
+    /// flag this list has never seen.
+    #[test]
+    fn a_path_that_can_reach_the_object_stays_in_the_tokens() {
+        for tok in [
+            "P=/opt/one",
+            "-DP=/opt/one",
+            "-ffile-prefix-map=/a=/one",
+            "-fmacro-prefix-map=/a=/one",
+            "-fdebug-prefix-map=/a=/one",
+            "-fcoverage-prefix-map=/a=/one",
+            "-frandom-seed=/a",
+            "P=C:\\one",
+        ] {
+            assert_eq!(sentinel_token(tok, true), tok);
+        }
+        let per_tu = ["a.o".to_string()];
+        assert_eq!(per_tu_path_head("P=a.o", &per_tu), None);
+        assert_eq!(per_tu_path_head("-DP=a.o", &per_tu), None);
+    }
+
+    /// Both drivers print a separate `-D X=...` the same way.
+    #[test]
+    fn define_and_map_values_separate_the_token_lists() {
+        let clang = |value: &str| {
+            let line = format!(
+                r#" "clang" "-cc1" "-D" "P={value}" "-fmacro-prefix-map=/a={value}" "a.c""#
+            );
+            semantic_tokens(&line, true, &[])
+        };
+        assert_ne!(clang("/opt/one"), clang("/opt/two"));
+        let gcc = |value: &str| {
+            let line =
+                format!(r#" /usr/lib/cc1 -D "P={value}" a.c "-ffile-prefix-map=/a={value}""#);
+            gnu_semantic_tokens(&line, true, &[])
+        };
+        assert_ne!(gcc("/opt/one"), gcc("/opt/two"));
+    }
+
+    #[test]
+    fn every_noise_flag_loses_its_path() {
+        for flag in PATH_NOISE_FLAGS {
+            assert_eq!(
+                sentinel_token(&format!("{flag}/a/b"), false),
+                format!("{flag}{PATH_SENTINEL}")
             );
         }
     }
@@ -1128,6 +1406,64 @@ mod tests {
     }
 
     #[test]
+    fn driver_include_dirs_are_the_values_of_the_internal_flags() {
+        let line = r#" "clang" "-cc1" "-isystem" "user" "-internal-isystem" "C:\\vs\\DIA SDK\\include" "-internal-externc-isystem" "/vs/um""#;
+        assert_eq!(
+            driver_include_dirs(line).unwrap(),
+            ["C:\\vs\\DIA SDK\\include", "/vs/um"]
+        );
+        // The Visual Studio and Windows SDK directories of a real clang-cl.
+        let dirs = driver_include_dirs(extract_cc1_line(CL_WIN).unwrap()).unwrap();
+        assert_eq!(dirs.len(), 8, "{dirs:?}");
+        assert!(dirs[0].ends_with("\\lib\\clang\\19\\include"), "{dirs:?}");
+        assert!(dirs.iter().any(|dir| dir.ends_with("\\ucrt")), "{dirs:?}");
+        assert_eq!(
+            driver_include_dirs(r#" "clang" "-cc1" "-O2""#)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// The driver escapes `"`, `\` and `$`. A directory read without undoing
+    /// that is not the one the driver searches.
+    #[test]
+    fn driver_include_dirs_are_spelled_as_the_driver_was_given_them() {
+        // Printed by clang 21 for `-winsysroot 'a$b "q" c\d'`.
+        let line =
+            r#" "clang" "-cc1" "-internal-isystem" "a\$b \"q\" c\\d/DIA SDK/include" "unit.c""#;
+        assert_eq!(
+            driver_include_dirs(line).unwrap(),
+            [r#"a$b "q" c\d/DIA SDK/include"#]
+        );
+        for unreadable in [
+            // The line ends inside an argument: a path held a newline.
+            r#" "clang" "-cc1" "-internal-isystem" "vs/DIA"#,
+            r#" "clang" "-cc1" "-internal-isystem" "vs/DIA\"#,
+            // Not an escape clang prints.
+            r#" "clang" "-cc1" "-internal-isystem" "vs\nDIA" "unit.c""#,
+        ] {
+            assert_eq!(driver_include_dirs(unreadable), None, "{unreadable}");
+        }
+    }
+
+    /// `-I -internal-isystem` reaches the line as written. Read in pairs, the
+    /// driver's own flag after it would pass for the value and its directory
+    /// would be skipped.
+    #[test]
+    fn a_line_that_cannot_be_paired_names_no_driver_include_dirs() {
+        for line in [
+            r#" "clang" "-cc1" "-I" "-internal-isystem" "-internal-isystem" "real""#,
+            r#" "clang" "-cc1" "-I" "-internal-isystem" "-internal-externc-isystem" "real""#,
+            r#" "clang" "-cc1" "-internal-externc-isystem" "-internal-isystem" "real""#,
+            r#" "clang" "-cc1" "-internal-isystem" "real" "-internal-isystem""#,
+            r#" "clang" "-cc1" "-internal-externc-isystem""#,
+        ] {
+            assert_eq!(driver_include_dirs(line), None, "{line}");
+        }
+    }
+
+    #[test]
     fn per_tu_path_head_matches_whole_and_attached_forms() {
         let per = ["u00.c".to_string(), "build/u00.o".to_string()];
         assert_eq!(per_tu_path_head("u00.c", &per), Some(""));
@@ -1135,7 +1471,79 @@ mod tests {
             per_tu_path_head("-object-file-name=build/u00.o", &per),
             Some("-object-file-name=")
         );
+        assert_eq!(
+            per_tu_path_head("-object-file-name=build/u01.o", &per),
+            None
+        );
         assert_eq!(per_tu_path_head("-O2", &per), None);
         assert_eq!(per_tu_path_head("u01.c", &per), None);
+    }
+
+    #[test]
+    fn resolved_invocation_extracts_isysroot_and_resource_dir_from_apple_clang() {
+        let resolved = resolved_invocation(O2, true, &[]).expect("fixture resolves");
+        assert_eq!(
+            resolved.isysroot.as_deref(),
+            Some(
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+            )
+        );
+        assert_eq!(
+            resolved.resource_dir.as_deref(),
+            Some(
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21"
+            )
+        );
+        // Sentinelled tokens still blank both paths.
+        let pair = |flag: &str| {
+            resolved
+                .tokens
+                .windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].as_str())
+        };
+        assert_eq!(pair("-isysroot"), Some(PATH_SENTINEL));
+        assert_eq!(pair("-resource-dir"), Some(PATH_SENTINEL));
+    }
+
+    #[test]
+    fn resolved_invocation_extracts_resource_dir_without_isysroot_from_clang_cl() {
+        let resolved = resolved_invocation(CL_WIN, false, &[]).expect("cl fixture resolves");
+        assert_eq!(resolved.isysroot, None);
+        assert_eq!(
+            resolved.resource_dir.as_deref(),
+            Some(
+                r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\lib\clang\19"
+            )
+        );
+    }
+
+    #[test]
+    fn resolved_invocation_extracts_isysroot_from_gcc_and_none_when_absent() {
+        let with_sdk =
+            resolved_invocation(GCC_WRAPV_PARAM, true, &[]).expect("gcc fixture resolves");
+        assert_eq!(
+            with_sdk.isysroot.as_deref(),
+            Some(
+                "/nix/store/mxzgf8zlr2mbxrqp1ami2ixqsqpskv0w-apple-sdk-14.4/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+            )
+        );
+        assert_eq!(with_sdk.resource_dir, None);
+
+        let without = resolved_invocation(GCC_O2, true, &[]).expect("gcc fixture resolves");
+        assert_eq!(without.isysroot, None);
+        assert_eq!(without.resource_dir, None);
+    }
+
+    #[test]
+    fn resolved_invocation_uses_last_non_empty_flag_value_and_ignores_trailing_source() {
+        let line = r#" "/usr/bin/clang" "-cc1" "-isysroot" "/first/sdk" "-isysroot" "/second/sdk" "-isysroot" "" "-resource-dir" "/first/res" "-resource-dir" "" "foo.c" "#;
+        let resolved = resolved_invocation(line, true, &[]).expect("resolves");
+        assert_eq!(resolved.isysroot.as_deref(), Some("/second/sdk"));
+        assert_eq!(resolved.resource_dir.as_deref(), Some("/first/res"));
+
+        let trailing = r#" "/usr/bin/clang" "-cc1" "-isysroot" "foo.c" "#;
+        let resolved = resolved_invocation(trailing, true, &[]).expect("resolves");
+        assert_eq!(resolved.isysroot, None);
     }
 }

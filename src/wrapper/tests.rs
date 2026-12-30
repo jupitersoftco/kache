@@ -10,6 +10,32 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[test]
+fn only_target_local_remapped_checks_can_publish_a_seed() {
+    let metadata = [String::from("metadata")];
+    assert!(can_publish_seed(false, false, &metadata));
+    assert!(!can_publish_seed(true, false, &metadata));
+    assert!(!can_publish_seed(false, true, &metadata));
+
+    let eligible = |outputs: &[&str]| {
+        let emit = outputs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        can_publish_seed(false, false, &emit)
+    };
+    assert!(eligible(&["dep-info", "metadata"]));
+    assert!(!eligible(&[]));
+    assert!(!eligible(&["dep-info"]));
+    assert!(!eligible(&["metadata", "link"]));
+    assert!(!eligible(&["obj", "metadata"]));
+}
+
+#[test]
+fn a_leftover_read_error_stops_rustc_without_fallback() {
+    let stopped =
+        anyhow::anyhow!("leftover reader").context(crate::build_script::leftovers::CompileStopped);
+    assert_eq!(leftover_reader_exit(&stopped), Some(1));
+    assert_eq!(leftover_reader_exit(&anyhow::anyhow!("other error")), None);
+}
+
 struct TestEnvGuard {
     key: &'static str,
     previous: Option<OsString>,
@@ -66,22 +92,46 @@ fn build_script_store_inputs_are_frozen_before_another_install_replaces_them() {
         kind: ArtifactKind::Executable,
         required: true,
     }]);
-    let prepared =
-        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), true)
-            .unwrap();
+    let prepared = prepare_rustc_store_files_for(
+        &outputs,
+        None,
+        dir.path(),
+        None,
+        &[],
+        &crate::invocation::InvocationEnv::capture(),
+        dir.path(),
+        true,
+    )
+    .unwrap();
     assert_ne!(prepared.files[0].0, executable);
     crate::build_script::install(&executable).unwrap();
     assert_eq!(
         std::fs::read(&prepared.files[0].0).unwrap(),
         b"#!/bin/sh\necho real\n"
     );
-    let error =
-        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), true)
-            .unwrap_err();
+    let error = prepare_rustc_store_files_for(
+        &outputs,
+        None,
+        dir.path(),
+        None,
+        &[],
+        &crate::invocation::InvocationEnv::capture(),
+        dir.path(),
+        true,
+    )
+    .unwrap_err();
     assert!(format!("{error:#}").contains("refusing to cache"));
-    let ordinary =
-        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), false)
-            .unwrap();
+    let ordinary = prepare_rustc_store_files_for(
+        &outputs,
+        None,
+        dir.path(),
+        None,
+        &[],
+        &crate::invocation::InvocationEnv::capture(),
+        dir.path(),
+        false,
+    )
+    .unwrap();
     assert_eq!(ordinary.files[0].0, executable);
 }
 
@@ -468,6 +518,26 @@ fn eligible_incremental_args(temp: &tempfile::TempDir, crate_name: &str) -> Rust
 }
 
 #[test]
+fn store_unavailable_message_names_the_os_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().to_path_buf());
+    let index = config.index_db_path();
+    std::fs::create_dir(&index).unwrap();
+
+    let err =
+        match Store::open_with_options(&config, crate::store::StoreOptions::from_env(|_| None)) {
+            Ok(_) => panic!("a directory is not an index"),
+            Err(err) => err,
+        };
+    let msg = store_unavailable_message(&err);
+    let expected = format!(
+        "(a direct check reports: opening {} read/write: ",
+        index.display()
+    );
+    assert!(msg.contains(&expected), "msg = {msg}");
+}
+
+#[test]
 fn store_unavailable_message_is_actionable() {
     let err = anyhow::anyhow!("disk I/O error")
         .context("opening index database /mnt/c/Users/x/kache/index.db");
@@ -677,7 +747,7 @@ fn volume_route_path_cc_uses_output_parent() {
         optimization: None,
         debug_level: None,
         std: None,
-        pic: false,
+        pic: None,
         depinfo: None,
         language_override: None,
         family: crate::compiler::cc::ToolFamily::Gnu,
@@ -1888,6 +1958,22 @@ fn explain_miss_diff_names_changed_groups() {
         "changed digest + group missing from the new key both count"
     );
 
+    // The hit has no such group: it did not record one, so nothing changed.
+    let mut rendered = fields_now.clone();
+    rendered.insert("diagnostic_presentation".to_string(), "pppp".to_string());
+    assert_eq!(
+        explain_miss_diff(
+            &config,
+            "/w",
+            "gkrust",
+            "unit",
+            EventResult::Miss,
+            "newkey",
+            &rendered,
+        ),
+        ["args", "link"]
+    );
+
     // Same fields as the hit → the difference must be in post-hoc folds.
     let unchanged: std::collections::BTreeMap<String, String> = [
         ("args".to_string(), "aaaa".to_string()),
@@ -2342,7 +2428,7 @@ fn restore_failure_reasons_flatten_archive_text() {
         &[],
         &*platform::current(),
         "rustc restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap_err();
 
@@ -3352,8 +3438,43 @@ fn adaptive_policy_guard_tracks_kache_semantic_inputs() {
     assert_ne!(adaptive_policy_guard(&config), baseline);
 }
 
+#[cfg(unix)]
 #[test]
-fn automatic_donors_require_built_live_targets_and_keep_the_recent_limit() {
+fn only_plain_rustc_and_clippy_look_for_a_seed() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _cache =
+        crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(temp.path().as_os_str()));
+    let config = test_config(temp.path().join("cache"));
+    let program = |name: &str, version: &str| {
+        let path = temp.path().join(name);
+        let script = format!("#!/bin/sh\nprintf '{version}\\n'\n");
+        kache_fs::testutil::write_executable(&path, &script);
+        path.display().to_string()
+    };
+    let rustc = program("rustc", "rustc 1.98.0 (test)");
+    let old_rustc = program("rustc-old", "rustc 1.97.0 (test)");
+    let clippy = program("clippy-driver", "clippy 0.1.98 (test)");
+    let other = program("dylint-driver", "rustc 1.98.0 (test)");
+    let looks = |chain: &[&str]| {
+        let argv: Vec<String> = chain
+            .iter()
+            .chain(&["--crate-name", "sample", "src/lib.rs"])
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        automatic_seeding_enabled(&config, &RustcArgs::parse(&argv).unwrap())
+    };
+    assert!(looks(&[&rustc]));
+    assert!(looks(&[&clippy, &rustc]));
+    assert!(!looks(&[&clippy, &old_rustc]), "the inner rustc decides");
+    assert!(
+        !looks(&[&other, &rustc]),
+        "another driver's inputs are unknown"
+    );
+}
+
+#[test]
+fn automatic_donors_are_every_other_live_built_target_most_recent_first() {
     let temp = tempfile::tempdir().unwrap();
     let current = temp.path().join("current");
     std::fs::create_dir(&current).unwrap();
@@ -3382,13 +3503,200 @@ fn automatic_donors_require_built_live_targets_and_keep_the_recent_limit() {
     targets.push(stale);
     targets.push(entry(current.clone(), false));
     targets.push(entry(current.join("."), false));
+    assert_eq!(MAX_SEED_DONOR_TARGETS, 128);
     let chosen = worktree_donor_profiles(&current, Path::new("debug"), targets.clone());
-    assert_eq!(chosen.len(), 8);
-    assert_eq!(chosen[0], temp.path().join("target-9/debug"));
-    assert_eq!(chosen[7], temp.path().join("target-2/debug"));
+    let expected: Vec<PathBuf> = (0..10)
+        .rev()
+        .map(|index| temp.path().join(format!("target-{index}")).join("debug"))
+        .collect();
+    assert_eq!(chosen, expected);
     assert!(
         worktree_donor_profiles(&temp.path().join("missing"), Path::new("debug"), targets)
             .is_empty()
+    );
+}
+
+/// A checkout whose Cargo build directory lies outside it, one per workspace,
+/// as `build.build-dir` can place it.
+struct SeedCheckout {
+    profile: PathBuf,
+    args: RustcArgs,
+}
+
+impl SeedCheckout {
+    /// `outside` puts the build directory beside the checkouts, under one
+    /// name per checkout; `{deps}` in `extra` names its `debug/deps`.
+    fn new(root: &Path, name: &str, extra: &[&str], outside: bool) -> Self {
+        let checkout = root.join("work").join(name);
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.join("src/lib.rs"), "").unwrap();
+        let target = if outside {
+            root.join("build").join(name)
+        } else {
+            checkout.join("target")
+        };
+        let profile = target.join("debug");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        // The real rustc on PATH, and nothing of the suite's Cargo or Kache.
+        let vars = std::env::vars_os().filter(|(name, _)| {
+            let name = name.to_string_lossy().to_uppercase();
+            !["KACHE_", "CARGO_", "RUSTC"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        });
+        let env = crate::invocation::InvocationEnv::from_parts(
+            vars.chain(
+                [
+                    ("KACHE_CACHE_DIR", root.join("cache").into_os_string()),
+                    ("CARGO_PRIMARY_PACKAGE", "1".into()),
+                ]
+                .map(|(name, value)| (name.into(), value)),
+            ),
+            Some(checkout),
+            None,
+            root.to_path_buf(),
+        );
+        let deps = profile.join("deps");
+        let deps_text = deps.display().to_string();
+        let mut argv: Vec<String> = vec![
+            "rustc".into(),
+            "--crate-name".into(),
+            "sample".into(),
+            "src/lib.rs".into(),
+            "--out-dir".into(),
+            deps.display().to_string(),
+            "--extern".into(),
+            format!("dep={}", deps.join("libdep.rlib").display()),
+            "-L".into(),
+            format!("dependency={}", deps.display()),
+            "-Cincremental=".to_owned() + profile.join("incremental").to_str().unwrap(),
+            "-Cextra-filename=-1234abcd".into(),
+        ];
+        argv.extend(extra.iter().map(|flag| flag.replace("{deps}", &deps_text)));
+        Self {
+            args: RustcArgs::parse_for(&argv, &env).unwrap(),
+            profile,
+        }
+    }
+
+    /// A managed compile that succeeds: how it looked for a seed, the donor
+    /// it imported, and the state rustc would have started from.
+    fn compile(&self, config: &Config) -> (SeedAttempt, Option<PathBuf>, Option<String>) {
+        let unit = AdaptiveUnit::eligible(&self.args, b"guard").unwrap();
+        let mut lease = unit.try_immediate().unwrap();
+        let (argv, attempt) = prepare_worktree_compiler_args(config, &self.args, &mut lease);
+        let donor = lease.worktree_seed_donor().map(Path::to_path_buf);
+        let graph = argv
+            .iter()
+            .find_map(|arg| arg.strip_prefix("-Cincremental="))
+            .map(|state| Path::new(state).join("graph"))
+            .unwrap();
+        let found = std::fs::read_to_string(&graph).ok();
+        std::fs::write(&graph, self.profile.display().to_string()).unwrap();
+        assert!(lease.finish(CompileOutcome::Success));
+        (attempt, donor, found)
+    }
+}
+
+fn seed_scenario() -> (tempfile::TempDir, PathBuf, Config) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let root =
+        PathBuf::from(kache_fs::paths::strip_verbatim_prefix(root.to_str().unwrap()).into_owned());
+    let config = test_config(root.join("cache"));
+    (temp, root, config)
+}
+
+/// The donor is the least recent of ten build directories. The others hold
+/// finished state too, but for other flags.
+#[test]
+fn a_fresh_checkout_seeds_from_the_one_matching_build_directory_of_many() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let (_temp, root, config) = seed_scenario();
+    let donor = SeedCheckout::new(&root, "a-donor", &[], false);
+    assert_eq!(donor.compile(&config), (SeedAttempt::NoDonor, None, None));
+    for index in 0..9 {
+        let other = SeedCheckout::new(&root, &format!("b{index}"), &["-Copt-level=1"], false);
+        other.compile(&config);
+    }
+    let receiver = SeedCheckout::new(&root, "c-receiver", &[], false);
+    let donor_state = donor.profile.display().to_string();
+    assert_eq!(
+        receiver.compile(&config),
+        (
+            SeedAttempt::Imported,
+            Some(donor.profile.clone()),
+            Some(donor_state)
+        )
+    );
+    // The receiver now has state of its own, and is the more recent donor.
+    let (attempt, seed, _) = receiver.compile(&config);
+    assert_eq!((attempt, seed), (SeedAttempt::NotTried, None));
+
+    let optimized = SeedCheckout::new(&root, "d-other-flags", &["-Copt-level=2"], false);
+    assert_eq!(
+        optimized.compile(&config),
+        (SeedAttempt::NoDonor, None, None),
+        "no build directory holds state for these flags"
+    );
+}
+
+#[test]
+fn an_attached_lint_flag_seeds_only_from_state_built_with_it() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let (_temp, root, config) = seed_scenario();
+    let flag = "-Adead_code_pub_in_binary";
+    let donor = SeedCheckout::new(&root, "a-donor", &[flag], false);
+    assert_eq!(donor.compile(&config), (SeedAttempt::NoDonor, None, None));
+    let plain = SeedCheckout::new(&root, "b-plain", &[], false);
+    assert_eq!(plain.compile(&config), (SeedAttempt::NoDonor, None, None));
+    let receiver = SeedCheckout::new(&root, "c-receiver", &[flag], false);
+    let (attempt, seed, _) = receiver.compile(&config);
+    assert_eq!(
+        (attempt, seed),
+        (SeedAttempt::Imported, Some(donor.profile))
+    );
+}
+
+/// Each checkout's build directory lies outside it, at its own path: the
+/// state still matches by what the operands name under it.
+#[test]
+fn a_build_directory_outside_the_checkout_seeds_like_one_inside_it() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let (_temp, root, config) = seed_scenario();
+    let dep = "--extern=extra={deps}/libextra-1111.rlib";
+    let donor = SeedCheckout::new(&root, "a-donor", &[dep], true);
+    assert_eq!(donor.compile(&config), (SeedAttempt::NoDonor, None, None));
+    let receiver = SeedCheckout::new(&root, "b-receiver", &[dep], true);
+    let (attempt, seed, found) = receiver.compile(&config);
+    assert_eq!(
+        (attempt, seed, found),
+        (
+            SeedAttempt::Imported,
+            Some(donor.profile.clone()),
+            Some(donor.profile.display().to_string())
+        )
+    );
+
+    let other_dep = "--extern=extra={deps}/libextra-2222.rlib";
+    let changed = SeedCheckout::new(&root, "c-other-dependency", &[other_dep], true);
+    assert_eq!(
+        changed.compile(&config),
+        (SeedAttempt::NoDonor, None, None),
+        "another dependency file under the build directory is another key"
+    );
+    let inside = SeedCheckout::new(&root, "d-inside", &[dep], false);
+    let (attempt, seed, _) = inside.compile(&config);
+    assert_eq!(
+        (attempt, seed),
+        (SeedAttempt::Imported, Some(receiver.profile)),
+        "a build directory inside the checkout shares the target-relative seed key with one outside it"
     );
 }
 
@@ -4094,6 +4402,7 @@ fn rustc_store_staging_round_trips_depinfo_without_mutating_outputs() {
         &producing_working_dir,
         Some(&producing_workspace),
         &[],
+        &crate::invocation::InvocationEnv::capture(),
         &client_temp,
         false,
     )
@@ -4183,6 +4492,7 @@ fn stored_dep_info_blobs_are_world_readable() {
         &workspace,
         Some(&workspace),
         &[],
+        &crate::invocation::InvocationEnv::capture(),
         &temp,
         false,
     )
@@ -4497,6 +4807,36 @@ fn restore_cc_from_cache_writes_the_preprocessed_output() {
         std::fs::read(&output).unwrap(),
         b"# 1 \"unit.c\"\nint expanded;\n",
         "the cached expansion must reach the path -o named"
+    );
+
+    let pp = dir.path().join("self-hosting-preprocessed.pp");
+    let parsed = CcCompiler::new()
+        .parse(&s(&["cc", "-E", "unit.c", "-o", pp.to_str().unwrap()]))
+        .unwrap();
+    let name = crate::compiler::cc::preprocess_store_name("self-hosting-preprocessed.pp");
+    let pp_meta = entry_meta("cc-pp", vec![cached_file(&name, hash)], &[]);
+    assert_eq!(cc_cache_entry_rejection_reason(&parsed, &pp_meta), None);
+    assert_eq!(
+        cc_preprocess_restore_target(&parsed, "self-hosting-preprocessed.pp"),
+        None
+    );
+    assert_eq!(
+        cc_preprocess_restore_target(
+            &parsed,
+            &crate::compiler::cc::preprocess_store_name("other.pp")
+        ),
+        None
+    );
+    restore_cc_from_cache(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &parsed,
+        &pp_meta,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(pp).unwrap(),
+        b"# 1 \"unit.c\"\nint expanded;\n"
     );
 
     let stdout_parsed = CcCompiler::new()
@@ -5164,6 +5504,63 @@ fn cc_generated_source_depinfo_rebases_headers_outside_the_build_directory() {
     }
 }
 
+/// clang-cl has no `-MD` of its own, so builds forward one. Ninja and make
+/// drop the headers of an object whose dependency file did not come back.
+#[test]
+fn a_clang_cl_hit_restores_the_forwarded_dependency_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&test_config(dir.path().join("cache"))).unwrap();
+    let (object_hash, dep_hash) = ("ab".repeat(32), "cd".repeat(32));
+    create_blob(&store, &object_hash, b"object");
+    create_blob(&store, &dep_hash, b"a.obj: a.c h.h\n");
+    let object = cached_file("__kache_cc_object.o", &object_hash);
+    let depinfo = cached_file("__kache_cc_depinfo.d", &dep_hash);
+    let object_only = entry_meta("cc-object", vec![object.clone()], &[]);
+    let both = entry_meta("cc-both", vec![object, depinfo], &[]);
+
+    for form in ["driver", "cc1"] {
+        let out = dir.path().join(form);
+        std::fs::create_dir(&out).unwrap();
+        let depfile = out.join("a.obj.d");
+        let path = depfile.to_str().unwrap();
+        let joined = format!("-clang:-MF{path}");
+        let request: &[&str] = match form {
+            "driver" => &["/clang:-MD", &joined],
+            _ => &[
+                "-Xclang",
+                "-dependency-file",
+                "-Xclang",
+                path,
+                "-Xclang",
+                "-MT",
+                "-Xclang",
+                "a.obj",
+            ],
+        };
+        let output = format!("/Fo{}", out.join("a.obj").display());
+        let mut args = vec!["clang-cl", "-c", "a.c", &output];
+        args.extend(request);
+        let parsed = parse_cc(&args);
+        assert!(
+            cc_cache_entry_rejection_reason(&parsed, &object_only).is_some(),
+            "{form}"
+        );
+        assert_eq!(cc_cache_entry_rejection_reason(&parsed, &both), None);
+        restore_cc_from_cache(
+            crate::config::DEFAULT_RESTORE_MAX_SIZE,
+            &store,
+            &parsed,
+            &both,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&depfile).unwrap(),
+            "a.obj: a.c h.h\n",
+            "{form}"
+        );
+    }
+}
+
 #[test]
 fn restore_cc_from_cache_replaces_existing_plain_object() {
     let dir = tempfile::tempdir().unwrap();
@@ -5413,7 +5810,7 @@ fn materialize_cached_artifact_reports_missing_blob_as_cache_miss() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap_err()
     .to_string();
@@ -5457,7 +5854,7 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5477,6 +5874,129 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         std::fs::read_to_string(store.blob_path(hash)).unwrap(),
         stored,
         "content transforms must not mutate the store blob"
+    );
+}
+
+#[test]
+fn materialize_refuses_dep_info_that_lacks_environment_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let mut env = crate::invocation::InvocationEnv::capture();
+    env.set("KACHE_T_TOKEN", "abc");
+    let dep_info = "foo: foo.rs\n\n# env-dep:KACHE_T_TOKEN=abc\n";
+    let stored = crate::env_values::withhold_from_dep_info(dep_info, &env).unwrap();
+    let hash = blake3::hash(stored.as_bytes()).to_hex().to_string();
+    create_blob(&store, &hash, stored.as_bytes());
+    let target = dir.path().join("foo.d");
+    let result = materialize_cached_artifact(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &cached_file("foo.d", &hash),
+        &target,
+        ArtifactKind::DepInfo,
+        None,
+        dir.path(),
+        dir.path(),
+        None,
+        &[],
+        &*platform::current(),
+        "test restore",
+        RustDepInfo::Unvalidated(None),
+    );
+    let Err(error) = result else {
+        panic!("the file is incomplete");
+    };
+    assert!(format!("{error:#}").contains("lacks environment values"));
+    assert!(!target.exists());
+}
+
+#[test]
+fn materialize_non_utf8_dep_info_requires_extra_inputs_to_be_inactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let stored = b"foo: old\xff.rs\n";
+    let hash = blake3::hash(stored).to_hex().to_string();
+    create_blob(&store, &hash, stored);
+    let target = dir.path().join("foo.d");
+    let host = platform::current();
+    let restore = |extra_inputs| {
+        materialize_cached_artifact(
+            crate::config::DEFAULT_RESTORE_MAX_SIZE,
+            &store,
+            &cached_file("foo.d", &hash),
+            &target,
+            ArtifactKind::DepInfo,
+            None,
+            dir.path(),
+            dir.path(),
+            None,
+            &[],
+            &*host,
+            "test restore",
+            RustDepInfo::Unvalidated(extra_inputs),
+        )
+    };
+
+    let project = dir.path().join("project");
+    let source = project.join("src/lib.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='foo'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("kache.toml"), "extra_inputs = []\n").unwrap();
+    std::fs::write(&source, "pub fn f() {}\n").unwrap();
+    let snapshot = crate::extra_inputs::ExtraInputsSnapshot::resolve(
+        Some(&source),
+        "foo",
+        true,
+        &FileHasher::new(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let error = restore(Some(&snapshot)).expect_err("extra inputs need readable dep-info");
+    assert!(format!("{error:#}").contains("dep-info is not valid UTF-8"));
+    assert!(!target.exists());
+    let restored = restore(None).unwrap();
+    assert!(matches!(restored, RestoredBytes::ExactBlobCopy(_)));
+    assert_eq!(std::fs::read(&target).unwrap(), stored);
+}
+
+#[test]
+fn materialize_cached_artifact_writes_the_validated_dep_info_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let hash = blake3::hash(b"foo: donor.rs\n").to_hex().to_string();
+    create_blob(&store, &hash, b"foo: donor.rs\n");
+    let target = dir.path().join("foo.d");
+
+    let restored = materialize_cached_artifact(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &cached_file("foo.d", &hash),
+        &target,
+        ArtifactKind::DepInfo,
+        None,
+        dir.path(),
+        dir.path(),
+        None,
+        &[],
+        &*platform::current(),
+        "test restore",
+        RustDepInfo::Validated(Some(b"foo: consumer.rs\n".to_vec())),
+    )
+    .unwrap();
+
+    assert_eq!(restored, RestoredBytes::Rewritten);
+    assert_eq!(std::fs::read(&target).unwrap(), b"foo: consumer.rs\n");
+    assert_eq!(
+        std::fs::read(store.blob_path(&hash)).unwrap(),
+        b"foo: donor.rs\n"
     );
 }
 
@@ -5522,7 +6042,7 @@ fn materialize_cached_artifact_restores_executable_bit_recorded_at_insert() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5564,7 +6084,7 @@ fn materialize_cached_artifact_leaves_non_executable_artifacts_unexecutable() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5704,7 +6224,7 @@ fn materialize_shared_loadable_restores_a_loadable_file_and_leaves_the_blob() {
         &[],
         &crate::compiler::platform::LinuxPlatform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5808,7 +6328,7 @@ fn materialize_reports_a_plain_library_restore_as_an_exact_blob_copy() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5846,7 +6366,7 @@ fn materialize_reports_a_rewritten_depinfo_restore_as_not_exact() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5882,7 +6402,7 @@ fn materialize_reports_an_untouched_external_action_as_an_exact_blob_copy() {
         &[],
         &platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5924,7 +6444,7 @@ fn seeding_does_not_attach_the_blobs_digest_to_a_file_overwritten_since_restore(
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap() else {
         panic!("a plain library restore should be exact");
@@ -6003,7 +6523,7 @@ fn materialize_reports_a_mutating_external_action_as_not_exact() {
         &[],
         &RewritingPlatform(dir.path().join("verified")),
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -6040,7 +6560,7 @@ fn restore_loadable(
         &[],
         platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap()
 }
@@ -6261,6 +6781,7 @@ fn only_an_unpacked_bundle_the_store_would_build_is_deferred() {
 struct Offered {
     cache_key: String,
     lock_key: String,
+    publishes_to_remote: bool,
     unit: Option<String>,
     stdout: String,
     files: Vec<(PathBuf, String)>,
@@ -6304,7 +6825,7 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
     ]);
     let result = crate::compile::CompileResult {
         exit_code: 0,
-        signaled: false,
+        signal: None,
         stdout: "out".to_string(),
         stderr: String::new(),
         pending_stderr: None,
@@ -6318,6 +6839,7 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
     };
     let mut config = test_config(root.join("cache"));
     config.macos_debug_bundle = MacosDebugBundle::Deferred;
+    config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
     let store = Store::open(&config).unwrap();
     let (width, shared) = ("w".repeat(64), "s".repeat(64));
     let offered = std::cell::RefCell::new(None::<Offered>);
@@ -6330,6 +6852,7 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
             *offered.borrow_mut() = Some(Offered {
                 cache_key: fields.cache_key.to_string(),
                 lock_key: fields.lock_key.to_string(),
+                publishes_to_remote: fields.publishes_to_remote,
                 unit: fields.unit.map(str::to_string),
                 stdout: fields.stdout.to_string(),
                 files: files.to_vec(),
@@ -6347,6 +6870,7 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
     };
     let other_volume = Store::open(&test_config(root.join("shard"))).unwrap();
     let events_built = std::cell::Cell::new(0);
+    let shareable = std::cell::Cell::new(true);
     let run_with = |os: &str,
                     running: bool,
                     accept: bool,
@@ -6374,6 +6898,7 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
                 target: "host",
                 profile: "dev",
                 compile_time_ms: 5,
+                publishes_to_remote: shareable.get(),
             },
             || {
                 if !staged {
@@ -6410,6 +6935,17 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
     assert_eq!(event.crate_name, "tool");
     assert!(event.store_handed_off);
     assert_eq!(events_built.get(), 1);
+    assert!(seen.publishes_to_remote);
+    // Checkout-bound outputs cannot be uploaded, even by a deferred job.
+    shareable.set(false);
+    assert_eq!(run("macos", true, true), Deferral::Accepted);
+    assert!(
+        !offered
+            .borrow_mut()
+            .take()
+            .expect("offered")
+            .publishes_to_remote
+    );
 
     // A refusal (a full queue, say) declines: the caller stores nothing and
     // runs no dsymutil of its own.
@@ -6444,7 +6980,7 @@ fn a_deferred_bundle_is_offered_under_the_wrappers_lock_and_never_falls_back_to_
     assert!(offered.borrow().is_none());
     let no_executable = crate::compile::CompileResult {
         exit_code: 0,
-        signaled: false,
+        signal: None,
         stdout: String::new(),
         stderr: String::new(),
         pending_stderr: None,
@@ -6656,7 +7192,7 @@ fn materialize_cached_artifact_unpacks_debug_bundle_beside_binary() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -6747,6 +7283,7 @@ fn debug_bundle_round_trip_preserves_dwarf_uuid_on_macos() {
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     let meta = store.get(key).unwrap().unwrap();
@@ -7083,15 +7620,12 @@ printf 'state' > "$incremental/state.bin"
     assert!(unit.try_active(|_| None).is_none());
 }
 
-/// A seed runs after both lookups missed, so it takes a scheduler slot and
-/// records the crate's weight like any miss. The immediate and active lanes
-/// run before any key work and take no slot.
 #[cfg(unix)]
 #[test]
-fn only_an_adaptive_seed_takes_a_scheduler_slot() {
+fn adaptive_compiles_take_slots_but_only_seeds_record_weight() {
     use crate::incremental_policy::LeaseKind;
     assert!(adaptive_lane_takes_permit(LeaseKind::Seed));
-    assert!(!adaptive_lane_takes_permit(LeaseKind::Active));
+    assert!(adaptive_lane_takes_permit(LeaseKind::Active));
     assert!(!adaptive_lane_takes_permit(LeaseKind::Immediate));
 
     let dir = tempfile::tempdir().unwrap();
@@ -7170,11 +7704,26 @@ done
     assert!(unit.observe_build(&key("first"), &fields("source-a")));
     let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
     assert_eq!(compile(seed), 0);
-    assert_eq!(recorded_weights(), 1, "the seed took no slot");
+    assert_eq!(recorded_weights(), 2, "the seed records its unit and crate");
 
+    let samples = || {
+        std::fs::read_dir(&weights)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for entry in std::fs::read_dir(&weights).unwrap() {
+        std::fs::write(entry.unwrap().path(), "1073741824").unwrap();
+    }
+    assert_eq!(compile(unit.try_active(|_| None).unwrap()), 0);
+    assert_eq!(samples(), ["1073741824", "1073741824"]);
+
+    let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
+    std::fs::remove_dir_all(&permits).unwrap();
     std::fs::remove_dir_all(&weights).unwrap();
     assert_eq!(compile(unit.try_active(|_| None).unwrap()), 0);
-    assert_eq!(recorded_weights(), 0, "the active lane took a slot");
+    assert!(std::fs::read_dir(&permits).unwrap().next().is_some());
+    assert_eq!(recorded_weights(), 0, "the active lane recorded a weight");
 }
 
 #[test]
@@ -7320,6 +7869,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 2,
         duplicate_blobs: 2,
         new_blobs: 0,
+        ..Default::default()
     };
     assert!(matches!(event_result_for_store_put(dup), EventResult::Dup));
     // At least one new blob -> Miss.
@@ -7327,6 +7877,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 2,
         duplicate_blobs: 1,
         new_blobs: 1,
+        ..Default::default()
     };
     assert!(matches!(
         event_result_for_store_put(partial),
@@ -7337,6 +7888,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 0,
         duplicate_blobs: 0,
         new_blobs: 0,
+        ..Default::default()
     };
     assert!(matches!(
         event_result_for_store_put(empty),
@@ -7543,6 +8095,7 @@ fn seed_cc_object_entry(store: &Store, cache_key: &str, dir: &Path) {
             "",
             "",
             12,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 }
@@ -7593,6 +8146,7 @@ struct RemoteCheckReplyDaemon {
     #[cfg(unix)]
     recorded: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
     socket_path: PathBuf,
 }
 
@@ -7618,8 +8172,12 @@ impl RemoteCheckReplyDaemon {
             std::fs::create_dir_all(parent).unwrap();
         }
         let name = socket_name(&socket_path).expect("fake remote-check socket name");
-        let listener = ListenerOptions::new()
-            .name(name)
+        let listener = ListenerOptions::new().name(name);
+        // On Windows, shutdown must not depend on connecting to a busy pipe.
+        #[cfg(windows)]
+        let listener =
+            listener.nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept);
+        let listener = listener
             .create_sync()
             .expect("bind fake remote-check daemon");
         let stop = Arc::new(AtomicBool::new(false));
@@ -7635,6 +8193,11 @@ impl RemoteCheckReplyDaemon {
             while !stop_thread.load(Ordering::SeqCst) {
                 let mut stream = match listener.accept() {
                     Ok(stream) => stream,
+                    #[cfg(windows)]
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
                     Err(_) => break,
                 };
                 if stop_thread.load(Ordering::SeqCst) {
@@ -7672,6 +8235,7 @@ impl RemoteCheckReplyDaemon {
             #[cfg(unix)]
             recorded,
             handle: Some(handle),
+            #[cfg(unix)]
             socket_path,
         }
     }
@@ -7684,6 +8248,7 @@ impl RemoteCheckReplyDaemon {
 impl Drop for RemoteCheckReplyDaemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
         let _ = crate::transport::is_reachable(&self.socket_path);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -7747,6 +8312,7 @@ fn remote_demand_wait_includes_success_and_failed_reply() {
             &key,
             "foo.c",
             NegativeReply::ContinueCompile,
+            |_| None,
         );
         assert_eq!(result.is_some(), ok);
         let demands = crate::demand::take();
@@ -7770,7 +8336,8 @@ fn remote_disabled_does_not_create_a_demand_or_wait() {
             &store,
             "key",
             "foo.c",
-            NegativeReply::ContinueCompile
+            NegativeReply::ContinueCompile,
+            |_| None,
         )
         .is_none()
     );
@@ -7826,7 +8393,7 @@ fn remote_acquisition_preserves_negative_reply_policy_and_provenance() {
             serde_json::json!({ "ok": true, "found": found, "prefetched": prefetched }),
         );
         wait_until_reachable(&config.socket_path());
-        let result = acquire_entry(&config, &store, &key, "foo.c", policy);
+        let result = acquire_entry(&config, &store, &key, "foo.c", policy, |_| None);
         assert_eq!(result.as_ref().map(|(_, origin)| *origin), expected);
         if let Some((meta, _)) = result {
             assert_eq!(meta.cache_key, key);
@@ -7852,7 +8419,8 @@ fn remote_acquisition_requires_a_reply_and_readable_entry() {
             &store,
             &key,
             "foo.c",
-            NegativeReply::CheckConcurrentEntry
+            NegativeReply::CheckConcurrentEntry,
+            |_| None,
         )
         .is_none()
     );
@@ -7865,7 +8433,8 @@ fn remote_acquisition_requires_a_reply_and_readable_entry() {
             &store,
             &missing,
             "foo.c",
-            NegativeReply::ContinueCompile
+            NegativeReply::ContinueCompile,
+            |_| None,
         )
         .is_none()
     );
@@ -7876,7 +8445,8 @@ fn remote_acquisition_requires_a_reply_and_readable_entry() {
             &store,
             &key,
             "foo.c",
-            NegativeReply::ContinueCompile
+            NegativeReply::ContinueCompile,
+            |_| None,
         )
         .is_none()
     );
@@ -7903,18 +8473,20 @@ fn clang_cl_debug_does_not_bypass_local_admission() {
 }
 
 #[test]
-fn cc_remote_publication_skips_clang_cl_debug_only() {
+fn cc_remote_publication_skips_clang_cl_debug_and_native_msvc() {
     let gnu = parse_cc(&["gcc", "-c", "foo.c", "-o", "foo.o"]);
     let gnu_debug = parse_cc(&["gcc", "-c", "foo.c", "-o", "foo.o", "-g2"]);
     let cl = parse_cc(&["clang-cl", "-c", "foo.c", "-Fofoo.obj"]);
     let cl_debug = parse_cc(&["clang-cl", "-c", "foo.c", "-Fofoo.obj", "/Z7"]);
     let cl_g = parse_cc(&["clang-cl", "-c", "foo.c", "-Fofoo.obj", "-g"]);
+    let msvc = parse_cc(&["cl.exe", "/c", "foo.c", "/Fofoo.obj", "/Brepro"]);
 
     assert!(cc_publishes_to_remote(&gnu));
     assert!(cc_publishes_to_remote(&gnu_debug));
     assert!(cc_publishes_to_remote(&cl));
     assert!(!cc_publishes_to_remote(&cl_debug));
     assert!(!cc_publishes_to_remote(&cl_g));
+    assert!(!cc_publishes_to_remote(&msvc));
 }
 
 #[test]
@@ -8000,6 +8572,105 @@ fn cc_try_remote_hit_does_not_restore_on_a_remote_miss() {
         !output.exists(),
         "found=false must not restore even when the local store already has the entry"
     );
+}
+
+/// #1946: an `-E` call stores only preprocessor stdout. A `-c` call that
+/// reaches the same entry through the remote must compile, not exit 0
+/// without writing its object.
+#[test]
+fn cc_remote_entry_without_the_object_is_evicted_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
+    let store = Store::open(&config).unwrap();
+    let key = blake3::hash(b"cc-remote-preprocess-only")
+        .to_hex()
+        .to_string();
+    let stdout = dir.path().join("stdout.i");
+    std::fs::write(&stdout, b"# 1 \"t.S\"\n").unwrap();
+    store
+        .put_with_compile_time_independent(
+            &key,
+            "foo.c",
+            &[],
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "",
+            &[(
+                stdout,
+                crate::compiler::cc::CC_STDOUT_STORE_NAME.to_string(),
+            )],
+            "",
+            "",
+            12,
+            crate::store::PutSource::Snapshot,
+        )
+        .unwrap();
+
+    let output = dir.path().join("out.o");
+    let output_arg = output.to_string_lossy().into_owned();
+    let parsed = parse_cc(&["gcc", "-c", "foo.c", "-o", &output_arg]);
+    let daemon = RemoteCheckReplyDaemon::spawn(config.socket_path(), true);
+    wait_until_reachable(&config.socket_path());
+
+    assert_eq!(try_cc_remote_hit(&config, &store, &parsed, &key), None);
+    assert!(daemon.request_count() >= 1);
+    assert!(!output.exists());
+    assert!(
+        store.get(&key).unwrap().is_none(),
+        "the rejected entry is evicted, as a rejected local entry is"
+    );
+}
+
+/// The nvcc remote path applies the local rule too: an entry without the
+/// requested dep-info compiles instead of restoring the object alone.
+#[test]
+fn nvcc_remote_entry_without_requested_depinfo_is_not_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
+    let store = Store::open(&config).unwrap();
+    let key = blake3::hash(b"nvcc-remote-missing-depinfo")
+        .to_hex()
+        .to_string();
+    seed_cc_object_entry(&store, &key, dir.path());
+
+    let output = dir.path().join("out.o");
+    let depinfo = dir.path().join("out.d");
+    let argv: Vec<String> = [
+        "nvcc",
+        "-c",
+        "k.cu",
+        "-o",
+        output.to_str().unwrap(),
+        "-MF",
+        depinfo.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    let parsed = NvccCompiler::with_extra_allowlist_flags(Vec::new())
+        .parse(&argv)
+        .unwrap();
+    let daemon = RemoteCheckReplyDaemon::spawn(config.socket_path(), true);
+    wait_until_reachable(&config.socket_path());
+
+    let exit = nvcc_try_remote_hit(
+        &config,
+        &store,
+        &parsed,
+        &key,
+        "k.cu",
+        "/nvcc-root",
+        std::time::Instant::now(),
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(exit, None);
+    assert!(daemon.request_count() >= 1);
+    assert!(!output.exists());
+    assert!(store.get(&key).unwrap().is_none());
 }
 
 fn cc_handoff<'a>(
@@ -9504,15 +10175,15 @@ fn nvcc_depinfo_rewrite_root_anchors() {
     assert_eq!(nvcc_depinfo_rewrite_root_from_cwd(&parsed, cwd), None);
 }
 
-/// #1015: a fallback wrapper such as sccache keys on the same preprocessor
-/// output, so it would serve the stale object kache just refused to cache.
-/// Only that refusal skips it; other key failures keep the fallback.
 #[test]
 fn only_hidden_input_key_failures_skip_the_fallback() {
-    let hidden = anyhow::Error::new(crate::compiler::cc::CcHiddenInput {
-        construct: ".incbin",
-    });
-    assert!(cc_key_error_skips_fallback(&hidden));
+    use crate::compiler::cc::CcHiddenInput;
+    for input in [
+        CcHiddenInput::AssemblerFile(".incbin"),
+        CcHiddenInput::WallClock,
+    ] {
+        assert!(cc_key_error_skips_fallback(&anyhow::Error::new(input)));
+    }
     assert!(!cc_key_error_skips_fallback(&anyhow::anyhow!(
         "cc -E key probe exited 1"
     )));
@@ -9664,13 +10335,13 @@ fn local_hit_demand_reaches_event_without_remote_wait() {
     let config = test_config(dir.path().join("cache"));
     let store = Store::open(&config).unwrap();
     put_test_entry(&store, dir.path(), "local-demand-key");
-    let before = chrono::Utc::now().timestamp_millis() as u64;
+    let before = jiff::Timestamp::now().as_millisecond() as u64;
     assert!(
         lookup_local_entry(&store, &[], "local-demand-key")
             .unwrap()
             .is_some()
     );
-    let after = chrono::Utc::now().timestamp_millis() as u64;
+    let after = jiff::Timestamp::now().as_millisecond() as u64;
     log_event(
         &config,
         EventInputs::new("/repo", "foo", EventResult::LocalHit, 10)
@@ -9680,7 +10351,7 @@ fn local_hit_demand_reaches_event_without_remote_wait() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].schema, 28);
+    assert_eq!(events[0].schema, 32);
     let demands = &events[0].demands;
     assert_eq!(demands.len(), 1);
     assert_eq!(demands[0].cache_key, "local-demand-key");
@@ -9700,6 +10371,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
         output_blobs: 3,
         duplicate_blobs: 1,
         new_blobs: 2,
+        ..Default::default()
     };
     let hash_stats = FileHashStats {
         cache_hits: 4,
@@ -9729,7 +10401,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
     assert_eq!(event.compile_time_ms, 20);
     assert_eq!(event.size, 30);
     assert_eq!(event.cache_key, "cache-key");
-    assert_eq!(event.schema, 28);
+    assert_eq!(event.schema, 32);
     assert_eq!(event.key_ms, 40);
     assert_eq!(event.key_hash_hits, 4);
     assert_eq!(event.key_hash_misses, 5);
@@ -9772,12 +10444,15 @@ fn an_event_carries_its_invocations_key_record() {
             EventInputs::new("/repo", "foo", EventResult::Passthrough, 1).key_record(key_record),
         )
     };
+    let tainted = std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])]);
     let key = crate::cache_key::KeyOutputs {
         fields: Some(map("args", "aaaa")),
+        path_tainted_fields: tainted.clone(),
         env_deps: Some(map("MODE", "eeee")),
         externs: Some(map("dep", "dddd")),
         extern_units: Some(map("dep", "uuuu")),
         unit_id: Some("self".to_string()),
+        unit_metadata: Some("meta".to_string()),
         ..Default::default()
     };
     let mut record = KeyEventRecord::default();
@@ -9799,11 +10474,17 @@ fn an_event_carries_its_invocations_key_record() {
     assert_eq!(events[1].key_env_deps, None);
     assert_eq!(events[2].key_env_deps, Some(map("MODE", "eeee")));
     assert_eq!(events[3].key_env_deps, None);
+    // Recorded with the group digests, `explain_miss` or not.
+    assert_eq!(events[0].path_tainted_fields, tainted);
+    assert!(events[1].path_tainted_fields.is_empty());
+    assert_eq!(events[2].path_tainted_fields, tainted);
+    assert_eq!(events[3].path_tainted_fields, tainted);
     assert_eq!(events[0].key_fields, map("args", "aaaa"));
     assert!(events[0].key_externs_recorded);
     assert_eq!(events[0].key_externs, map("dep", "dddd"));
     assert_eq!(events[0].extern_units, map("dep", "uuuu"));
     assert_eq!(events[0].unit_id, "self");
+    assert_eq!(events[0].unit_metadata, "meta");
     assert!(events[1].key_fields.is_empty(), "no key, no record");
     assert!(!events[1].key_externs_recorded);
     assert_eq!(events[2].key_fields, map("args", "aaaa"));
@@ -9811,6 +10492,7 @@ fn an_event_carries_its_invocations_key_record() {
     assert_eq!(events[3].key_fields, map("args", "aaaa"));
     assert!(!events[3].key_externs_recorded);
     assert!(events[3].unit_id.is_empty());
+    assert!(events[3].unit_metadata.is_empty());
 }
 
 #[test]
@@ -9847,7 +10529,7 @@ fn log_event_records_the_wrapper_phase_accumulators() {
 
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     let event = &events[0];
-    assert_eq!(event.schema, 28);
+    assert_eq!(event.schema, 32);
     // Whatever other tests add is real time, far under the next band.
     for (name, value, floor, fed) in [
         ("startup_ms", event.startup_ms, before[0], STARTUP_MS),
@@ -9973,6 +10655,7 @@ fn log_event_persists_same_key_lookup_rejection() {
                 output_blobs: 2,
                 duplicate_blobs: 0,
                 new_blobs: 2,
+                ..Default::default()
             })
             .lookup_rejection(
                 "matching entry lacks dep-info required by this invocation".to_string(),
@@ -9983,7 +10666,7 @@ fn log_event_persists_same_key_lookup_rejection() {
     let event = &events[0];
     assert_eq!(event.result, EventResult::Miss);
     assert_eq!(event.cache_key, "same-key");
-    assert_eq!(event.schema, 28);
+    assert_eq!(event.schema, 32);
     assert_eq!(
         event.lookup_rejection,
         "matching entry lacks dep-info required by this invocation"
@@ -10010,6 +10693,7 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
         output_blobs: 1,
         duplicate_blobs: 0,
         new_blobs: 1,
+        ..Default::default()
     };
     let write = |result, put| {
         log_event(
@@ -10037,6 +10721,49 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
     assert!(events.iter().all(|event| event.daemon_store_ms == 0));
 }
 
+#[test]
+fn store_events_carry_the_store_parts_and_the_time_around_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let ms = std::time::Duration::from_millis;
+    log_event(
+        &config,
+        EventInputs::new("/repo", "foo", EventResult::Miss, 200)
+            .store_ms(90)
+            .store_put(StorePutResult {
+                output_blobs: 1,
+                new_blobs: 1,
+                stage: ms(11),
+                hash: ms(12),
+                publish: ms(13),
+                index: ms(14),
+                lock_wait: ms(15),
+                durability: ms(16),
+                ..Default::default()
+            })
+            .store_prepare_ms(7)
+            .debug_bundle_ms(8)
+            .post_store_ms(9),
+    );
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    let event = &events[0];
+    assert_eq!(event.schema, 32);
+    assert_eq!(
+        [
+            event.store_prepare_ms,
+            event.debug_bundle_ms,
+            event.store_stage_ms,
+            event.store_hash_ms,
+            event.store_publish_ms,
+            event.store_index_ms,
+            event.store_lock_wait_ms,
+            event.store_durability_ms,
+            event.post_store_ms,
+        ],
+        [7, 8, 11, 12, 13, 14, 15, 16, 9]
+    );
+}
+
 /// `verify_compare` (schema 16) is read from the hit-qualification stash.
 /// Empty when verify did not run; the class string when it did.
 #[test]
@@ -10053,7 +10780,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
             .keyed("hit-key", 0, FileHashStats::default()),
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
-    assert_eq!(events[0].schema, 28);
+    assert_eq!(events[0].schema, 32);
     assert_eq!(events[0].result, EventResult::LocalHit);
     assert!(
         events[0].verify_compare.is_empty(),
@@ -10071,7 +10798,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[1].schema, 28);
+    assert_eq!(events[1].schema, 32);
     assert_eq!(
         events[1].verify_compare,
         "content: libfoo.rlib (byte mismatch)"
@@ -10167,6 +10894,7 @@ fn names(items: &[&str]) -> Vec<String> {
 
 #[test]
 fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
+    const OWN: Option<&str> = Some("mylib-0123");
     let rustc_own = [
         "/",
         "//",
@@ -10180,7 +10908,7 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
     let mut candidates = names(&rustc_own);
     candidates.extend(names(&["util.o", "libfoo.a"]));
     assert_eq!(
-        unaudited_bundled_member(&names(&rustc_own), &[], &candidates),
+        unaudited_bundled_member(&names(&rustc_own), &[], &candidates, OWN),
         None,
         "rustc's own members are never foreign"
     );
@@ -10191,12 +10919,12 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
         members
     };
     assert_eq!(
-        unaudited_bundled_member(&with(&["util.o"]), &names(&["util.o"]), &candidates),
+        unaudited_bundled_member(&with(&["util.o"]), &names(&["util.o"]), &candidates, OWN),
         None,
         "a keyed archive covers its member"
     );
     assert_eq!(
-        unaudited_bundled_member(&with(&["libfoo.a"]), &[], &candidates),
+        unaudited_bundled_member(&with(&["libfoo.a"]), &[], &candidates, OWN),
         Some("libfoo.a".to_string()),
         "a packed +whole-archive library matches its file name"
     );
@@ -10204,16 +10932,37 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
         unaudited_bundled_member(
             &with(&["util.o", "util.o"]),
             &names(&["util.o"]),
-            &candidates
+            &candidates,
+            OWN
         ),
         Some("util.o".to_string()),
         "one keyed name covers one member"
     );
     assert_eq!(
-        unaudited_bundled_member(&with(&["other.o"]), &[], &candidates),
+        unaudited_bundled_member(&with(&["other.o"]), &[], &candidates, OWN),
         None,
         "a member no candidate holds came from elsewhere"
     );
+}
+
+/// A Rust staticlib's objects are named like rustc's own codegen units. Only
+/// the unit's output stem tells them apart.
+#[test]
+fn a_bundled_rust_staticlibs_codegen_units_are_not_the_units_own() {
+    let own = "mylib-0123.mylib.a1b2-cgu.0.rcgu.o";
+    assert!(is_rustc_rlib_member(own, Some("mylib-0123")));
+    assert!(is_rustc_rlib_member(own, None));
+    for foreign in [
+        "native-4567.native.c3d4-cgu.0.rcgu.o",
+        "native-4567.native.c3d4-cgu.0.rcgu.dwo",
+        "mylib-01234.native.c3d4-cgu.0.rcgu.o",
+    ] {
+        assert!(
+            !is_rustc_rlib_member(foreign, Some("mylib-0123")),
+            "{foreign}"
+        );
+    }
+    assert!(is_rustc_rlib_member("lib.rmeta", Some("mylib-0123")));
 }
 
 /// A GNU `ar` archive of short-named members, each holding `data` (of
@@ -10331,6 +11080,59 @@ fn unaudited_native_bundle_reads_the_rlib_and_its_native_dirs() {
         None,
         "candidates are read only for an uncovered member"
     );
+}
+
+/// Two archives the audit once missed: a `+verbatim` library with a name of
+/// its own, and a Rust staticlib, whose objects look like rustc's.
+#[test]
+fn bundle_audit_sees_verbatim_names_and_rust_staticlibs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let args = rustc_args(&[
+        "rustc",
+        "--crate-name=m",
+        "src/lib.rs",
+        "--crate-type=lib",
+        "-Cextra-filename=-1",
+    ]);
+    // `ar_archive` writes member names of at most 15 bytes.
+    for (file, member) in [("value.blob", "value.o"), ("libr.a", "r-9.0.rcgu.o")] {
+        let archive = out.join(file);
+        std::fs::write(&archive, ar_archive(&[member])).unwrap();
+        let artifacts = rlib_artifacts(
+            dir.path(),
+            &[
+                ("lib.rmeta", b"xx"),
+                ("m-1.0.rcgu.o", b"xx"),
+                (member, b"xx"),
+            ],
+        );
+        let unkeyed = keyed_native(vec![], vec![], vec![out.clone()]);
+        assert_eq!(
+            unaudited_native_bundle(&args, &artifacts, &unkeyed).unwrap(),
+            Some(member.to_string()),
+            "{file}"
+        );
+        let keyed = keyed_native(
+            vec![archive.clone()],
+            vec![(archive.clone(), false)],
+            vec![out.clone()],
+        );
+        assert_eq!(
+            unaudited_native_bundle(&args, &artifacts, &keyed).unwrap(),
+            None,
+            "{file}"
+        );
+        // The scan hashed it with no `-l` naming it.
+        let scanned = keyed_native(vec![archive.clone()], vec![], vec![out.clone()]);
+        assert_eq!(
+            unaudited_native_bundle(&args, &artifacts, &scanned).unwrap(),
+            None,
+            "{file}"
+        );
+        std::fs::remove_file(&archive).unwrap();
+    }
 }
 
 /// A keyed archive accounts only for the members the rlib takes from it.
@@ -11823,6 +12625,7 @@ fn a_failed_discovery_backs_off_and_a_success_clears_it() {
         namespace: None,
         cargo_lock_deps: Vec::new(),
         identity_key: None,
+        manifest_key: None,
         lock_path: None,
     };
     // The marker's lock is shared with every process that inherited its
@@ -12045,6 +12848,25 @@ fn refresh_session_marker_extends_own_session_but_never_clobbers_newer() {
 }
 
 #[test]
+fn refresh_session_marker_leaves_a_recently_touched_marker_alone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = test_config(dir.path().to_path_buf());
+    let root = "/ws";
+    let marker = session_marker_path(&config, root);
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let recent = now_epoch_secs() - (SESSION_REFRESH_SECS - 5);
+    std::fs::write(&marker, format!("v1 {recent} mine")).unwrap();
+    refresh_session_marker(&config, root, "mine");
+    let (ts, _) = parse_session_marker(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+    assert_eq!(ts, recent);
+    let stale = now_epoch_secs() - SESSION_REFRESH_SECS;
+    std::fs::write(&marker, format!("v1 {stale} mine")).unwrap();
+    refresh_session_marker(&config, root, "mine");
+    let (ts, _) = parse_session_marker(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+    assert!(ts > stale);
+}
+
+#[test]
 fn mint_session_id_is_opaque_and_distinct() {
     // A tight loop is the point: it drives the interval between calls below
     // the clock's resolution, which is exactly the case where the old
@@ -12248,11 +13070,16 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
 
     put("no_daemon", b"artifact-one");
     assert_eq!(store.pending_durability().unwrap(), 1);
-    flush_or_hand_off_durability(&config, &store, "no_daemon");
+    let mut flushed = StorePutResult::default();
+    flush_or_hand_off_durability(&config, &store, "no_daemon", &mut flushed);
     assert_eq!(
         store.pending_durability().unwrap(),
         0,
         "without a daemon the entry is flushed here"
+    );
+    assert!(
+        flushed.durability > std::time::Duration::ZERO,
+        "{flushed:?}"
     );
 
     // A listening socket: the daemon owns the flush, so this leaves the
@@ -12266,21 +13093,40 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
     config.socket_path_override = Some(socket);
     put("with_daemon", b"artifact-two");
     assert_eq!(store.pending_durability().unwrap(), 1);
-    flush_or_hand_off_durability(&config, &store, "with_daemon");
+    let mut handed_off = StorePutResult::default();
+    flush_or_hand_off_durability(&config, &store, "with_daemon", &mut handed_off);
     assert_eq!(
         store.pending_durability().unwrap(),
         1,
         "a reachable daemon is left to flush it"
     );
+    assert_eq!(handed_off, StorePutResult::default());
     drop(listener);
 
     config.deferred_durability = false;
-    flush_or_hand_off_durability(&config, &store, "with_daemon");
+    flush_or_hand_off_durability(
+        &config,
+        &store,
+        "with_daemon",
+        &mut StorePutResult::default(),
+    );
     assert_eq!(
         store.pending_durability().unwrap(),
         1,
         "the switch being off says nothing about an entry already pending"
     );
+}
+
+#[test]
+fn a_key_outlives_its_compile_only_when_inputs_and_toolchain_held() {
+    assert!(!cc_key_outlived_compile(false, || false));
+    assert!(
+        cc_key_outlived_compile(false, || true),
+        "a toolchain root that resolves differently"
+    );
+    assert!(cc_key_outlived_compile(true, || false));
+    // The driver is not asked once an input has moved.
+    assert!(cc_key_outlived_compile(true, || unreachable!()));
 }
 
 #[test]
@@ -12346,6 +13192,205 @@ fn a_deferred_cc_compile_is_stored_unless_a_peer_beat_it_or_an_input_moved() {
         "never over a compile's own outputs"
     );
     assert!(!cc_restore_committed(true, false));
+}
+
+#[cfg(unix)]
+#[test]
+fn native_msvc_read_set_restores_an_object_and_detects_a_shadowing_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let compiler = root.join("cl.exe");
+    let object = root.join("unit.obj");
+    let calls = root.join("compiles");
+    let earlier = root.join("earlier");
+    let later = root.join("later");
+    for include in [&earlier, &later] {
+        std::fs::create_dir(include).unwrap();
+    }
+    std::fs::write(later.join("value.h"), "#define VALUE 1\n").unwrap();
+    std::fs::write(
+        root.join("unit.c"),
+        "#include <value.h>\nint value = VALUE;\n",
+    )
+    .unwrap();
+    for name in ["c1.dll", "c1xx.dll", "c2.dll"] {
+        std::fs::write(root.join(name), name).unwrap();
+    }
+    kache_fs::testutil::write_executable(
+        &compiler,
+        r#"#!/bin/sh
+# Shell builtins only: the Nix build sandbox has no cat.
+deps= output= source= includes=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        /EP)
+            pass=; read -r pass < "${0%/*}/c2.dll" || :
+            if [ "$pass" = unsupported ]; then
+                printf 'const char *stamp[] = {"Nov 19", "20:30", "2026"};\n'
+            else
+                printf 'const char *stamp[] = {"1", "1", "1"};\n'
+            fi
+            exit 0
+            ;;
+        /sourceDependencies) shift; deps=$1 ;;
+        /Fo*) output=${1#/Fo} ;;
+        *.c) source=$1 ;;
+    esac
+    shift
+done
+case "$source" in
+    probe.c) printf 'probe' > "$output" ;;
+    unit.c)
+        if [ -n "$deps" ] && [ -f reject-capture ]; then exit 9; fi
+        if [ -f reject-plain ]; then printf 'run\n' >> errors; exit 11; fi
+        header="$PWD/later/value.h"
+        if [ -f "$PWD/earlier/value.h" ]; then header="$PWD/earlier/value.h"; fi
+        includes="\"$header\""
+        printf 'run\n' >> compiles
+        IFS= read -r line < "$header"
+        printf '%s\n' "$line" > "$output"
+        ;;
+    *) exit 1 ;;
+esac
+if [ -n "$deps" ]; then
+    printf '{"Version":"1.2","Data":{"Source":"%s/%s","Includes":[%s]}}' "$PWD" "$source" "$includes" > "$deps"
+fi
+"#,
+    );
+
+    let mut config = test_config(root.join("cache"));
+    config.deferred_discovery = true;
+    config.min_store_compile_ms = 0;
+    config.remote = Some(crate::config::RemoteConfig {
+        restore_max_size: kache_config::config::DEFAULT_RESTORE_MAX_SIZE,
+        prefix: "artifacts".to_owned(),
+        backend: crate::config::RemoteBackendConfig::Filesystem(
+            crate::config::FilesystemRemoteConfig {
+                root: root.join("remote"),
+                atomic_write_dir: root.join("staging"),
+            },
+        ),
+    });
+    let env = crate::invocation::InvocationEnv::from_parts(
+        [
+            ("PATH", std::ffi::OsString::from("/usr/bin:/bin")),
+            ("INCLUDE", std::env::join_paths([&earlier, &later]).unwrap()),
+            ("KACHE_CACHE_DIR", config.cache_dir.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let args = [
+        compiler.to_str().unwrap(),
+        "/c",
+        "/Brepro",
+        "/Z7",
+        "/Founit.obj",
+        "unit.c",
+    ]
+    .map(str::to_owned);
+    let compile = || assert_eq!(run_cc_for(&config, &args, &env).unwrap(), 0);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&object).unwrap(),
+        "#define VALUE 1\n"
+    );
+    std::fs::remove_file(&object).unwrap();
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&object).unwrap(),
+        "#define VALUE 1\n"
+    );
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "run\n");
+
+    // /Brepro fixes time independently of the environment. Both lookups must
+    // restore the existing object without another compiler or read-set capture.
+    for (name, value) in [
+        ("SOURCE_DATE_EPOCH", "1700000000"),
+        ("KACHE_CC_SOURCE_DATE_EPOCH", "passthrough"),
+    ] {
+        let mut changed = env.clone();
+        changed.set(name, value);
+        std::fs::remove_file(&object).unwrap();
+        assert_eq!(run_cc_for(&config, &args, &changed).unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(&object).unwrap(),
+            "#define VALUE 1\n"
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "run\n", "{name}");
+    }
+
+    std::fs::write(earlier.join("value.h"), "#define VALUE 2\n").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&object).unwrap(),
+        "#define VALUE 2\n"
+    );
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "run\nrun\n");
+    std::fs::remove_file(&object).unwrap();
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "run\nrun\n",
+        "the cached capture capability allows recording the new read set"
+    );
+
+    std::fs::write(root.join("c2.dll"), "updated compiler pass").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    compile();
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "run\nrun\nrun\n");
+
+    std::fs::write(root.join("reject-capture"), "").unwrap();
+    std::fs::write(earlier.join("value.h"), "#define VALUE 3\n").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&object).unwrap(),
+        "#define VALUE 3\n",
+        "an injection failure retries the original compile"
+    );
+    std::fs::remove_file(&object).unwrap();
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "run\nrun\nrun\nrun\nrun\n",
+        "a compile without a captured read set must not be cached"
+    );
+
+    std::fs::remove_file(root.join("reject-capture")).unwrap();
+    std::fs::write(root.join("c2.dll"), "unsupported").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    compile();
+    std::fs::remove_file(&object).unwrap();
+    compile();
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        "run\n".repeat(7),
+        "an unsupported toolset must not cache objects"
+    );
+    std::fs::write(root.join("reject-plain"), "").unwrap();
+    std::fs::remove_file(&object).unwrap();
+    assert_eq!(run_cc_for(&config, &args, &env).unwrap(), 11);
+    assert_eq!(
+        std::fs::read_to_string(root.join("errors")).unwrap(),
+        "run\n",
+        "an uninstrumented failure must not run the compiler twice"
+    );
+
+    let fallback = root.join("fallback");
+    kache_fs::testutil::write_executable(&fallback, "#!/bin/sh\nprintf attempted > fallback-ran\n");
+    config.fallback = Some(fallback.to_str().unwrap().to_owned());
+    let mut unsupported = args.to_vec();
+    unsupported.push("/Zi".to_owned());
+    assert_eq!(run_cc_for(&config, &unsupported, &env).unwrap(), 11);
+    assert!(!root.join("fallback-ran").exists());
 }
 
 #[test]
@@ -12418,6 +13463,72 @@ fn wait_flight_ready(dir: &std::path::Path, child: &mut std::process::Child) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(ready.exists(), "scheduler fixture did not become ready");
+}
+
+/// The owner dies before publishing. All four peers must have actually found
+/// the flight held before we kill it. The winner publishes a fixture rlib.
+#[test]
+fn admit_scheduler_miss_recovers_once_after_owner_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate_name = "seed";
+    let key = "recovery-key";
+    let mut child = spawn_flight_holder(dir.path(), crate_name, key);
+    wait_flight_ready(dir.path(), &mut child);
+
+    let (waiting, blocked) = std::sync::mpsc::channel();
+    let (done, results) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let cache = dir.path().to_path_buf();
+        let waiting = waiting.clone();
+        let done = done.clone();
+        workers.push(std::thread::spawn(move || {
+            let config = test_config(cache.clone());
+            let store = Store::open(&config).unwrap();
+            let args = rustc_args(&["rustc", "--crate-name", crate_name, "lib.rs"]);
+            scheduler::COMPILE_WAIT_OBSERVER.set(Some(waiting));
+            let (guard, hit) = admit_scheduler_miss_with(
+                &config,
+                key,
+                FlightIdentity::rustc(crate_name, &["lib".into()], false),
+                crate_name,
+                false,
+                || rustc_diagnostics::usable_entry(&store, &args, key, &[]).unwrap(),
+            );
+            // A peer can publish between a failed recheck and admission.
+            // The key claim then finds its entry, just as in the wrapper.
+            let (compiled, meta) = if let Some((_, meta)) = hit {
+                assert!(guard.is_empty());
+                (false, meta)
+            } else {
+                assert!(!guard.is_empty());
+                match claim_rustc_build(&store, &args, key, &[]).unwrap() {
+                    RustcClaim::Acquired(_lock) => (true, seed_store_entry(&cache, key).2),
+                    RustcClaim::Committed(_, meta) => (false, *meta),
+                    RustcClaim::Contended => panic!("two peers admitted at once"),
+                }
+            };
+            assert_eq!(meta.cache_key, key);
+            assert_eq!(meta.stdout, "stdout-diag");
+            done.send(compiled).unwrap();
+        }));
+    }
+    drop(waiting);
+    drop(done);
+    let timeout = std::time::Duration::from_secs(8);
+    let all_blocked = (0..4).all(|_| blocked.recv_timeout(timeout).is_ok());
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(all_blocked, "four peers must wait on the original owner");
+
+    let mut compiles = 0;
+    for _ in 0..4 {
+        compiles += usize::from(results.recv_timeout(timeout).expect("peer did not recover"));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(compiles, 1, "one peer must replace the killed owner");
 }
 
 #[test]
@@ -12971,7 +14082,7 @@ fn a_passthrough_reason_is_classified_on_the_event() {
         EventInputs::new("/repo", "foo.c", EventResult::Passthrough, 10)
             .passthrough_reason("unsupported|cc link mode".to_string()),
     );
-    assert_eq!(event.schema, 28);
+    assert_eq!(event.schema, 32);
     assert_eq!(event.miss_reason, crate::events::MissReason::Unsupported);
     let hit = super::build_event_details(
         &config,
@@ -13086,7 +14197,7 @@ fn a_read_only_store_restores_by_copy() {
             &[],
             &*platform,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
         )
         .unwrap();
     };
@@ -13165,7 +14276,7 @@ fn readonly_metadata_restores_honor_private_creation_permissions() {
         &[],
         &*platform,
         "test private metadata restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
     let metadata = std::fs::metadata(&target).unwrap();
@@ -13236,7 +14347,7 @@ fn readonly_restore_keeps_executable_and_transformed_file_modes() {
             &[],
             &*platform,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
         )
         .unwrap();
         let target_meta = std::fs::metadata(&target).unwrap();
@@ -13298,7 +14409,7 @@ fn rebuilt_event_uses_actual_outputs_for_success_even_without_store() {
                 .store_error("cannot store".into())
                 .rebuilt(true, &artifacts, Some("cargo-package-name".into())),
         );
-        assert_eq!(event.schema, 28);
+        assert_eq!(event.schema, 32);
         assert_eq!(event.rebuilt_package.as_deref(), Some("cargo-package-name"));
         assert_eq!(
             event.rebuilt_fingerprint.as_deref(),
@@ -13530,7 +14641,7 @@ fn cc_successful_compile_and_handoff_preserve_actual_rebuilt_outputs() {
     let mut config = test_config(dir.path().join("cache"));
     config.deferred_discovery = false;
     config.daemon_publish = true;
-    std::fs::create_dir_all(&config.cache_dir).unwrap();
+    crate::daemon::prepare_daemon_socket_dir(&config, &config.socket_path()).unwrap();
     let run_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -14472,7 +15583,7 @@ fn restore_paths_honor_configured_debug_bundle_budget() {
             &[],
             &*host,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
         );
         if cap == 63 {
             assert!(format!("{:#}", result.unwrap_err()).contains("63-byte extraction cap"));
@@ -14602,7 +15713,7 @@ fn cancelled_scheduler_waits_reach_error_events_without_spawning_compilers() {
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.result, EventResult::Error);
-        assert_eq!(event.schema, 28);
+        assert_eq!(event.schema, 32);
         assert_eq!(event.exit_code, None, "there was no compiler exit");
         assert!(event.passthrough_reason.is_empty());
         assert!(
@@ -14758,14 +15869,19 @@ fn preparation_records_whether_a_fresh_unit_looked_for_a_donor() {
     let _cache = crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
     let compiler = root.join("rustc-mock");
     kache_fs::testutil::write_executable(&compiler, "#!/bin/sh\nprintf 'rustc 1.99.0 (test)\\n'\n");
+    let older = root.join("rustc-older");
+    kache_fs::testutil::write_executable(&older, "#!/bin/sh\nprintf 'rustc 1.97.0 (test)\\n'\n");
     let missing = root.join("gone/target/debug");
-    // (automatic seeding, explicit donor, unstable) -> attempt
-    for (case, (automatic, explicit, unstable, expected)) in [
-        (false, false, true, NotTried),
-        (false, true, false, NotTried),
-        (false, true, true, NoDonor),
-        (true, false, false, NoDonor),
-        (true, true, false, NoDonor),
+    // An explicit donor and unstable mode cannot override disabled seeding.
+    for (case, (compiler, enabled, explicit, unstable, expected)) in [
+        (&compiler, false, false, true, NotTried),
+        (&compiler, false, true, false, NotTried),
+        (&compiler, false, true, true, NotTried),
+        (&compiler, true, false, false, NoDonor),
+        (&compiler, true, true, false, NoDonor),
+        (&older, true, true, false, NoDonor),
+        (&older, true, false, false, NotTried),
+        (&older, false, true, true, NotTried),
     ]
     .into_iter()
     .enumerate()
@@ -14787,14 +15903,14 @@ fn preparation_records_whether_a_fresh_unit_looked_for_a_donor() {
         .unwrap();
         let unit = crate::incremental_policy::AdaptiveUnit::eligible(&args, b"guard").unwrap();
         let mut config = test_config(root.join("cache"));
-        config.seed_incremental = automatic;
+        config.seed_incremental = enabled;
         config.unstable = unstable;
         config.incremental_seed_from = explicit.then(|| missing.clone());
         let mut lease = unit.try_immediate().unwrap();
         let (_, attempt) = super::prepare_worktree_compiler_args(&config, &args, &mut lease);
         assert_eq!(
             attempt, expected,
-            "automatic={automatic} explicit={explicit} unstable={unstable}"
+            "enabled={enabled} explicit={explicit} unstable={unstable}"
         );
     }
 }
@@ -14819,4 +15935,226 @@ fn the_active_dependency_check_names_why_it_kept_the_private_compile() {
         "no artifacts"
     );
     assert_eq!(externs_check_outcome(true, false, &[]), "no artifacts");
+}
+
+#[test]
+fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
+    let rustc = |extra: &[&str]| {
+        let mut argv = vec!["rustc", "--crate-name", "app", "src/main.rs"];
+        argv.extend_from_slice(extra);
+        RustcArgs::parse(&argv.iter().map(|a| (*a).to_string()).collect::<Vec<_>>()).unwrap()
+    };
+    let check_bin = rustc(&["--crate-type", "bin", "--emit=dep-info,metadata"]);
+    let check_test = rustc(&["--test", "--emit=dep-info,metadata"]);
+    let build_bin = rustc(&["--crate-type", "bin", "--emit=dep-info,link"]);
+    let build_test = rustc(&["--test", "--emit=link=target/app"]);
+    let default_emit = rustc(&["--crate-type", "bin"]);
+    let check_lib = rustc(&["--crate-type", "lib", "--emit=dep-info,metadata"]);
+
+    for args in [&build_bin, &build_test, &default_emit] {
+        assert!(skips_uncached_executable(args, false), "{:?}", args.emit);
+        assert!(!skips_uncached_executable(args, true), "{:?}", args.emit);
+    }
+    for args in [&check_bin, &check_test, &check_lib] {
+        assert!(!skips_uncached_executable(args, false), "{:?}", args.emit);
+    }
+}
+
+#[test]
+fn only_complete_loose_bundles_with_all_object_occurrences_get_the_coff_key() {
+    let out = names(&["/", "lib.rmeta", "one.obj", "one.obj", "extra.obj"]);
+    assert!(certifies_loose_coff(
+        &out,
+        &names(&["/", "/", "//", "one.obj", "one.obj"])
+    ));
+    assert!(!certifies_loose_coff(
+        &out,
+        &names(&["one.obj", "one.obj", "one.obj"])
+    ));
+    assert!(!certifies_loose_coff(
+        &out,
+        &names(&["one.obj", "missing.obj"])
+    ));
+    assert!(!certifies_loose_coff(&out, &names(&["/", "//"])));
+}
+
+/// An rlib that bundles nothing (`-lstatic:-bundle=lua5.3`, as mlua-sys
+/// links lua) gets the loose key only when it carries no native member. A
+/// bundled library still needs every object it holds in the rlib.
+#[test]
+fn an_rlib_that_bundles_nothing_is_certified_only_without_native_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("lua5.3.lib");
+    std::fs::write(&archive, ar_archive(&["lapi.obj", "lcode.obj"])).unwrap();
+    let dirs = vec![temp.path().to_owned()];
+    let unbundled = keyed_native(vec![archive.clone()], Vec::new(), dirs.clone());
+    let bundled = keyed_native(vec![archive.clone()], vec![(archive, false)], dirs);
+    let args = rustc_args(&["rustc", "lib.rs", "--crate-type", "rlib"]);
+    let check = |deps, entries: &[(&str, &[u8])]| {
+        let artifacts = rlib_artifacts(temp.path(), entries);
+        let mut loose = false;
+        let audit = audit_native_bundle(&args, &artifacts, deps, Some(&mut loose)).unwrap();
+        (audit, loose)
+    };
+    assert_eq!(check(&unbundled, &[("lib.rmeta", b"xx")]), (None, true));
+    assert_eq!(
+        check(&unbundled, &[("lib.rmeta", b"xx"), ("unit.rcgu.o", b"xx")]),
+        (None, true)
+    );
+    // The ordinary audit filters these names as DLL imports. That cannot
+    // prove the rlib contains only rustc output.
+    assert_eq!(
+        check(
+            &unbundled,
+            &[("lua.dll", b"\0\0\xff\xff"), ("lua.dll", b"xx")]
+        ),
+        (None, false)
+    );
+    assert_eq!(
+        check(&unbundled, &[("lua.lib", b"!<arch>\n")]),
+        (None, false)
+    );
+    // A member the scanned archive could have supplied keeps the raw key.
+    assert_eq!(
+        check(&unbundled, &[("lib.rmeta", b"xx"), ("lapi.obj", b"xx")]),
+        (None, false)
+    );
+    assert_eq!(
+        check(&bundled, &[("lib.rmeta", b"xx"), ("lapi.obj", b"xx")]),
+        (None, false)
+    );
+}
+
+#[test]
+fn loose_coff_proof_inspects_original_rlib_members_before_import_filtering() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("dep.lib");
+    std::fs::write(&archive, ar_archive(&["one.obj"])).unwrap();
+    let deps = keyed_native(
+        vec![archive.clone()],
+        vec![(archive, false)],
+        vec![temp.path().to_owned()],
+    );
+    let args = rustc_args(&["rustc", "lib.rs", "--crate-type", "rlib"]);
+    let check = |entries: &[(&str, &[u8])]| {
+        let artifacts = rlib_artifacts(temp.path(), entries);
+        let mut loose = false;
+        assert_eq!(
+            audit_native_bundle(&args, &artifacts, &deps, Some(&mut loose)).unwrap(),
+            None
+        );
+        loose
+    };
+    assert!(check(&[("one.obj", b"xx")]));
+    for packed in ["other.lib", "libother.a"] {
+        assert!(!check(&[("one.obj", b"xx"), (packed, b"!<arch>\n")]));
+        assert!(!check(&[
+            ("one.obj", b"xx"),
+            (packed, b"\0\0\xff\xff"),
+            (packed, b"!<arch>\n")
+        ]));
+    }
+}
+
+#[test]
+fn only_a_registry_package_names_its_version_for_eviction() {
+    let env = |manifest: &str| {
+        crate::invocation::InvocationEnv::from_parts(
+            [
+                ("CARGO_MANIFEST_DIR", manifest),
+                ("CARGO_PKG_NAME", "itoa"),
+                ("CARGO_PKG_VERSION", "1.0.11"),
+            ],
+            None,
+            None,
+            std::env::temp_dir(),
+        )
+    };
+    let registry = "/h/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/itoa-1.0.11";
+    assert_eq!(
+        registry_package(&env(registry)).as_deref(),
+        Some("itoa@1.0.11")
+    );
+    assert_eq!(registry_package(&env("/work/itoa")), None);
+    assert_eq!(
+        registry_package(&env("/h/.cargo/git/checkouts/itoa-1/abc")),
+        None
+    );
+    let unnamed = crate::invocation::InvocationEnv::from_parts(
+        [("CARGO_MANIFEST_DIR", registry)],
+        None,
+        None,
+        std::env::temp_dir(),
+    );
+    assert_eq!(registry_package(&unnamed), None);
+}
+
+#[test]
+fn only_an_automatic_donor_search_reads_the_seed_store() {
+    assert!(reads_seed_store(true, false));
+    assert!(!reads_seed_store(true, true));
+    assert!(!reads_seed_store(false, false));
+    assert!(!reads_seed_store(false, true));
+}
+
+#[test]
+fn primary_units_and_dependency_cleanup_independently_require_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    let mut args = eligible_incremental_args(&dir, "client");
+    args.is_primary = false;
+    config.clean_incremental = true;
+    assert!(needs_rustc_store(&config, &args));
+    config.clean_incremental = false;
+    assert!(!needs_rustc_store(&config, &args));
+    config.clean_incremental = true;
+    args.incremental = None;
+    assert!(!needs_rustc_store(&config, &args));
+    args.is_primary = true;
+    assert!(needs_rustc_store(&config, &args));
+}
+
+#[cfg(unix)]
+#[test]
+fn recorded_rustc_identity_comes_from_the_inner_compiler_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let rustc = dir.path().join("rustc");
+    kache_fs::testutil::write_executable(
+        &rustc,
+        "#!/bin/sh\necho 'rustc 1.100.0 (fixture 2026-12-30)'\necho 'binary: rustc'\n",
+    );
+    let mut args = rustc_args(&["rustc", "--crate-name", "fixture", "src/main.rs"]);
+    args.rustc = dir.path().join("missing");
+    assert_eq!(rustc_identity_for(&args), None);
+    args.inner_rustc = Some(rustc.clone());
+    let expected = "1.100.0 (fixture 2026-12-30)";
+    assert_eq!(rustc_identity_for(&args).as_deref(), Some(expected));
+    args.inner_rustc = None;
+    args.rustc = rustc;
+    assert_eq!(rustc_identity_for(&args).as_deref(), Some(expected));
+}
+
+#[test]
+fn active_dependency_lookup_hashes_the_actual_artifact_within_budget_and_reuses_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let mut args = eligible_incremental_args(&dir, "client");
+    let dep = dir.path().join("libdemo.rlib");
+    std::fs::write(&dep, b"one").unwrap();
+    args.externs = vec![crate::args::ExternDep {
+        name: "demo".into(),
+        path: Some(dep.clone()),
+    }];
+    let mut opened = None;
+    assert_eq!(current_externs_field(&config, &args, &mut opened, 0), None);
+    let first = current_externs_field(&config, &args, &mut opened, 1024).unwrap();
+    let (store, _) = opened.take().unwrap().unwrap();
+    let hasher = store.file_hasher_for(args.invocation_env());
+    assert_eq!(
+        crate::cache_key::externs_key_field(&args.externs, &hasher, 1024),
+        Some(first.clone())
+    );
+    std::fs::write(dep, b"a different dependency").unwrap();
+    let next = current_externs_field(&config, &args, &mut opened, 1024).unwrap();
+    assert_ne!(first, next);
 }

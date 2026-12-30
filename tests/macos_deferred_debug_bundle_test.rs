@@ -97,8 +97,8 @@ impl Project {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        wait_for("the daemon socket", Duration::from_secs(30), || {
-            self.cache.join("daemon.sock").exists()
+        wait_for("the daemon lifetime lock", Duration::from_secs(30), || {
+            common::daemon_is_running(&self.cache)
         });
     }
 
@@ -109,6 +109,7 @@ impl Project {
             .current_dir(&self.root)
             .env("RUSTC_WRAPPER", kache_binary())
             .env("CARGO_TARGET_DIR", &self.target)
+            .env("CARGO_BUILD_BUILD_DIR", &self.target)
             .env("CARGO_INCREMENTAL", "0")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("RUSTFLAGS")
@@ -132,19 +133,17 @@ impl Project {
             .collect()
     }
 
-    /// The linked executable under `deps`.
+    /// Locate the actual link output under either Cargo layout.
     fn executable(&self) -> PathBuf {
-        fs::read_dir(self.target.join("debug/deps"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
+        common::cargo_unit_outputs(&self.target.join("debug"))
             .find(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&format!("{CRATE}-")))
+                    .is_some_and(|name| name == CRATE || name.starts_with(&format!("{CRATE}-")))
                     && path.extension().is_none()
                     && path.is_file()
             })
-            .expect("the executable under deps")
+            .expect("the executable in Cargo unit outputs")
     }
 }
 
@@ -228,4 +227,63 @@ fn by_default_the_daemon_builds_stores_installs_and_restores_the_bundle() {
     drop(daemon);
     common::wait_for_daemon_exit(&project.cache, Duration::from_secs(10))
         .expect("the test leaves no daemon running");
+}
+
+#[test]
+fn a_symlinked_cargo_target_stores_and_restores_a_link_with_an_rlib() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = Project::new(&root);
+    let profile = root.join("physical");
+    fs::create_dir(&profile).unwrap();
+    std::os::unix::fs::symlink(&profile, &project.target).unwrap();
+    let dep = root.join("support");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='support'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.rs"),
+        "#[inline(never)]\npub fn answer() -> u8 { 42 }\n",
+    )
+    .unwrap();
+    let manifest = root.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[dependencies]\nsupport = { path = 'support' }\n");
+    fs::write(manifest, text).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() { assert_eq!(support::answer(), 42); }\n",
+    )
+    .unwrap();
+    settle_writes(&[&root]);
+    let _daemon = DaemonGuard::new(kache_binary(), &project.cache);
+    project.start_daemon();
+    project.build();
+    wait_for("the deferred link result", Duration::from_secs(60), || {
+        !project.events().is_empty()
+    });
+    let event = project.events().pop().unwrap();
+    assert_eq!(event["result"], "miss", "{event}");
+    assert_eq!(event["store_handed_off"], true);
+    assert_matching_bundle(&project.executable());
+    fs::remove_dir_all(profile.join("debug")).unwrap();
+    project.build();
+    let restored = project.events().pop().unwrap();
+    assert_eq!(restored["result"], "local_hit", "{restored}");
+    let binary = project.executable();
+    assert_matching_bundle(&binary);
+    let dump = Command::new("dwarfdump")
+        .arg("--debug-info")
+        .arg(bundle_of(&binary))
+        .output()
+        .unwrap();
+    assert!(dump.status.success());
+    let info = String::from_utf8_lossy(&dump.stdout);
+    for source in ["src/main.rs", "support/src/lib.rs"] {
+        assert!(info.contains(source), "missing {source} in restored DWARF");
+    }
+    assert!(Command::new(binary).status().unwrap().success());
 }

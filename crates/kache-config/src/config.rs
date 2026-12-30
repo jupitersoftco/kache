@@ -1,3 +1,6 @@
+#[cfg(unix)]
+pub mod unix_ipc;
+
 use crate::invocation::InvocationEnv;
 use anyhow::{Context, Result};
 use bytesize::ByteSize;
@@ -22,6 +25,10 @@ pub const DEFAULT_REMOTE_KEY_CACHE_REFRESH_SECS: u64 = 60;
 /// blank. It must differ from `base` and neither may contain the other, so
 /// that nothing a pull request writes is ever under the base prefix.
 pub fn pull_request_prefix_for(base: &str, configured: &str) -> Result<Option<String>> {
+    scoped_prefix(base, configured, false)
+}
+
+fn scoped_prefix(base: &str, configured: &str, separate_bucket: bool) -> Result<Option<String>> {
     let configured = configured.trim();
     if configured.is_empty() {
         return Ok(None);
@@ -31,7 +38,8 @@ pub fn pull_request_prefix_for(base: &str, configured: &str) -> Result<Option<St
         outer.is_empty() || inner == outer || inner.starts_with(&format!("{outer}/"))
     };
     anyhow::ensure!(
-        !prefix.is_empty() && !nested(base, &prefix) && !nested(&prefix, base),
+        !prefix.is_empty()
+            && (separate_bucket || (!nested(base, &prefix) && !nested(&prefix, base))),
         "pull_request_prefix {prefix:?} must differ from the remote prefix {base:?} and \
          neither may contain the other"
     );
@@ -71,6 +79,10 @@ pub const DISK_SHARE_FLOOR: u64 = 5 * 1024 * 1024 * 1024;
 pub const DISK_SHARE_CAP: u64 = 100 * 1024 * 1024 * 1024;
 pub const DISK_SHARE_FALLBACK: u64 = 50 * 1024 * 1024 * 1024;
 
+/// Largest share of a volume `KACHE_MAX_SHARE` / `[cache] local_max_share`
+/// accepts, in percent. The rest stays for the builds the cache serves.
+pub const DISK_SHARE_MAX_PERCENT: u64 = 90;
+
 /// Remote resilience (kunobi-ninja/kache#327, #564). The daemon-side operation
 /// deadline matches `DEFAULT_PREFETCH_DEADLINE_SECS`: generous enough that no
 /// legitimate background transfer changes behavior while still bounding a
@@ -99,6 +111,16 @@ pub const DEFAULT_DEMAND_TIMEOUT_SECS: u64 = 3;
 pub fn checked_demand_timeout_secs(seconds: u64) -> Option<u64> {
     let seconds = u32::try_from(seconds).ok()?;
     (seconds != 0).then_some(u64::from(seconds))
+}
+
+/// Default seconds a compiler invocation may spend in coordination waits, and a
+/// test binary may wait for slots, before it runs without them.
+pub const DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS: u64 = 1800;
+
+/// A scheduler wait limit is whole seconds in a finite, portable range. Unlike
+/// the demand wait, `0` is valid and means no limit.
+pub fn checked_scheduler_wait_timeout_secs(seconds: u64) -> Option<u64> {
+    u32::try_from(seconds).ok().map(u64::from)
 }
 
 pub const DEFAULT_REMOTE_NEGATIVE_TTL_SECS: u64 = 60;
@@ -154,6 +176,13 @@ pub const DEFAULT_EVENT_ARCHIVE_MAX_SIZE: u64 = 512 << 20;
 /// Maximum bytes downloaded or unpacked for one restored entry or debug bundle.
 pub const DEFAULT_RESTORE_MAX_SIZE: u64 = 8 * 1024 * 1024 * 1024;
 
+/// Default for [`Config::build_script_out_dir_max_size`].
+pub const DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE: u64 = 5 << 30;
+
+/// Default for [`Config::incremental_seed_max_size`]. One finalized session of
+/// a large crate built at `opt-level = 3` measures about 1.5 GiB.
+pub const DEFAULT_INCREMENTAL_SEED_MAX_SIZE: u64 = 1 << 30;
+
 /// Default for [`Config::auto_clean_unused_units_days`].
 pub const DEFAULT_UNUSED_UNITS_DAYS: u64 = 30;
 
@@ -179,13 +208,21 @@ pub struct Config {
     /// follows that isolated path; an explicit runtime dir does not.
     pub runtime_dir: PathBuf,
     /// Optional daemon IPC endpoint resolved once by [`Config::load`].
-    /// `None` keeps the default `<runtime_dir>/daemon.sock` placement.
+    /// `None` selects the default daemon endpoint.
     pub socket_path_override: Option<PathBuf>,
+    /// Isolated Unix IPC chosen for the primary store before volume routing.
+    pub shared_store_socket: Result<Option<PathBuf>, String>,
     /// Volume-local store shards from `[cache.volumes]` (empty when
     /// unconfigured). The wrapper opens the matching shard as `cache_dir`
     /// so ingest and restore stay on that volume.
     pub volume_stores: Vec<VolumeStore>,
     pub max_size: u64,
+    /// Explicit `KACHE_MAX_SHARE` / `[cache] local_max_share`: the percent of
+    /// its volume a store may use when no explicit size is set. `None` is
+    /// the default [`DISK_SHARE_PERCENT`], clamped to
+    /// [`DISK_SHARE_FLOOR`]..=[`DISK_SHARE_CAP`]; an explicit share keeps
+    /// the floor but not the cap.
+    pub max_share: Option<u64>,
     /// Per-entry remote download/extraction and debug-bundle unpack budget.
     /// `cache.restore_max_size` / `KACHE_RESTORE_MAX_SIZE`, default 8 GiB.
     pub restore_max_size: u64,
@@ -239,6 +276,10 @@ pub struct Config {
     pub seed_incremental: bool,
     /// Optional explicit donor profile for worktree incremental seeds.
     pub incremental_seed_from: Option<PathBuf>,
+    /// Largest incremental state one seed import copies, 1 GiB by default. A
+    /// larger session is not imported and the compile starts fresh.
+    /// `KACHE_INCREMENTAL_SEED_MAX_SIZE` or `[cache] incremental_seed_max_size`.
+    pub incremental_seed_max_size: u64,
     /// Enable all current and future experiments before they become defaults.
     /// `KACHE_UNSTABLE=1` / `[cache] unstable = true`. Off by default.
     pub unstable: bool,
@@ -266,6 +307,8 @@ pub struct Config {
     /// It needs `s3:ListBucket`. Off, readers need only `s3:GetObject`. Set
     /// via `KACHE_REMOTE_KEY_LISTING` or `[cache] remote_key_listing`.
     pub remote_key_listing: bool,
+    /// Read a publisher's packed-prefetch catalog pointer by exact key.
+    pub prefetch_catalog_head: bool,
     /// Periodic remote key-cache refresh interval in seconds (default 60).
     /// `0` performs one initial population and disables periodic refreshes.
     /// Ignored when `prefetch_enabled` is false. Set via
@@ -654,11 +697,31 @@ pub struct Config {
     /// `KACHE_SCHEDULER_MEMORY_PRESSURE=0`/`=false` or `[cache]
     /// scheduler_memory_pressure = false` to disable.
     pub scheduler_memory_pressure: bool,
+    /// Experimental, off by default: test leases from `kache test-runner`
+    /// also keep within the memory-pressure ceiling of
+    /// [`Config::scheduler_memory_pressure`], which must be on too. Set via
+    /// `KACHE_SCHEDULER_TEST_MEMORY_PRESSURE=1`/`=true` or `[cache]
+    /// scheduler_test_memory_pressure = true`; unstable mode turns it on
+    /// unless it is set.
+    pub scheduler_test_memory_pressure: bool,
     /// Let the daemon remove, from target directories still in use, build
     /// units no build has read for this many days (default `30`; `0`
     /// disables it). Set via `KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS` or
     /// `[cache] auto_clean_unused_units_days`.
     pub auto_clean_unused_units_days: u64,
+    /// How many builds of each test binary, program, example or bench the
+    /// daemon keeps in a target directory still in use, newest first by when
+    /// each was built; older builds of the same executable, left behind when
+    /// features, dependencies or the toolchain changed, are removed. `0`, the
+    /// default, disables it. Set via `KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES`
+    /// or `[cache] auto_clean_superseded_executables`.
+    pub auto_clean_superseded_executables: u64,
+    /// Let the daemon remove, from a workspace's own target directory, the
+    /// build units of package versions its `Cargo.lock` no longer lists and
+    /// every unit built on them, once a build has run against that lockfile.
+    /// On by default. Set via `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0`/`=false` or
+    /// `[cache] auto_clean_outdated_units = false` to disable.
+    pub auto_clean_outdated_units: bool,
     /// Copy another checkout's registry build units into a target directory
     /// Cargo has not built yet, before Cargo checks freshness. On by
     /// default. Set via `KACHE_SEED_NEW_TARGETS=0`/`=false` or `[cache]
@@ -669,12 +732,26 @@ pub struct Config {
     /// Off by default. Set via `KACHE_BUILD_SCRIPT_HERMETIC=1`/`=true` or
     /// `[cache] build_script_hermetic = true`.
     pub build_script_hermetic: bool,
+    /// Immutable toolchain image whose trusted workers may exchange build-script runs.
+    pub build_script_image: Option<String>,
     /// Omit directory mtimes for declared inputs in Cargo's source caches.
-    /// Off by default: enable only when scripts do not read those times.
+    /// On by default; turn it off for a script that reads those times.
     /// Files and symlink referents retain their timestamp checks.
-    /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME` or
-    /// `[cache] build_script_omit_cargo_source_dir_mtime`.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`/`=false` or
+    /// `[cache] build_script_omit_cargo_source_dir_mtime = false` turns it off.
     pub build_script_omit_cargo_source_dir_mtime: bool,
+    /// Key a build script's declared inputs in the checkout, and the
+    /// implicit package input, by content only, without modification times.
+    /// Off by default: a script that embeds a time replays its first value.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME=1`/`=true` or
+    /// `[cache] build_script_omit_checkout_mtime = true`.
+    pub build_script_omit_checkout_mtime: bool,
+    /// Largest build-script output kache stores: the regular files in
+    /// `OUT_DIR` plus the outputs it names outside it. A larger run is not
+    /// cached and runs again. 5 GiB by default.
+    /// `KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE` or
+    /// `[cache] build_script_out_dir_max_size`.
+    pub build_script_out_dir_max_size: u64,
     /// Storage-layout advisories (kunobi-ninja/kache#551): when on (the
     /// default), a cache hit restored by COPY because the storage *layout*
     /// prevents zero-copy dedup — no copy-on-write on the volume, cache and
@@ -712,10 +789,21 @@ pub struct Config {
     pub explain_miss: bool,
     /// Machine-wide miss-path scheduler (default on). After a local and remote
     /// miss, the wrapper joins a flight and takes a memory-weighted permit
-    /// before the per-key build lock. Hits and passthroughs never wait. Set
-    /// `KACHE_SCHEDULER=0`/`false` or `[cache] scheduler = false` to disable.
-    /// An unusable scheduler directory fails open and compiles without a permit.
+    /// before the per-key build lock. Hits never wait. A passthrough waits only
+    /// when it runs a compile that takes a slot, such as the native runtime
+    /// warmup. Set `KACHE_SCHEDULER=0`/`false` or `[cache] scheduler = false`
+    /// to disable. An unusable scheduler directory fails open and compiles
+    /// without a permit.
     pub scheduler: bool,
+    /// Seconds a compiler invocation may spend in coordination waits, and a
+    /// test binary may wait for slots, before it runs without them. `0` waits
+    /// without a limit. Set via `KACHE_SCHEDULER_WAIT_TIMEOUT_SECS` or
+    /// `[cache] scheduler_wait_timeout_secs`; default 1800.
+    pub scheduler_wait_timeout_secs: u64,
+    /// After a 30 s ordinary capacity wait, admit one compile at a time with up
+    /// to two extra slots. `KACHE_SCHEDULER_RECOVERY=0`/`false` or
+    /// `[cache] scheduler_recovery = false` keeps every compile in the queue.
+    pub scheduler_recovery: bool,
     /// Lease marker of the `kache test-runner` test this process runs under,
     /// from `KACHE_TEST_LEASE`. A miss under a covering lease joins the
     /// flight but takes no permit: the test holds slots already. Operational,
@@ -781,11 +869,16 @@ pub struct GcsRemoteConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3RemoteConfig {
+    /// Separate destination for a pull request job; shares the base endpoint and region.
+    pub pull_request_bucket: Option<String>,
     pub bucket: String,
     pub endpoint: Option<String>,
     pub region: String,
     /// AWS profile name for credential lookup (e.g. "ceph").
     pub profile: Option<String>,
+    /// Send requests unsigned and load no credentials. Makes the remote
+    /// read-only.
+    pub anonymous: bool,
     /// Custom User-Agent header for S3 HTTP requests.
     pub user_agent: Option<String>,
 }
@@ -834,6 +927,17 @@ impl Config {
     }
 }
 
+// Bucket isolation relies on distinct storage namespaces. Reject aliases, URLs,
+// access-point ARNs and path components in either name in this mode.
+fn valid_isolated_bucket(name: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (3..=63).contains(&name.len())
+        && name.bytes().next().is_some_and(alnum)
+        && name.bytes().last().is_some_and(alnum)
+        && name.bytes().all(|b| alnum(b) || b == b'-' || b == b'.')
+        && !name.contains("..")
+}
+
 impl RemoteConfig {
     /// Stable machine-readable backend name for the JSON report.
     pub fn backend_kind(&self) -> &'static str {
@@ -843,6 +947,11 @@ impl RemoteConfig {
             RemoteBackendConfig::Gcs(_) => "gcs",
             RemoteBackendConfig::Oci(_) => "oci",
         }
+    }
+
+    /// Whether requests go out unsigned (`anonymous = true` on an S3 remote).
+    pub fn is_anonymous(&self) -> bool {
+        matches!(&self.backend, RemoteBackendConfig::S3(s3) if s3.anonymous)
     }
 
     /// Human-readable root used by status, doctor, and logs.
@@ -866,10 +975,12 @@ impl RemoteConfig {
             restore_max_size: DEFAULT_RESTORE_MAX_SIZE,
             prefix: prefix.to_string(),
             backend: RemoteBackendConfig::S3(S3RemoteConfig {
+                pull_request_bucket: None,
                 bucket: bucket.to_string(),
                 endpoint: None,
                 region: "us-east-1".to_string(),
                 profile: None,
+                anonymous: false,
                 user_agent: None,
             }),
         }
@@ -977,6 +1088,9 @@ fn resolve_remote_prefix(configured: &str) -> Result<String> {
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
 pub struct FileConfig {
+    /// Take the keys this file leaves unset from the user config. Only read
+    /// from a discovered project `.kache.toml`; off by default.
+    pub inherit: Option<bool>,
     pub cache: Option<CacheFileConfig>,
     pub cc: Option<CcFileConfig>,
     pub paths: Option<PathsFileConfig>,
@@ -1013,6 +1127,9 @@ pub struct CacheFileConfig {
     pub readonly_store: Option<String>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub local_max_size: Option<String>,
+    /// See [`Config::max_share`]: `10`, or `"10%"`.
+    #[serde(default, deserialize_with = "crate::size::optional_text")]
+    pub local_max_share: Option<String>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub restore_max_size: Option<String>,
     pub remote: Option<RemoteFileConfig>,
@@ -1024,6 +1141,8 @@ pub struct CacheFileConfig {
     pub volumes: Option<HashMap<String, String>>,
     /// Read-only remote consumer mode. See [`Config::remote_readonly`].
     pub remote_readonly: Option<bool>,
+    /// Additional GitHub Actions events allowed to write the shared remote cache.
+    pub github_writes: Option<Vec<String>>,
     /// Too-new-input guard. See [`Config::modified_input_guard`].
     pub modified_input_guard: Option<bool>,
     /// Input-set predictions. See [`Config::input_predictions`].
@@ -1070,14 +1189,26 @@ pub struct CacheFileConfig {
     pub auto_recover_targets: Option<bool>,
     /// See [`Config::scheduler_memory_pressure`].
     pub scheduler_memory_pressure: Option<bool>,
+    /// See [`Config::scheduler_test_memory_pressure`].
+    pub scheduler_test_memory_pressure: Option<bool>,
     /// See [`Config::auto_clean_unused_units_days`].
     pub auto_clean_unused_units_days: Option<u64>,
+    /// See [`Config::auto_clean_superseded_executables`].
+    pub auto_clean_superseded_executables: Option<u64>,
+    /// See [`Config::auto_clean_outdated_units`].
+    pub auto_clean_outdated_units: Option<bool>,
     /// See [`Config::seed_new_targets`].
     pub seed_new_targets: Option<bool>,
     /// See [`Config::build_script_hermetic`].
     pub build_script_hermetic: Option<bool>,
+    pub build_script_image: Option<String>,
     /// See [`Config::build_script_omit_cargo_source_dir_mtime`].
     pub build_script_omit_cargo_source_dir_mtime: Option<bool>,
+    /// See [`Config::build_script_omit_checkout_mtime`].
+    pub build_script_omit_checkout_mtime: Option<bool>,
+    /// See [`Config::build_script_out_dir_max_size`].
+    #[serde(default, deserialize_with = "crate::size::optional_text")]
+    pub build_script_out_dir_max_size: Option<String>,
     /// Namespace-first GC compatibility mode. See [`Config::gc_evict_shared`].
     pub gc_evict_shared: Option<bool>,
     /// Held bytes count toward `max_size`. See [`Config::held_bytes_budget`].
@@ -1102,6 +1233,9 @@ pub struct CacheFileConfig {
     pub adaptive_incremental_profiles: Option<Vec<String>>,
     pub seed_incremental: Option<bool>,
     pub incremental_seed_from: Option<String>,
+    /// See [`Config::incremental_seed_max_size`].
+    #[serde(default, deserialize_with = "crate::size::optional_text")]
+    pub incremental_seed_max_size: Option<String>,
     pub unstable: Option<bool>,
     pub exclude: Option<Vec<String>>,
     /// Declarative bypass rules (kunobi-ninja/kache#222). Siblings of
@@ -1121,6 +1255,7 @@ pub struct CacheFileConfig {
     pub s3_concurrency: Option<u32>,
     pub prefetch_enabled: Option<bool>,
     pub remote_key_listing: Option<bool>,
+    pub prefetch_catalog_head: Option<bool>,
     pub remote_key_cache_refresh_secs: Option<u64>,
     pub prefetch_max_keys: Option<u64>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
@@ -1158,6 +1293,10 @@ pub struct CacheFileConfig {
     pub key_env_vars: Option<Vec<String>>,
     /// Machine-wide miss-path scheduler. See [`Config::scheduler`].
     pub scheduler: Option<bool>,
+    /// Scheduler wait limit. See [`Config::scheduler_wait_timeout_secs`].
+    pub scheduler_wait_timeout_secs: Option<u64>,
+    /// Scheduler recovery admission. See [`Config::scheduler_recovery`].
+    pub scheduler_recovery: Option<bool>,
 }
 
 /// Deliberately NOT `deny_unknown_fields`.
@@ -1188,6 +1327,8 @@ pub struct RemoteFileConfig {
     pub prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anonymous: Option<bool>,
     #[serde(alias = "user-agent", skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1196,6 +1337,8 @@ pub struct RemoteFileConfig {
     pub atomic_write_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_request_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request_bucket: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
@@ -1460,7 +1603,7 @@ fn normalize_base_dirs(raw: impl IntoIterator<Item = String>) -> Result<Vec<Stri
 /// setting. Deliberately excludes bootstrap/operational vars that have no file
 /// representation — `KACHE_CONFIG` and `KACHE_HOST_CONFIG` (locate the files
 /// themselves), `KACHE_DISABLED`
-/// (operational kill switch), `KACHE_SOCKET_PATH`, `KACHE_TRUST_DOMAIN`
+/// (operational kill switch), `KACHE_GITHUB_WRITES` (CI job permission), `KACHE_SOCKET_PATH`, `KACHE_TRUST_DOMAIN`
 /// (trusted node-local store isolation; fail-open),
 /// `KACHE_LOG`/`KACHE_LOG_FILE`/`KACHE_PROGRESS`, `KACHE_NAMESPACE`, `KACHE_BASE_DIR` — and S3 credentials
 /// (`KACHE_S3_ACCESS_KEY`/`KACHE_S3_SECRET_KEY`), which are secrets, not config.
@@ -1471,6 +1614,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_RUNTIME_DIR",
     "KACHE_READONLY_STORE",
     "KACHE_MAX_SIZE",
+    "KACHE_MAX_SHARE",
     "KACHE_RESTORE_MAX_SIZE",
     "KACHE_CACHE_EXECUTABLES",
     "KACHE_CACHE_CC_LINKS",
@@ -1482,12 +1626,14 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_ADAPTIVE_INCREMENTAL_PROFILES",
     "KACHE_SEED_INCREMENTAL",
     "KACHE_INCREMENTAL_SEED_FROM",
+    "KACHE_INCREMENTAL_SEED_MAX_SIZE",
     "KACHE_UNSTABLE",
     "KACHE_COMPRESSION_LEVEL",
     "KACHE_S3_CONCURRENCY",
     "KACHE_PREFETCH_ENABLED",
     "KACHE_REMOTE_KEY_LISTING",
     "KACHE_PULL_REQUEST_PREFIX",
+    "KACHE_PULL_REQUEST_BUCKET",
     "KACHE_REMOTE_KEY_CACHE_REFRESH_SECS",
     "KACHE_REMOTE_RESTORE_TIMEOUT_SECS",
     "KACHE_REMOTE_UPLOAD_MAX_ATTEMPTS",
@@ -1536,16 +1682,24 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_AUTO_RECOVER_MIN_FREE_BYTES",
     "KACHE_AUTO_RECOVER_TARGETS",
     "KACHE_SCHEDULER_MEMORY_PRESSURE",
+    "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
     "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
+    "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
+    "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
     "KACHE_SEED_NEW_TARGETS",
     "KACHE_BUILD_SCRIPT_HERMETIC",
+    "KACHE_BUILD_SCRIPT_IMAGE",
     "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME",
+    "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME",
+    "KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE",
     "KACHE_STORAGE_LAYOUT_ADVICE",
     "KACHE_HEARTBEAT_SECS",
     "KACHE_EXPLAIN_MISS",
     "KACHE_BLAZE",
     "KACHE_SEPARATE_CHECK_TARGETS",
     "KACHE_SCHEDULER",
+    "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS",
+    "KACHE_SCHEDULER_RECOVERY",
     "KACHE_PLANNER_ENDPOINT",
     "KACHE_PLANNER_TIMEOUT_MS",
     "KACHE_PLANNER_TOKEN",
@@ -1565,6 +1719,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_RUNTIME_DIR", "cache.runtime_dir"),
     ("KACHE_READONLY_STORE", "cache.readonly_store"),
     ("KACHE_MAX_SIZE", "cache.local_max_size"),
+    ("KACHE_MAX_SHARE", "cache.local_max_share"),
     ("KACHE_RESTORE_MAX_SIZE", "cache.restore_max_size"),
     ("KACHE_CACHE_EXECUTABLES", "cache.cache_executables"),
     ("KACHE_CACHE_CC_LINKS", "cache.cache_cc_links"),
@@ -1582,6 +1737,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ),
     ("KACHE_SEED_INCREMENTAL", "cache.seed_incremental"),
     ("KACHE_INCREMENTAL_SEED_FROM", "cache.incremental_seed_from"),
+    (
+        "KACHE_INCREMENTAL_SEED_MAX_SIZE",
+        "cache.incremental_seed_max_size",
+    ),
     ("KACHE_UNSTABLE", "cache.unstable"),
     ("KACHE_COMPRESSION_LEVEL", "cache.compression_level"),
     ("KACHE_S3_CONCURRENCY", "cache.s3_concurrency"),
@@ -1590,6 +1749,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     (
         "KACHE_PULL_REQUEST_PREFIX",
         "cache.remote.pull_request_prefix",
+    ),
+    (
+        "KACHE_PULL_REQUEST_BUCKET",
+        "cache.remote.pull_request_bucket",
     ),
     ("KACHE_PREFETCH_MAX_KEYS", "cache.prefetch_max_keys"),
     ("KACHE_PREFETCH_MAX_BYTES", "cache.prefetch_max_bytes"),
@@ -1648,6 +1811,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_S3_USER_AGENT", "cache.remote.user_agent"),
     ("KACHE_LOCAL_ONLY", "cache.local_only"),
     ("KACHE_REMOTE_READONLY", "cache.remote_readonly"),
+    ("KACHE_GITHUB_WRITES", "cache.github_writes"),
     ("KACHE_MODIFIED_INPUT_GUARD", "cache.modified_input_guard"),
     ("KACHE_INPUT_PREDICTIONS", "cache.input_predictions"),
     ("KACHE_RECORD_SESSIONS", "cache.record_sessions"),
@@ -1696,14 +1860,35 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "cache.scheduler_memory_pressure",
     ),
     (
+        "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
+        "cache.scheduler_test_memory_pressure",
+    ),
+    (
         "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
         "cache.auto_clean_unused_units_days",
     ),
+    (
+        "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
+        "cache.auto_clean_superseded_executables",
+    ),
+    (
+        "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
+        "cache.auto_clean_outdated_units",
+    ),
     ("KACHE_SEED_NEW_TARGETS", "cache.seed_new_targets"),
     ("KACHE_BUILD_SCRIPT_HERMETIC", "cache.build_script_hermetic"),
+    ("KACHE_BUILD_SCRIPT_IMAGE", "cache.build_script_image"),
     (
         "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME",
         "cache.build_script_omit_cargo_source_dir_mtime",
+    ),
+    (
+        "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME",
+        "cache.build_script_omit_checkout_mtime",
+    ),
+    (
+        "KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE",
+        "cache.build_script_out_dir_max_size",
     ),
     ("KACHE_STORAGE_LAYOUT_ADVICE", "cache.storage_layout_advice"),
     ("KACHE_HEARTBEAT_SECS", "cache.heartbeat_secs"),
@@ -1714,6 +1899,11 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "cache.separate_check_targets",
     ),
     ("KACHE_SCHEDULER", "cache.scheduler"),
+    (
+        "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS",
+        "cache.scheduler_wait_timeout_secs",
+    ),
+    ("KACHE_SCHEDULER_RECOVERY", "cache.scheduler_recovery"),
     ("KACHE_PLANNER_ENDPOINT", "cache.planner.endpoint"),
     ("KACHE_PLANNER_TIMEOUT_MS", "cache.planner.timeout_ms"),
     ("KACHE_PLANNER_TOKEN", "cache.planner.token"),
@@ -1768,6 +1958,8 @@ fn env_override_applies(name: &str, value: &std::ffi::OsStr, ignore_env: bool) -
             set().is_some_and(|value| !ignore_env || env_flag_off(value))
         }
         "KACHE_ADAPTIVE_INCREMENTAL_PROFILES" => !ignore_env && set().is_some(),
+        // CI job permissions remain in effect even under ignore_env.
+        "KACHE_GITHUB_WRITES" => true,
         _ => !ignore_env,
     }
 }
@@ -1867,6 +2059,27 @@ impl Config {
         Ok((config, provenance))
     }
 
+    fn configured_cache_dir_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+        ignore_env: bool,
+    ) -> Result<PathBuf> {
+        let cache_dir = env_or_ignored_for(invocation, "KACHE_CACHE_DIR", ignore_env)
+            .map(|s| shellexpand_for(invocation, &s))
+            .or_else(|_| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.local_store.as_ref())
+                    .map(|s| shellexpand_for(invocation, s))
+                    .ok_or(())
+            })
+            .unwrap_or_else(|_| default_cache_dir_for(invocation));
+
+        resolve_invocation_path(invocation, &cache_dir)
+    }
+
     fn load_resolved_for(
         invocation: &InvocationEnv,
         file_config: Result<FileConfig>,
@@ -1883,20 +2096,7 @@ impl Config {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-        let cache_dir = env_or_ignored_for(invocation, "KACHE_CACHE_DIR", ignore_env)
-            .map(|s| shellexpand_for(invocation, &s))
-            .or_else(|_| {
-                file_config
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.cache.as_ref())
-                    .and_then(|c| c.local_store.as_ref())
-                    .map(|s| shellexpand_for(invocation, s))
-                    .ok_or(())
-            })
-            .unwrap_or_else(|_| default_cache_dir_for(invocation));
-
-        let cache_dir = resolve_invocation_path(invocation, &cache_dir)?;
+        let cache_dir = Self::configured_cache_dir_for(invocation, &file_config, ignore_env)?;
 
         let readonly_store = env_or_ignored_for(invocation, "KACHE_READONLY_STORE", ignore_env)
             .ok()
@@ -1914,19 +2114,21 @@ impl Config {
         // Keep the historical single-directory layout unless explicitly split.
         // Resolve this once alongside `cache_dir`: wrappers and their daemon must
         // agree on every runtime path even if ambient env changes later.
-        let runtime_dir = env_or_ignored_for(invocation, "KACHE_RUNTIME_DIR", ignore_env)
+        let configured_runtime = env_or_ignored_for(invocation, "KACHE_RUNTIME_DIR", ignore_env)
             .map(|s| shellexpand_for(invocation, &s))
-            .or_else(|_| {
+            .ok()
+            .or_else(|| {
                 file_config
                     .as_ref()
                     .ok()
                     .and_then(|c| c.cache.as_ref())
                     .and_then(|c| c.runtime_dir.as_ref())
                     .map(|s| shellexpand_for(invocation, s))
-                    .ok_or(())
-            })
-            .unwrap_or_else(|_| cache_dir.clone());
-        let runtime_dir = resolve_invocation_path(invocation, &runtime_dir)?;
+            });
+        let runtime_dir = resolve_invocation_path(
+            invocation,
+            configured_runtime.as_deref().unwrap_or(&cache_dir),
+        )?;
         let runtime_follows_cache = runtime_dir == cache_dir;
 
         // Trusted node-local L1 (#811): isolate the persistent store under a
@@ -1945,6 +2147,15 @@ impl Config {
         // manually constructed Config or change an existing Config mid-run.
         let socket_path_override =
             resolve_socket_path_override(invocation.var_os("KACHE_SOCKET_PATH"));
+        #[cfg(unix)]
+        let shared_store_socket = if socket_path_override.is_none() && configured_runtime.is_none()
+        {
+            unix_ipc::shared_store_socket(&cache_dir).map_err(|error| error.to_string())
+        } else {
+            Ok(None)
+        };
+        #[cfg(not(unix))]
+        let shared_store_socket = Ok(None);
 
         let explicit_max_size = env_or_ignored_for(invocation, "KACHE_MAX_SIZE", ignore_env)
             .ok()
@@ -1957,8 +2168,20 @@ impl Config {
                     .and_then(|c| c.local_max_size.as_ref())
                     .and_then(|s| parse_local_max_size(s, "[cache] local_max_size"))
             });
-        let max_size = explicit_max_size
-            .unwrap_or_else(|| disk_share_budget(kache_fs::volume::probe(&cache_dir).total_bytes));
+        let max_share = env_or_ignored_for(invocation, "KACHE_MAX_SHARE", ignore_env)
+            .ok()
+            .and_then(|s| parse_max_share(&s, "KACHE_MAX_SHARE"))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.local_max_share.as_ref())
+                    .and_then(|s| parse_max_share(s, "[cache] local_max_share"))
+            });
+        let max_size = explicit_max_size.unwrap_or_else(|| {
+            disk_share_budget_with(kache_fs::volume::probe(&cache_dir).total_bytes, max_share)
+        });
 
         let restore_max_size = env_or_ignored_for(invocation, "KACHE_RESTORE_MAX_SIZE", ignore_env)
             .ok()
@@ -2142,6 +2365,12 @@ impl Config {
                     .and_then(|cache| cache.prefetch_enabled)
                     .unwrap_or(DEFAULT_PREFETCH_ENABLED)
             });
+        let prefetch_catalog_head = file_config
+            .as_ref()
+            .ok()
+            .and_then(|config| config.cache.as_ref())
+            .and_then(|cache| cache.prefetch_catalog_head)
+            .unwrap_or(false);
         // Resolved against the remote below when neither sets it.
         let explicit_remote_key_listing =
             env_or_ignored_for(invocation, "KACHE_REMOTE_KEY_LISTING", ignore_env)
@@ -2543,9 +2772,7 @@ impl Config {
         // The planner is suppressed symmetrically in `load_planner_config`.
         let local_only = Self::local_only_enabled_for(invocation, &file_config);
         let mut remote_readonly = Self::remote_readonly_enabled_for(invocation, &file_config);
-        if let Some(forced) =
-            crate::policy::forced_remote_readonly_with(|name| invocation.var(name).ok())
-        {
+        if let Some(forced) = Self::ci_readonly_for(invocation, &file_config) {
             tracing::debug!(
                 reason = %forced.reason,
                 "remote writes suppressed by CI policy"
@@ -2624,11 +2851,44 @@ impl Config {
             Self::scheduler_memory_pressure_enabled_for(invocation, &file_config);
         let auto_clean_unused_units_days =
             Self::auto_clean_unused_units_days_for(invocation, &file_config);
+        let auto_clean_superseded_executables =
+            Self::auto_clean_superseded_executables_for(invocation, &file_config);
+        let auto_clean_outdated_units =
+            Self::auto_clean_outdated_units_enabled_for(invocation, &file_config);
         let seed_new_targets = Self::seed_new_targets_enabled_for(invocation, &file_config);
+        let build_script_image =
+            env_or_ignored_for(invocation, "KACHE_BUILD_SCRIPT_IMAGE", ignore_env)
+                .ok()
+                .or_else(|| {
+                    file_config
+                        .as_ref()
+                        .ok()?
+                        .cache
+                        .as_ref()?
+                        .build_script_image
+                        .clone()
+                });
+        if let Some(image) = &build_script_image {
+            anyhow::ensure!(
+                image.strip_prefix("sha256:").is_some_and(|hex| {
+                    hex.len() == 64
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }),
+                "cache.build_script_image must be a sha256: digest with 64 lowercase hex digits"
+            );
+        }
         let build_script_hermetic =
             Self::build_script_hermetic_enabled_for(invocation, &file_config);
         let build_script_omit_cargo_source_dir_mtime =
             Self::build_script_omit_cargo_source_dir_mtime_enabled_for(invocation, &file_config);
+        let build_script_omit_checkout_mtime =
+            Self::build_script_omit_checkout_mtime_enabled_for(invocation, &file_config);
+        let build_script_out_dir_max_size =
+            Self::build_script_out_dir_max_size_for(invocation, &file_config);
+        let incremental_seed_max_size =
+            Self::incremental_seed_max_size_for(invocation, &file_config);
         let gc_evict_shared = Self::gc_evict_shared_enabled_for(invocation, &file_config);
         let held_bytes_budget = Self::held_bytes_budget_for(invocation, &file_config);
         let storage_layout_advice =
@@ -2650,6 +2910,9 @@ impl Config {
             .unwrap_or(DEFAULT_HEARTBEAT_SECS);
         let explain_miss = Self::explain_miss_enabled_for(invocation, &file_config);
         let scheduler = Self::scheduler_enabled_for(invocation, &file_config);
+        let scheduler_wait_timeout_secs =
+            Self::scheduler_wait_timeout_secs_for(invocation, &file_config);
+        let scheduler_recovery = Self::scheduler_recovery_enabled_for(invocation, &file_config);
         let test_lease = invocation
             .var_os(crate::TEST_LEASE_ENV)
             .map(PathBuf::from)
@@ -2678,12 +2941,15 @@ impl Config {
         };
         if let Some(remote) = remote.as_mut() {
             remote.restore_max_size = restore_max_size;
+            // Unsigned requests are for reading only, so no upload starts.
+            remote_readonly |= remote.is_anonymous();
         }
         let remote_key_listing = explicit_remote_key_listing
             .unwrap_or_else(|| default_remote_key_listing(remote.as_ref()));
-        let pull_request_prefix =
-            if crate::policy::pull_request_job_with(|name| invocation.var(name).ok()) {
-                remote.as_ref().and_then(|remote| {
+        let pull_request_prefix = if crate::policy::pull_request_job_with(|name| {
+            invocation.var(name).ok()
+        }) {
+            remote.as_ref().and_then(|remote| {
                     if matches!(remote.backend, RemoteBackendConfig::Oci(_)) {
                         tracing::warn!(
                             "OCI pull request jobs stay read-only: tags in one repository share \
@@ -2702,7 +2968,14 @@ impl Config {
                                     .and_then(|cache| cache.remote.as_ref())
                                     .and_then(|remote| remote.pull_request_prefix.clone())
                             })?;
-                    match pull_request_prefix_for(&remote.prefix, &configured) {
+                    if remote.is_anonymous() {
+                        tracing::warn!(
+                            "an anonymous remote is read-only, so pull_request_prefix does not apply"
+                        );
+                        return None;
+                    }
+                    let separate_bucket = matches!(&remote.backend, RemoteBackendConfig::S3(s3) if s3.pull_request_bucket.is_some());
+                    match scoped_prefix(&remote.prefix, &configured, separate_bucket) {
                         Ok(prefix) => prefix,
                         Err(error) => {
                             tracing::warn!("{error:#}; this pull request job stays read-only");
@@ -2710,9 +2983,9 @@ impl Config {
                         }
                     }
                 })
-            } else {
-                None
-            };
+        } else {
+            None
+        };
         if pull_request_prefix.is_some()
             && !Self::remote_readonly_enabled_for(invocation, &file_config)
         {
@@ -2731,11 +3004,14 @@ impl Config {
                     .and_then(|cache| cache.unstable)
                     .unwrap_or(false)
             });
+        let scheduler_test_memory_pressure =
+            Self::scheduler_test_memory_pressure_enabled_for(invocation, &file_config, unstable);
 
         Ok(Config {
             cache_dir,
             runtime_dir,
             socket_path_override,
+            shared_store_socket,
             max_size,
             restore_max_size,
             remote,
@@ -2771,10 +3047,17 @@ impl Config {
             auto_recover_min_free_bytes,
             auto_recover_targets,
             scheduler_memory_pressure,
+            scheduler_test_memory_pressure,
             auto_clean_unused_units_days,
+            auto_clean_superseded_executables,
+            auto_clean_outdated_units,
+            max_share,
             seed_new_targets,
             build_script_hermetic,
+            build_script_image,
             build_script_omit_cargo_source_dir_mtime,
+            build_script_omit_checkout_mtime,
+            build_script_out_dir_max_size,
             gc_evict_shared,
             held_bytes_budget,
             storage_layout_advice,
@@ -2782,6 +3065,8 @@ impl Config {
             heartbeat_secs,
             explain_miss,
             scheduler,
+            scheduler_wait_timeout_secs,
+            scheduler_recovery,
             test_lease,
             cache_executables,
             cache_cc_links,
@@ -2811,6 +3096,7 @@ impl Config {
             .filter(|value| !value.is_empty())
             .map(|path| resolve_invocation_path(invocation, Path::new(&path)))
             .transpose()?,
+            incremental_seed_max_size,
             event_log_max_size,
             event_log_keep_lines,
             event_archive_days,
@@ -2819,6 +3105,7 @@ impl Config {
             s3_concurrency,
             prefetch_enabled,
             remote_key_listing,
+            prefetch_catalog_head,
             remote_key_cache_refresh_secs,
             prefetch_max_keys,
             prefetch_max_bytes,
@@ -2949,7 +3236,8 @@ impl Config {
 
     /// Load the chosen file laid over the host layer (see [`HOST_CONFIG_PATH`]).
     /// The chosen file is still picked exactly as before; the host file only
-    /// fills in the keys it leaves unset.
+    /// fills in the keys it leaves unset. The user config does the same for a
+    /// project file that sets `inherit = true`.
     fn load_file_config_with_provenance(
         config_path: PathBuf,
     ) -> (Result<FileConfig>, ConfigFileProvenance) {
@@ -2964,16 +3252,25 @@ impl Config {
         let host_layer = host_config_layer(host.as_ref());
         match std::fs::read(&config_path) {
             Ok(bytes) => {
+                let user =
+                    read_user_layer_snapshot(user_layer_path_for(invocation, &config_path), &bytes);
                 let provenance = ConfigFileProvenance::from_snapshot(
                     config_path,
                     ConfigFileState::Present,
                     &bytes,
                     host.as_ref(),
+                    user.as_ref(),
                 );
                 let parsed = std::str::from_utf8(&bytes)
                     .context("reading kache config file as UTF-8")
                     .and_then(|content| {
-                        parse_layered_file_config_for(invocation, content, host_layer)
+                        parse_layered_file_config_for(
+                            invocation,
+                            &provenance.path,
+                            content,
+                            host_layer,
+                            user_config_layer(user.as_ref()),
+                        )
                     });
                 (parsed, provenance)
             }
@@ -2983,6 +3280,7 @@ impl Config {
                     ConfigFileState::Absent,
                     &[],
                     host.as_ref(),
+                    None,
                 );
                 // With no chosen file, the host layer is the whole file config.
                 // It already passed the schema check in `parse_host_config`.
@@ -3000,6 +3298,7 @@ impl Config {
                     ConfigFileState::Unreadable,
                     &[],
                     host.as_ref(),
+                    None,
                 );
                 (Err(error).context("reading kache config file"), provenance)
             }
@@ -3009,9 +3308,12 @@ impl Config {
     /// Legacy file-only load used by config helpers that do not need to carry
     /// provenance beyond this call. Includes the host layer.
     pub fn load_file_config() -> Result<FileConfig> {
-        let invocation = InvocationEnv::capture();
-        let path = resolve_config_path_for(&invocation)?;
-        Self::load_file_config_with_provenance_for(&invocation, path).0
+        Self::load_file_config_for(&InvocationEnv::capture())
+    }
+
+    fn load_file_config_for(invocation: &InvocationEnv) -> Result<FileConfig> {
+        let path = resolve_config_path_for(invocation)?;
+        Self::load_file_config_with_provenance_for(invocation, path).0
     }
 
     /// `[cache.remote] type = "gcs"`: a bucket, and optionally a prefix and an
@@ -3109,11 +3411,32 @@ impl Config {
             .filter(|v| !v.is_empty())
             .map(str::to_ascii_lowercase);
 
-        let file_has_s3_fields = file_remote.is_some_and(|r| {
-            [&r.bucket, &r.endpoint, &r.region, &r.profile, &r.user_agent]
-                .into_iter()
-                .any(|v| v.as_deref().is_some_and(|v| !v.trim().is_empty()))
-        });
+        let pull_request_bucket =
+            crate::policy::pull_request_job_with(|name| invocation.var(name).ok())
+                .then(|| {
+                    env_or_ignored_for(invocation, "KACHE_PULL_REQUEST_BUCKET", ignore_env)
+                        .ok()
+                        .or_else(|| {
+                            file_remote.and_then(|remote| remote.pull_request_bucket.clone())
+                        })
+                })
+                .flatten();
+        if pull_request_bucket.is_some()
+            && configured_type.as_deref().is_some_and(|kind| kind != "s3")
+        {
+            anyhow::bail!("pull_request_bucket requires an S3 remote");
+        }
+        let anonymous = file_remote.and_then(|r| r.anonymous).unwrap_or(false);
+        if anonymous && configured_type.as_deref().is_some_and(|kind| kind != "s3") {
+            anyhow::bail!("[cache.remote] anonymous = true requires an S3 remote");
+        }
+        let file_has_s3_fields = pull_request_bucket.is_some()
+            || anonymous
+            || file_remote.is_some_and(|r| {
+                [&r.bucket, &r.endpoint, &r.region, &r.profile, &r.user_agent]
+                    .into_iter()
+                    .any(|v| v.as_deref().is_some_and(|v| !v.trim().is_empty()))
+            });
         let file_has_filesystem_fields = file_remote.is_some_and(|r| {
             [&r.path, &r.atomic_write_dir]
                 .into_iter()
@@ -3279,6 +3602,12 @@ impl Config {
             .or_else(|| file_remote.and_then(|r| r.profile.clone()))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if anonymous && profile.is_some() {
+            anyhow::bail!(
+                "[cache.remote] anonymous = true sends unsigned requests and cannot be combined \
+                 with a profile; remove anonymous, or remove profile and KACHE_S3_PROFILE"
+            );
+        }
 
         let user_agent = env_or_ignored_for(invocation, "KACHE_S3_USER_AGENT", ignore_env)
             .ok()
@@ -3286,14 +3615,22 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        if let Some(pr) = &pull_request_bucket {
+            anyhow::ensure!(
+                pr != &bucket && valid_isolated_bucket(pr) && valid_isolated_bucket(&bucket),
+                "pull_request_bucket requires two distinct, plain S3 bucket names"
+            );
+        }
         Ok(Some(RemoteConfig {
             restore_max_size: DEFAULT_RESTORE_MAX_SIZE,
             prefix,
             backend: RemoteBackendConfig::S3(S3RemoteConfig {
+                pull_request_bucket,
                 bucket,
                 endpoint,
                 region,
                 profile,
+                anonymous,
                 user_agent,
             }),
         }))
@@ -3335,6 +3672,24 @@ impl Config {
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.local_only)
             .unwrap_or(false)
+    }
+
+    pub(crate) fn ci_readonly() -> Option<crate::policy::ForcedReadonly> {
+        let invocation = InvocationEnv::capture();
+        let file = Self::load_file_config_for(&invocation);
+        Self::ci_readonly_for(&invocation, &file)
+    }
+
+    fn ci_readonly_for(
+        invocation: &InvocationEnv,
+        file: &Result<FileConfig>,
+    ) -> Option<crate::policy::ForcedReadonly> {
+        let file_events = file
+            .as_ref()
+            .ok()
+            .and_then(|config| config.cache.as_ref())
+            .and_then(|cache| cache.github_writes.as_deref());
+        crate::policy::ci_readonly_with(|name| invocation.var(name).ok(), file_events)
     }
 
     fn remote_readonly_enabled_for(
@@ -3731,8 +4086,9 @@ impl Config {
             .unwrap_or(false)
     }
 
-    /// Source-directory timestamp omission needs its own explicit opt-in;
-    /// neither unstable mode nor hermetic runs enable it.
+    /// Source-directory timestamp omission, on by default.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`/`=false` (env wins),
+    /// else `[cache] build_script_omit_cargo_source_dir_mtime`, else on.
     fn build_script_omit_cargo_source_dir_mtime_enabled_for(
         invocation: &InvocationEnv,
         file_config: &Result<FileConfig>,
@@ -3743,14 +4099,92 @@ impl Config {
             "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME",
             ignore_env,
         ) {
-            return value == "1" || value == "true";
+            return value != "0" && !value.eq_ignore_ascii_case("false");
         }
         file_config
             .as_ref()
             .ok()
             .and_then(|config| config.cache.as_ref())
             .and_then(|cache| cache.build_script_omit_cargo_source_dir_mtime)
+            .unwrap_or(true)
+    }
+
+    /// Content-only keys for checkout inputs, off by default.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME=1`/`=true` turns them on and
+    /// any other value off (env wins), else `[cache]
+    /// build_script_omit_checkout_mtime`, else off.
+    fn build_script_omit_checkout_mtime_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(value) = env_or_ignored_for(
+            invocation,
+            "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME",
+            ignore_env,
+        ) {
+            return value == "1" || value == "true";
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|config| config.cache.as_ref())
+            .and_then(|cache| cache.build_script_omit_checkout_mtime)
             .unwrap_or(false)
+    }
+
+    /// Largest build-script output to store, 5 GiB by default.
+    /// `KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE` (env wins), else `[cache]
+    /// build_script_out_dir_max_size`. A malformed or zero value falls
+    /// through to the next source.
+    fn build_script_out_dir_max_size_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(
+            invocation,
+            "KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE",
+            ignore_env,
+        )
+        .ok()
+        .and_then(|value| parse_positive_size(&value, "KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE"))
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .ok()
+                .and_then(|config| config.cache.as_ref())
+                .and_then(|cache| cache.build_script_out_dir_max_size.as_deref())
+                .and_then(|value| {
+                    parse_positive_size(value, "[cache] build_script_out_dir_max_size")
+                })
+        })
+        .unwrap_or(DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE)
+    }
+
+    /// Largest incremental state one seed import copies, 1 GiB by default.
+    /// `KACHE_INCREMENTAL_SEED_MAX_SIZE` (env wins), else `[cache]
+    /// incremental_seed_max_size`. A malformed or zero value falls through to
+    /// the next source.
+    fn incremental_seed_max_size_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, "KACHE_INCREMENTAL_SEED_MAX_SIZE", ignore_env)
+            .ok()
+            .and_then(|value| parse_positive_size(&value, "KACHE_INCREMENTAL_SEED_MAX_SIZE"))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|config| config.cache.as_ref())
+                    .and_then(|cache| cache.incremental_seed_max_size.as_deref())
+                    .and_then(|value| {
+                        parse_positive_size(value, "[cache] incremental_seed_max_size")
+                    })
+            })
+            .unwrap_or(DEFAULT_INCREMENTAL_SEED_MAX_SIZE)
     }
 
     /// Unused-unit cleanup age in days, `30` by default.
@@ -3774,6 +4208,51 @@ impl Config {
             .unwrap_or(DEFAULT_UNUSED_UNITS_DAYS)
     }
 
+    /// Builds kept per executable, `0` (off) by default.
+    /// `KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES` (env wins), else `[cache]
+    /// auto_clean_superseded_executables`.
+    fn auto_clean_superseded_executables_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(
+            invocation,
+            "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
+            ignore_env,
+        )
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .ok()
+                .and_then(|c| c.cache.as_ref())
+                .and_then(|c| c.auto_clean_superseded_executables)
+        })
+        .unwrap_or(0)
+    }
+
+    /// Outdated-unit cleanup, on by default.
+    /// `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0`/`=false` (env wins), else `[cache]
+    /// auto_clean_outdated_units`, else on.
+    fn auto_clean_outdated_units_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(invocation, "KACHE_AUTO_CLEAN_OUTDATED_UNITS", ignore_env)
+        {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.auto_clean_outdated_units)
+            .unwrap_or(true)
+    }
+
     /// Memory-pressure admission, on by default.
     /// `KACHE_SCHEDULER_MEMORY_PRESSURE=0`/`=false` (env wins), else
     /// `[cache] scheduler_memory_pressure`, else on.
@@ -3792,6 +4271,30 @@ impl Config {
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.scheduler_memory_pressure)
             .unwrap_or(true)
+    }
+
+    /// Experimental test admission under memory pressure, off by default.
+    /// `KACHE_SCHEDULER_TEST_MEMORY_PRESSURE=1`/`=true` (env wins), else
+    /// `[cache] scheduler_test_memory_pressure`, else unstable mode.
+    fn scheduler_test_memory_pressure_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+        unstable: bool,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(
+            invocation,
+            "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
+            ignore_env,
+        ) {
+            return v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.scheduler_test_memory_pressure)
+            .unwrap_or(unstable)
     }
 
     /// Idle-target cleanup age in days, `0` (off) by default.
@@ -3954,6 +4457,71 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// Seconds before a scheduler wait gives up: `KACHE_SCHEDULER_WAIT_TIMEOUT_SECS`
+    /// (env wins), else `[cache] scheduler_wait_timeout_secs`, else 1800. `0` is
+    /// valid (no limit); an invalid value is ignored with a warning.
+    fn scheduler_wait_timeout_secs_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS", ignore_env)
+            .ok()
+            .and_then(|value| {
+                let parsed = value
+                    .parse()
+                    .ok()
+                    .and_then(checked_scheduler_wait_timeout_secs);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        "ignoring invalid KACHE_SCHEDULER_WAIT_TIMEOUT_SECS; expected whole seconds, 0 for no limit, at most 4294967295"
+                    );
+                }
+                parsed
+            })
+            .or_else(|| {
+                let value = file_config
+                    .as_ref()
+                    .ok()?
+                    .cache
+                    .as_ref()?
+                    .scheduler_wait_timeout_secs?;
+                let parsed = checked_scheduler_wait_timeout_secs(value);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        "ignoring invalid cache.scheduler_wait_timeout_secs; expected whole seconds, 0 for no limit, at most 4294967295"
+                    );
+                }
+                parsed
+            })
+            .unwrap_or(DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS)
+    }
+
+    /// Scheduler recovery admission: on by default.
+    /// `KACHE_SCHEDULER_RECOVERY=0`/`=false` (env wins), else
+    /// `[cache] scheduler_recovery`, else on.
+    fn scheduler_recovery_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(invocation, "KACHE_SCHEDULER_RECOVERY", ignore_env) {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.scheduler_recovery)
+            .unwrap_or(true)
+    }
+
+    /// The scheduler wait limit as a duration; `None` means no limit.
+    pub fn scheduler_wait_limit(&self) -> Option<std::time::Duration> {
+        (self.scheduler_wait_timeout_secs != 0)
+            .then(|| std::time::Duration::from_secs(self.scheduler_wait_timeout_secs))
+    }
+
     pub fn load_planner_config() -> Option<PlannerConfig> {
         Self::load_planner_config_for(&InvocationEnv::capture())
     }
@@ -4033,12 +4601,6 @@ impl Config {
         Self::match_volume_store(&self.volume_stores, &env.resolve(path)?)
     }
 
-    /// Cache dir the wrapper should open for artifacts produced at `path`.
-    /// A mapped volume uses that shard; anything else uses the main store.
-    pub fn cache_dir_for_path(&self, path: &Path) -> &Path {
-        self.volume_store_for(path).unwrap_or(&self.cache_dir)
-    }
-
     /// Config whose `cache_dir` is the shard for `path`. Runtime dir, socket,
     /// and remote settings stay on the main config so daemons and markers
     /// do not move with the shard.
@@ -4068,9 +4630,9 @@ impl Config {
     ) -> Config {
         let mut swept = self.clone();
         swept.cache_dir = shard.store.clone();
-        swept.max_size = shard
-            .max_size
-            .unwrap_or_else(|| disk_share_budget(filesystem_bytes(&shard.store)));
+        swept.max_size = shard.max_size.unwrap_or_else(|| {
+            disk_share_budget_with(filesystem_bytes(&shard.store), self.max_share)
+        });
         swept
     }
 
@@ -4214,7 +4776,26 @@ impl Config {
     /// directory and a store.
     fn pull_request_scope(&self) -> Option<String> {
         self.pull_request_prefix.as_ref().map(|prefix| {
-            let hash = blake3::hash(prefix.as_bytes()).to_hex();
+            let mut scope = blake3::Hasher::new();
+            if let Some(RemoteConfig {
+                backend: RemoteBackendConfig::S3(s3),
+                ..
+            }) = &self.remote
+                && let Some(bucket) = &s3.pull_request_bucket
+            {
+                for segment in [
+                    "s3-pr-bucket",
+                    s3.endpoint.as_deref().unwrap_or(""),
+                    &s3.region,
+                    &s3.bucket,
+                    bucket,
+                ] {
+                    scope.update(segment.as_bytes());
+                    scope.update(&[0]);
+                }
+            }
+            scope.update(prefix.as_bytes());
+            let hash = scope.finalize().to_hex();
             format!("pr-{}", &hash[..8])
         })
     }
@@ -4237,15 +4818,34 @@ impl Config {
         self.runtime_dir.join("summaries.jsonl")
     }
 
+    /// Compatibility path for clients that probe IPC, then build locally if the
+    /// daemon is unavailable. A child of the POSIX null device cannot be bound.
     pub fn socket_path(&self) -> PathBuf {
-        let socket = self
+        self.available_socket_path()
+            .unwrap_or_else(|_| PathBuf::from("/dev/null/d.sock"))
+    }
+
+    /// Daemon startup and service identification require a usable endpoint.
+    pub fn available_socket_path(&self) -> Result<PathBuf> {
+        let scope = self.pull_request_scope();
+        if let Some(socket) = self
             .socket_path_override
             .as_ref()
             .and_then(|path| resolve_socket_path_override(Some(path.as_os_str().to_owned())))
-            .unwrap_or_else(|| self.runtime_dir.join("daemon.sock"));
-        match self.pull_request_scope() {
-            Some(scope) => scoped_socket_path(&socket, &scope),
-            None => socket,
+        {
+            return Ok(scoped_socket_path(socket, scope.as_deref()));
+        }
+        match &self.shared_store_socket {
+            Ok(Some(socket)) => Ok(scoped_socket_path(socket.clone(), scope.as_deref())),
+            Ok(None) => Ok(default_daemon_socket(
+                &self.cache_dir,
+                &self.runtime_dir,
+                scope.as_deref(),
+            )),
+            Err(reason) => anyhow::bail!(
+                "cannot select a private daemon endpoint for {}: {reason}; set KACHE_RUNTIME_DIR or KACHE_SOCKET_PATH to a private location",
+                self.cache_dir.display()
+            ),
         }
     }
 
@@ -4449,28 +5049,28 @@ pub fn default_cache_executables() -> bool {
     cfg!(target_os = "linux") || cfg!(target_os = "macos")
 }
 
-/// Where probe memos (CRT placements, build-script tree digests) live: under
-/// the cache directory the environment selects, else the default one. Callers
-/// without a loaded configuration use this; the configured `cache_dir` wins
-/// where one is at hand.
+/// Where probe memos live for this process's effective configuration.
 pub fn probe_memo_dir() -> PathBuf {
     let invocation = InvocationEnv::capture();
     probe_memo_dir_for(&invocation).unwrap_or_else(|_| {
-        invocation
-            .var_os("KACHE_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_cache_dir_for(&invocation))
+        let domain = invocation.var("KACHE_TRUST_DOMAIN").ok();
+        isolate_cache_dir_for_trust_domain(default_cache_dir_for(&invocation), domain.as_deref())
             .join("probes")
     })
 }
 
-/// Probe memos belong to the invoking client's store selection.
+/// Probe memos follow the configured writable store, including its trust domain.
 pub fn probe_memo_dir_for(invocation: &InvocationEnv) -> Result<PathBuf> {
-    let base = invocation
-        .var_os("KACHE_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_cache_dir_for(invocation));
-    Ok(resolve_invocation_path(invocation, &base)?.join("probes"))
+    invocation
+        .derived_path(Path::new(""), "probe-memo-dir", || {
+            let file_config = Config::load_file_config_for(invocation);
+            let ignore_env = Config::ignore_env_enabled(&file_config);
+            let cache_dir =
+                Config::configured_cache_dir_for(invocation, &file_config, ignore_env).ok()?;
+            let domain = invocation.var("KACHE_TRUST_DOMAIN").ok();
+            Some(isolate_cache_dir_for_trust_domain(cache_dir, domain.as_deref()).join("probes"))
+        })
+        .context("resolving the configured probe memo directory")
 }
 
 pub fn default_cache_dir() -> PathBuf {
@@ -4498,11 +5098,33 @@ fn resolve_invocation_path(invocation: &InvocationEnv, path: &Path) -> Result<Pa
 
 const PROJECT_CONFIG_NAME: &str = ".kache.toml";
 
+/// Keys a project's `.kache.toml` never takes from the user config it
+/// inherits, and why. They match [`HOST_EXCLUDED_KEYS`]: whether the
+/// environment is read for a project is that project's choice.
+const USER_LAYER_EXCLUDED_KEYS: &[(&[&str], &str)] = &[
+    (&["inherit"], INHERIT_IS_PROJECT_ONLY),
+    (&["workspace"], "only a project's .kache.toml may set it"),
+    (
+        &["cache", "ignore_env"],
+        "a project that inherits must set it itself",
+    ),
+];
+
+/// Why `inherit` has no effect outside a discovered project file.
+const INHERIT_IS_PROJECT_ONLY: &str = "it only applies in a project's .kache.toml";
+
 /// Machine-wide config, read underneath whichever single file
 /// [`resolve_config_path`] picks. It lets a host owner set a key for every
 /// build on the machine, including CI jobs whose `KACHE_CONFIG` points at a
-/// file the job writes itself.
+/// file the job writes itself. Windows reads
+/// `%ProgramData%\kache\config.toml` instead.
 pub const HOST_CONFIG_PATH: &str = "/etc/kache/config.toml";
+
+/// The host file under `%ProgramData%` on Windows. [`HOST_CONFIG_PATH`]
+/// has no drive there, so it names a file on whichever drive the working
+/// directory is on.
+#[cfg(any(test, windows))]
+const WINDOWS_HOST_CONFIG_FILE: &str = r"kache\config.toml";
 
 /// Tables a higher layer replaces whole instead of merging key by key. A
 /// remote or a planner is one coherent description: laying a project's
@@ -4520,6 +5142,7 @@ const HOST_ATOMIC_TABLES: &[&[&str]] = &[
 /// A host `ignore_env` would turn off the environment for every build on the
 /// machine, and the environment wins over both files.
 const HOST_EXCLUDED_KEYS: &[(&[&str], &str)] = &[
+    (&["inherit"], INHERIT_IS_PROJECT_ONLY),
     (&["workspace"], "only a project's .kache.toml may set it"),
     (
         &["cache", "ignore_env"],
@@ -4551,7 +5174,82 @@ pub fn host_config_path_for(invocation: &InvocationEnv) -> Option<PathBuf> {
         #[cfg(test)]
         Err(_) => None,
         #[cfg(not(test))]
-        Err(_) => Some(PathBuf::from(HOST_CONFIG_PATH)),
+        Err(_) => default_host_config_path_for(invocation),
+    }
+}
+
+/// The host file read when `KACHE_HOST_CONFIG` is unset: [`HOST_CONFIG_PATH`],
+/// or on Windows `%ProgramData%\kache\config.toml`.
+pub fn default_host_config_path() -> Option<PathBuf> {
+    default_host_config_path_for(&InvocationEnv::capture())
+}
+
+fn default_host_config_path_for(invocation: &InvocationEnv) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_default_host_config_path(invocation)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = invocation;
+        Some(PathBuf::from(HOST_CONFIG_PATH))
+    }
+}
+
+/// The Windows host file read when `KACHE_HOST_CONFIG` is unset. See
+/// [`windows_host_config_location`].
+#[cfg(windows)]
+fn windows_default_host_config_path(invocation: &InvocationEnv) -> Option<PathBuf> {
+    let program_data = program_data_host_config_path(invocation);
+    let chosen = windows_host_config_location(
+        program_data.clone(),
+        invocation.resolve(Path::new(HOST_CONFIG_PATH)),
+    )?;
+    if let Some(replacement) = program_data.filter(|replacement| *replacement != chosen) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "host config read from {}; move it to {} (the legacy path stops being read once that file exists)",
+                chosen.display(),
+                replacement.display(),
+            );
+        });
+    }
+    Some(chosen)
+}
+
+/// `%ProgramData%\kache\config.toml`, or `None` when `ProgramData` is unset
+/// or not absolute.
+#[cfg(any(test, windows))]
+fn program_data_host_config_path(invocation: &InvocationEnv) -> Option<PathBuf> {
+    invocation
+        .var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(WINDOWS_HOST_CONFIG_FILE))
+}
+
+/// Which Windows host file to read: `program_data`, the `%ProgramData%`
+/// file, unless only `legacy` exists. Earlier releases read
+/// [`HOST_CONFIG_PATH`] on Windows too, which names a file on the working
+/// directory's drive, and the docs named that path for every platform. A
+/// host owner who put the file there keeps it working, with a warning,
+/// until the `%ProgramData%` file exists. A `%ProgramData%` file whose
+/// existence cannot be checked, say behind an admin-only ACL, counts as
+/// present, so its read error is reported instead of the legacy file being
+/// read in its place.
+#[cfg(any(test, windows))]
+fn windows_host_config_location(
+    program_data: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match (program_data, legacy) {
+        (Some(current), Some(legacy))
+            if !current.try_exists().unwrap_or(true) && legacy.is_file() =>
+        {
+            Some(legacy)
+        }
+        (program_data, legacy) => program_data.or(legacy),
     }
 }
 
@@ -4581,8 +5279,9 @@ pub fn set_host_config_for_test(path: &std::path::Path) -> HostConfigForTest {
     HostConfigForTest(HOST_CONFIG_FOR_TEST.with(|current| current.replace(Some(path.into()))))
 }
 
-/// The host file as read at one moment, shared by the merge and the
-/// provenance fingerprint so both see the same bytes.
+/// A file laid under the chosen one (the host file, or the user config a
+/// project's `.kache.toml` inherits) as read at one moment, shared by the
+/// merge and the provenance fingerprint so both see the same bytes.
 #[derive(Debug, Clone)]
 struct HostConfigSnapshot {
     path: PathBuf,
@@ -4598,7 +5297,19 @@ fn read_host_config_snapshot() -> Option<HostConfigSnapshot> {
 }
 
 fn read_host_config_snapshot_for(invocation: &InvocationEnv) -> Option<HostConfigSnapshot> {
-    let path = invocation.resolve(&host_config_path_for(invocation)?)?;
+    read_host_config_snapshot_at(resolve_host_config_path_for(invocation)?)
+}
+
+/// The host file for `invocation` as an absolute path, or `None` when the
+/// layer is off. The watcher saves this path because it
+/// can depend on the working directory: on Windows the default
+/// [`HOST_CONFIG_PATH`] has no drive, so it names a file on the working
+/// directory's drive, and `KACHE_HOST_CONFIG` may be relative.
+fn resolve_host_config_path_for(invocation: &InvocationEnv) -> Option<PathBuf> {
+    invocation.resolve(&host_config_path_for(invocation)?)
+}
+
+fn read_host_config_snapshot_at(path: PathBuf) -> Option<HostConfigSnapshot> {
     match std::fs::read(&path) {
         Ok(bytes) => Some(HostConfigSnapshot {
             path,
@@ -4614,27 +5325,81 @@ fn read_host_config_snapshot_for(invocation: &InvocationEnv) -> Option<HostConfi
     }
 }
 
-/// Parse the host file into a table ready to merge. It is checked against
-/// the config schema on its own, so a typo is reported against the host file
-/// instead of surfacing later as an error in the chosen one.
-fn parse_host_config(host: &HostConfigSnapshot) -> Result<toml::Table> {
-    if matches!(host.state, ConfigFileState::Unreadable) {
-        anyhow::bail!("cannot read {}", host.path.display());
+/// The user config the chosen file inherits, given that file's `bytes`, or
+/// `None` when it does not inherit or the user config does not exist.
+/// `user_path` comes from [`user_layer_path_for`].
+fn read_user_layer_snapshot(
+    user_path: Option<PathBuf>,
+    bytes: &[u8],
+) -> Option<HostConfigSnapshot> {
+    let user_path = user_path?;
+    if !sets_inherit(bytes) {
+        return None;
     }
-    let content = std::str::from_utf8(&host.bytes).context("reading host config as UTF-8")?;
-    let mut table: toml::Table = toml::from_str(content).context("parsing host config")?;
-    for (key, reason) in HOST_EXCLUDED_KEYS {
+    read_host_config_snapshot_at(user_path)
+}
+
+/// The absolute path of the user config `chosen` may inherit, or `None` when
+/// `chosen` is not a discovered project file. The watcher saves this path, as
+/// it does the host file's, because `XDG_CONFIG_HOME` may be relative.
+fn user_layer_path_for(invocation: &InvocationEnv, chosen: &Path) -> Option<PathBuf> {
+    if !is_discovered_project_config(invocation, chosen) {
+        return None;
+    }
+    invocation.resolve(&config_file_path_for(invocation))
+}
+
+/// Whether a config file's content sets `inherit = true`.
+fn sets_inherit(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|content| toml::from_str::<toml::Table>(content).ok())
+        .and_then(|table| table.get("inherit").and_then(toml::Value::as_bool))
+        == Some(true)
+}
+
+/// Whether `path` is a `.kache.toml` found by walking up from the working
+/// directory, as opposed to a file `KACHE_CONFIG` names.
+fn is_discovered_project_config(invocation: &InvocationEnv, path: &Path) -> bool {
+    invocation.var("KACHE_CONFIG").is_err()
+        && path
+            .file_name()
+            .is_some_and(|name| name == PROJECT_CONFIG_NAME)
+}
+
+/// Parse the host file into a table ready to merge.
+fn parse_host_config(host: &HostConfigSnapshot) -> Result<toml::Table> {
+    parse_config_layer(host, "host config", HOST_EXCLUDED_KEYS)
+}
+
+/// Parse a layer file into a table ready to merge, without the `excluded`
+/// keys. It is checked against the config schema on its own, so a typo is
+/// reported against the layer's file instead of surfacing later as an error
+/// in the chosen one.
+fn parse_config_layer(
+    layer: &HostConfigSnapshot,
+    kind: &str,
+    excluded: &[(&[&str], &str)],
+) -> Result<toml::Table> {
+    if matches!(layer.state, ConfigFileState::Unreadable) {
+        anyhow::bail!("cannot read {}", layer.path.display());
+    }
+    let content =
+        std::str::from_utf8(&layer.bytes).with_context(|| format!("reading {kind} as UTF-8"))?;
+    let mut table: toml::Table =
+        toml::from_str(content).with_context(|| format!("parsing {kind}"))?;
+    for (key, reason) in excluded {
         if remove_config_key(&mut table, key) {
             tracing::warn!(
-                "host config {}: ignoring {}: {reason}",
-                host.path.display(),
+                "{kind} {}: ignoring {}: {reason}",
+                layer.path.display(),
                 key.join(".")
             );
         }
     }
     toml::Value::Table(table.clone())
         .try_into::<FileConfig>()
-        .context("host config does not match the kache config schema")?;
+        .with_context(|| format!("{kind} does not match the kache config schema"))?;
     Ok(table)
 }
 
@@ -4717,6 +5482,23 @@ fn host_config_layer(host: Option<&HostConfigSnapshot>) -> Option<toml::Table> {
         Ok(table) => Some(table),
         Err(error) => {
             tracing::warn!("ignoring host config {}: {error:#}", host.path.display());
+            None
+        }
+    }
+}
+
+/// The user config to merge under a project that inherits it, or `None`.
+/// Like the host file, one that cannot be read or parsed is warned about and
+/// skipped, so it cannot change how the project resolves the keys it sets.
+fn user_config_layer(user: Option<&HostConfigSnapshot>) -> Option<toml::Table> {
+    let user = user?;
+    match parse_config_layer(user, "user config", USER_LAYER_EXCLUDED_KEYS) {
+        Ok(table) => Some(table),
+        Err(error) => {
+            tracing::warn!(
+                "ignoring user config {} under the project config: {error:#}",
+                user.path.display()
+            );
             None
         }
     }
@@ -4857,25 +5639,135 @@ pub fn unusable_config_file() -> Option<(PathBuf, String)> {
     Some((path, reason))
 }
 
-/// Parse the chosen file's content, laid over the host layer when there is
-/// one. With no host layer this is exactly the single-file parse.
-fn parse_layered_file_config_for(
-    invocation: &InvocationEnv,
-    content: &str,
-    host: Option<toml::Table>,
-) -> Result<FileConfig> {
-    let Some(mut merged) = host else {
-        return toml::from_str(content).context("parsing kache config file");
-    };
-    let chosen: toml::Table = toml::from_str(content).context("parsing kache config file")?;
-    yield_host_tables_to_env_for(invocation, &mut merged, Some(&chosen));
-    merge_config_tables(&mut merged, chosen);
-    toml::Value::Table(merged)
-        .try_into()
-        .context("parsing kache config file")
+fn queue_checkout_config(invocation: &InvocationEnv, path: &Path) -> bool {
+    // A queue checkout contains the proposed changes. Its auto-discovered
+    // project file cannot grant that candidate permission to upload.
+    invocation.var("GITHUB_EVENT_NAME").as_deref() == Ok("merge_group")
+        && crate::policy::env_truthy(invocation.var("GITHUB_ACTIONS").ok())
+        && is_discovered_project_config(invocation, path)
 }
 
-/// What the host layer contributes, as `kache doctor` reports it.
+/// Parse the chosen file's content, laid over the user config it inherits and
+/// the host layer when there are any. With neither this is exactly the
+/// single-file parse.
+fn parse_layered_file_config_for(
+    invocation: &InvocationEnv,
+    path: &Path,
+    content: &str,
+    host: Option<toml::Table>,
+    user: Option<toml::Table>,
+) -> Result<FileConfig> {
+    let queue_project = queue_checkout_config(invocation, path);
+    if host.is_none() && user.is_none() && !queue_project {
+        let mut file: FileConfig = toml::from_str(content).context("parsing kache config file")?;
+        drop_misplaced_inherit(invocation, path, &mut file);
+        return Ok(file);
+    }
+    let mut merged = host.unwrap_or_default();
+    let mut chosen: toml::Table = toml::from_str(content).context("parsing kache config file")?;
+    if queue_project {
+        remove_config_key(&mut chosen, &["cache", "github_writes"]);
+    }
+    // A project file and the user config it inherits stand where one chosen
+    // file does: together they win over the host file, and the environment
+    // wins over both.
+    if let Some(mut user) = user {
+        apply_user_limits(&mut chosen, &mut user);
+        merge_config_tables(&mut user, chosen);
+        chosen = user;
+    }
+    yield_host_tables_to_env_for(invocation, &mut merged, Some(&chosen));
+    merge_config_tables(&mut merged, chosen);
+    let mut file: FileConfig = toml::Value::Table(merged)
+        .try_into()
+        .context("parsing kache config file")?;
+    drop_misplaced_inherit(invocation, path, &mut file);
+    Ok(file)
+}
+
+/// Keep a project from loosening the user's limits on a remote or planner it
+/// inherits. The project can tighten them, and a remote it declares itself
+/// follows its own keys. A project key that loses is removed, so the merge
+/// and `kache doctor` both see the user's value.
+fn apply_user_limits(project: &mut toml::Table, user: &mut toml::Table) {
+    let inherits =
+        |table: &str| cache_key_of(user, table).is_some() && cache_key_of(project, table).is_none();
+    let inherits_remote = inherits("remote");
+    let inherits_planner = inherits("planner");
+    let loosens = |key: &str| {
+        cache_key_of(user, key).and_then(toml::Value::as_bool) == Some(true)
+            && cache_key_of(project, key).and_then(toml::Value::as_bool) == Some(false)
+    };
+    let loosens_local_only = loosens("local_only");
+    let loosens_readonly = loosens("remote_readonly");
+
+    if inherits_remote {
+        for (key, loosened) in [
+            ("local_only", loosens_local_only),
+            ("remote_readonly", loosens_readonly),
+        ] {
+            if loosened {
+                remove_config_key(project, &["cache", key]);
+                tracing::warn!(
+                    "project config: ignoring cache.{key} = false: the user config sets it for the remote this project inherits"
+                );
+            }
+        }
+        limit_github_writes(project, user);
+    } else if loosens_local_only && inherits_planner {
+        // The project may use its own remote, but not the user's planner.
+        remove_config_key(user, &["cache", "planner"]);
+        tracing::warn!(
+            "project config: not inheriting cache.planner: the user config sets local_only"
+        );
+    }
+}
+
+/// Drop the events a project's `github_writes` adds to the user's list. A
+/// name kache does not know stays, because it turns every exception off.
+fn limit_github_writes(project: &mut toml::Table, user: &toml::Table) {
+    let Some(allowed) = cache_key_of(user, "github_writes").and_then(toml::Value::as_array) else {
+        return;
+    };
+    let known = |event: &toml::Value| {
+        event
+            .as_str()
+            .is_some_and(crate::policy::is_github_write_event)
+    };
+    if !allowed.iter().all(known) {
+        remove_config_key(project, &["cache", "github_writes"]);
+        return;
+    }
+    if let Some(events) = project
+        .get_mut("cache")
+        .and_then(|cache| cache.get_mut("github_writes"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        events.retain(|event| allowed.contains(event) || !known(event));
+    }
+}
+
+/// The value of `[cache] key` in a config table.
+fn cache_key_of<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
+    table.get("cache")?.get(key)
+}
+
+/// Clear `inherit` and warn when the chosen file is not a discovered project
+/// file, where the key has no effect.
+fn drop_misplaced_inherit(invocation: &InvocationEnv, path: &Path, file: &mut FileConfig) {
+    if is_discovered_project_config(invocation, path) {
+        return;
+    }
+    if file.inherit.take().is_some() {
+        tracing::warn!(
+            "config {}: ignoring inherit: {INHERIT_IS_PROJECT_ONLY}",
+            path.display()
+        );
+    }
+}
+
+/// What the host layer, or the user config a project inherits, contributes,
+/// as `kache doctor` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostConfigStatus {
     /// `KACHE_HOST_CONFIG` is set but empty: there is no host layer.
@@ -4904,14 +5796,16 @@ pub struct HostConfigKey {
 pub enum HostKeySource {
     /// The host value is in effect.
     Host,
-    /// The chosen config file sets the same key.
+    /// A config file above the host layer sets the same key: the chosen
+    /// file, or the user config that file inherits.
     ChosenFile(PathBuf),
     /// A `KACHE_*` variable overrides it.
     Env(&'static str),
 }
 
 /// Resolve what the host layer contributes and what overrides each of its
-/// keys: the environment first, then the chosen file.
+/// keys: the environment first, then the chosen file, then the user config
+/// a project file inherits.
 pub fn host_config_status() -> HostConfigStatus {
     let Some(path) = host_config_path() else {
         return HostConfigStatus::Disabled;
@@ -4928,51 +5822,115 @@ pub fn host_config_status() -> HostConfigStatus {
             };
         }
     };
+    let invocation = InvocationEnv::capture();
     let chosen_path = normalize_config_path(resolve_config_path());
-    let chosen: toml::Table = std::fs::read_to_string(&chosen_path)
-        .ok()
-        .and_then(|content| toml::from_str(&content).ok())
-        .unwrap_or_default();
+    let chosen_bytes = std::fs::read(&chosen_path).unwrap_or_default();
+    let mut chosen = chosen_config_table(&invocation, &chosen_path, &chosen_bytes);
+    let user = read_user_layer_snapshot(
+        user_layer_path_for(&invocation, &chosen_path),
+        &chosen_bytes,
+    );
+    let mut user_table = user_config_layer(user.as_ref());
+    if let Some(table) = &mut user_table {
+        apply_user_limits(&mut chosen, table);
+    }
+    let mut above = vec![(Some(&chosen), chosen_path.as_path())];
+    if let (Some(user), Some(table)) = (&user, &user_table) {
+        above.push((Some(table), user.path.as_path()));
+    }
     let ignore_env = Config::ignore_env_enabled(&Config::load_file_config());
     let mut keys = Vec::new();
-    collect_host_keys(
-        &table,
-        Some(&chosen),
-        &mut Vec::new(),
-        &chosen_path,
-        ignore_env,
-        &mut keys,
-    );
+    collect_host_keys(&table, &above, &mut Vec::new(), ignore_env, &mut keys);
     HostConfigStatus::Present {
         path: host.path,
         keys,
     }
 }
 
+/// Resolve what the chosen project file inherits from the user config and what
+/// overrides each of those keys. `None` when the project does not inherit.
+/// [`HostKeySource::Host`] marks a key whose user value is in effect.
+pub fn inherited_config_status(invocation: &InvocationEnv) -> Option<HostConfigStatus> {
+    let chosen_path = resolve_config_path_for(invocation).ok()?;
+    let user_path = user_layer_path_for(invocation, &chosen_path)?;
+    let chosen_bytes = std::fs::read(&chosen_path).ok()?;
+    if !sets_inherit(&chosen_bytes) {
+        return None;
+    }
+    let Some(user) = read_host_config_snapshot_at(user_path.clone()) else {
+        return Some(HostConfigStatus::Absent { path: user_path });
+    };
+    let mut table = match parse_config_layer(&user, "user config", USER_LAYER_EXCLUDED_KEYS) {
+        Ok(table) => table,
+        Err(error) => {
+            return Some(HostConfigStatus::Invalid {
+                path: user.path,
+                error: format!("{error:#}"),
+            });
+        }
+    };
+    let mut chosen = chosen_config_table(invocation, &chosen_path, &chosen_bytes);
+    apply_user_limits(&mut chosen, &mut table);
+    let ignore_env = Config::ignore_env_enabled(&Config::load_file_config_for(invocation));
+    let mut keys = Vec::new();
+    collect_host_keys(
+        &table,
+        &[(Some(&chosen), chosen_path.as_path())],
+        &mut Vec::new(),
+        ignore_env,
+        &mut keys,
+    );
+    Some(HostConfigStatus::Present {
+        path: user.path,
+        keys,
+    })
+}
+
+/// The chosen file's keys as the merge reads them, empty when the file does
+/// not parse.
+fn chosen_config_table(invocation: &InvocationEnv, path: &Path, bytes: &[u8]) -> toml::Table {
+    let mut table: toml::Table = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|content| toml::from_str(content).ok())
+        .unwrap_or_default();
+    if queue_checkout_config(invocation, path) {
+        remove_config_key(&mut table, &["cache", "github_writes"]);
+    }
+    table
+}
+
+/// Record where each key of `host` resolves. `above` holds the tables of
+/// the files laid over the host layer at this depth, highest first, each
+/// with its file's path.
 fn collect_host_keys(
     host: &toml::Table,
-    chosen: Option<&toml::Table>,
+    above: &[(Option<&toml::Table>, &std::path::Path)],
     path: &mut Vec<String>,
-    chosen_path: &std::path::Path,
     ignore_env: bool,
     out: &mut Vec<HostConfigKey>,
 ) {
     for (key, value) in host {
         path.push(key.clone());
-        let chosen_value = chosen.and_then(|table| table.get(key));
+        let above_values: Vec<_> = above
+            .iter()
+            .map(|(table, file)| (table.and_then(|table| table.get(key)), *file))
+            .collect();
         match value {
             toml::Value::Table(inner) if !is_host_atomic_table(path) => {
-                let chosen_inner = match chosen_value {
-                    Some(toml::Value::Table(table)) => Some(table),
-                    _ => None,
-                };
-                collect_host_keys(inner, chosen_inner, path, chosen_path, ignore_env, out);
+                let above_inner: Vec<_> = above_values
+                    .iter()
+                    .map(|(value, file)| (value.and_then(toml::Value::as_table), *file))
+                    .collect();
+                collect_host_keys(inner, &above_inner, path, ignore_env, out);
             }
             _ => {
+                let overriding_file = above_values
+                    .iter()
+                    .find_map(|(value, file)| value.map(|_| *file));
                 let source = if let Some(var) = env_override_for(path, ignore_env) {
                     HostKeySource::Env(var)
-                } else if chosen_value.is_some() {
-                    HostKeySource::ChosenFile(chosen_path.to_path_buf())
+                } else if let Some(file) = overriding_file {
+                    HostKeySource::ChosenFile(file.to_path_buf())
                 } else {
                     HostKeySource::Host
                 };
@@ -5005,8 +5963,9 @@ fn env_override_for(path: &[String], ignore_env: bool) -> Option<&'static str> {
 
 /// Exact config-file snapshot used by one [`Config::load_with_provenance`].
 /// The fingerprint includes the normalized absolute path, presence state, and
-/// bytes, plus the host file's when one exists. It is stable across processes
-/// running the same kache build.
+/// bytes, plus the host file's when one exists and the user config's when a
+/// project file inherits it. It is stable across processes running the same
+/// kache build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigFileProvenance {
     pub path: PathBuf,
@@ -5026,6 +5985,7 @@ impl ConfigFileProvenance {
         state: ConfigFileState,
         bytes: &[u8],
         host: Option<&HostConfigSnapshot>,
+        user: Option<&HostConfigSnapshot>,
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"kache.config-file-provenance.v1\0");
@@ -5033,15 +5993,17 @@ impl ConfigFileProvenance {
         hasher.update(&[0, state as u8]);
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
-        // Folded in only when a host file exists, so a machine without one
-        // fingerprints exactly as before, and editing the host file restarts
-        // a daemon the same way editing the chosen file does.
-        if let Some(host) = host {
-            hasher.update(b"\0host\0");
-            hasher.update(host.path.as_os_str().as_encoded_bytes());
-            hasher.update(&[0, host.state as u8]);
-            hasher.update(&(host.bytes.len() as u64).to_le_bytes());
-            hasher.update(&host.bytes);
+        // Each layer is folded in only when its file exists, so a machine
+        // without one fingerprints exactly as before, and editing a layer
+        // restarts a daemon the same way editing the chosen file does.
+        for (tag, layer) in [(&b"\0host\0"[..], host), (&b"\0user\0"[..], user)] {
+            if let Some(layer) = layer {
+                hasher.update(tag);
+                hasher.update(layer.path.as_os_str().as_encoded_bytes());
+                hasher.update(&[0, layer.state as u8]);
+                hasher.update(&(layer.bytes.len() as u64).to_le_bytes());
+                hasher.update(&layer.bytes);
+            }
         }
         Self {
             path,
@@ -5078,16 +6040,57 @@ fn normalize_config_path_from(path: PathBuf, current_dir: Option<&std::path::Pat
 }
 
 pub fn config_file_provenance_at(path: PathBuf) -> ConfigFileProvenance {
-    let host = read_host_config_snapshot();
+    let invocation = InvocationEnv::capture();
+    let host_path = resolve_host_config_path_for(&invocation);
+    let user_path = user_layer_path_for(&invocation, &path);
+    config_file_provenance_with_layers(path, host_path, user_path)
+}
+
+fn config_file_provenance_with_layers(
+    path: PathBuf,
+    host_path: Option<PathBuf>,
+    user_path: Option<PathBuf>,
+) -> ConfigFileProvenance {
+    let host = host_path.and_then(read_host_config_snapshot_at);
     let host = host.as_ref();
     match std::fs::read(&path) {
         Ok(bytes) => {
-            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Present, &bytes, host)
+            let user = read_user_layer_snapshot(user_path, &bytes);
+            ConfigFileProvenance::from_snapshot(
+                path,
+                ConfigFileState::Present,
+                &bytes,
+                host,
+                user.as_ref(),
+            )
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host)
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host, None)
         }
-        Err(_) => ConfigFileProvenance::from_snapshot(path, ConfigFileState::Unreadable, &[], host),
+        Err(_) => {
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Unreadable, &[], host, None)
+        }
+    }
+}
+
+/// Watch the files selected by the loading invocation, even if the daemon
+/// later changes directory. Keep the path even when the host file is absent.
+/// Each poll reads `inherit` again, so adding or removing it is a change.
+pub fn config_file_watcher_for(
+    provenance: &ConfigFileProvenance,
+    invocation: &InvocationEnv,
+) -> impl Fn() -> bool + Send + 'static + use<> {
+    let host_path = resolve_host_config_path_for(invocation);
+    let user_path = user_layer_path_for(invocation, &provenance.path);
+    let baseline = provenance.clone();
+    move || {
+        config_file_provenance_with_layers(
+            baseline.path.clone(),
+            host_path.clone(),
+            user_path.clone(),
+        )
+        .fingerprint
+            != baseline.fingerprint
     }
 }
 
@@ -5182,10 +6185,65 @@ fn nearest_project_config_path(current_dir: Option<&std::path::Path>) -> Option<
     for dir in current_dir.ancestors() {
         let candidate = dir.join(PROJECT_CONFIG_NAME);
         if candidate.exists() {
-            return Some(candidate);
+            if project_config_trusted(&candidate, current_dir) {
+                return Some(candidate);
+            }
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "ignoring {}: another account owns it, anyone can write it, \
+                     or it is not a file; point KACHE_CONFIG at it to use it anyway",
+                    candidate.display()
+                );
+            });
         }
     }
     None
+}
+
+/// Whether a `.kache.toml` found by walking up from `start` may configure
+/// this build. Walking up can leave the project, into a directory such as
+/// `/tmp` where another account could have put a file that redirects the
+/// store or the remote. A file is trusted when it belongs to this user, to
+/// root, or to whoever owns the directory the build runs in (whose code the
+/// build compiles anyway), and not everyone can write it. A symbolic link
+/// must belong to one of them too, so another account cannot point it at a
+/// trusted file while it is checked and elsewhere when it is read.
+fn project_config_trusted(path: &Path, start: &Path) -> bool {
+    #[cfg(not(unix))]
+    {
+        // Windows has no owner ids to compare.
+        let _ = (path, start);
+        true
+    }
+    #[cfg(unix)]
+    project_config_trusted_unix(path, start)
+}
+
+#[cfg(unix)]
+fn project_config_trusted_unix(path: &Path, start: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(link), Ok(file)) = (std::fs::symlink_metadata(path), std::fs::metadata(path)) else {
+        return false;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let start_owner = std::fs::metadata(start).ok().map(|meta| meta.uid());
+    let trusted_owner = |owner| project_config_owner_trusted(owner, euid, start_owner);
+    file.is_file()
+        && file.mode() & 0o002 == 0
+        && trusted_owner(file.uid())
+        && trusted_owner(link.uid())
+}
+
+/// The overflow id stands for every account a user namespace does not map,
+/// so owning the build directory as it proves nothing.
+#[cfg(unix)]
+const OVERFLOW_UID: u32 = 65534;
+
+#[cfg(unix)]
+fn project_config_owner_trusted(owner: u32, euid: u32, start_owner: Option<u32>) -> bool {
+    owner == euid || owner == 0 || (owner != OVERFLOW_UID && Some(owner) == start_owner)
 }
 
 pub fn config_file_path() -> PathBuf {
@@ -5200,10 +6258,34 @@ pub fn config_file_path() -> PathBuf {
     config_base.join("kache").join("config.toml")
 }
 
+/// The default endpoint used both by callers and by login-service discovery.
+pub fn default_daemon_socket(cache: &Path, runtime: &Path, scope: Option<&str>) -> PathBuf {
+    let socket = scoped_socket_path(runtime.join("daemon.sock"), scope);
+    #[cfg(unix)]
+    if runtime == cache {
+        use std::os::unix::fs::PermissionsExt;
+        // Keep both the data and control endpoints within the legacy path budget.
+        let ipc = scoped_socket_path(runtime.join("ipc/d.sock"), scope);
+        // Older daemons leave the run lock behind when they stop. A fresh
+        // store always chooses ipc, even before the store directory exists.
+        let legacy = std::fs::symlink_metadata(runtime)
+            .is_ok_and(|meta| meta.is_dir() && meta.permissions().mode() & 0o7777 == 0o700)
+            && socket.with_extension("run.lock").is_file()
+            && !ipc.with_extension("run.lock").is_file();
+        if !legacy {
+            return ipc;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cache;
+    socket
+}
+
 /// Resolve the daemon endpoint once. Invalid values fall back to the default
 /// instead of reaching daemon startup's `socket_path.parent().unwrap()` calls.
 /// `daemon.sock` becomes `daemon-<scope>.sock` in the same directory.
-fn scoped_socket_path(socket: &Path, scope: &str) -> PathBuf {
+fn scoped_socket_path(socket: PathBuf, scope: Option<&str>) -> PathBuf {
+    let Some(scope) = scope else { return socket };
     let mut name = socket.file_stem().unwrap_or_default().to_os_string();
     name.push("-");
     name.push(scope);
@@ -5218,7 +6300,7 @@ fn resolve_socket_path_override(raw: Option<std::ffi::OsString>) -> Option<PathB
     let raw = raw?;
     if raw.is_empty() {
         tracing::warn!(
-            "ignoring empty KACHE_SOCKET_PATH; falling back to <runtime_dir>/daemon.sock"
+            "ignoring empty KACHE_SOCKET_PATH; falling back to the default daemon socket"
         );
         return None;
     }
@@ -5476,6 +6558,15 @@ fn parse_restore_max_size(value: &str, source: &str) -> Option<u64> {
     Some(bytes)
 }
 
+fn parse_positive_size(value: &str, source: &str) -> Option<u64> {
+    let bytes = parse_size_checked(value, source)?;
+    if bytes == 0 {
+        tracing::warn!(%source, "size limit must be greater than zero; ignoring value");
+        return None;
+    }
+    Some(bytes)
+}
+
 pub fn parse_size(s: &str) -> Option<u64> {
     crate::size::parse_size(s)
 }
@@ -5485,13 +6576,44 @@ pub fn parse_size(s: &str) -> Option<u64> {
 /// Pure so tests pin floor / cap / rounding without touching a real disk.
 /// `None` or `0` (probe failed) uses [`DISK_SHARE_FALLBACK`].
 pub fn disk_share_budget(filesystem_bytes: Option<u64>) -> u64 {
+    disk_share_budget_with(filesystem_bytes, None)
+}
+
+/// [`disk_share_budget`] for an explicit `share` in percent: the share of
+/// the volume, rounded to the nearest GiB and floored at
+/// [`DISK_SHARE_FLOOR`], with no cap. `None` is the default share and cap.
+pub fn disk_share_budget_with(filesystem_bytes: Option<u64>, share: Option<u64>) -> u64 {
     let Some(total) = filesystem_bytes.filter(|&n| n > 0) else {
         return DISK_SHARE_FALLBACK;
     };
-    let raw = total.saturating_mul(DISK_SHARE_PERCENT) / 100;
+    let percent = share.unwrap_or(DISK_SHARE_PERCENT);
+    let raw = u64::try_from(u128::from(total) * u128::from(percent) / 100).unwrap_or(u64::MAX);
     const GIB: u64 = 1024 * 1024 * 1024;
     let rounded = raw.saturating_add(GIB / 2) / GIB * GIB;
-    rounded.clamp(DISK_SHARE_FLOOR, DISK_SHARE_CAP)
+    let cap = if share.is_some() {
+        u64::MAX
+    } else {
+        DISK_SHARE_CAP
+    };
+    rounded.clamp(DISK_SHARE_FLOOR, cap)
+}
+
+/// Parse a store share: a whole percent from 1 to [`DISK_SHARE_MAX_PERCENT`],
+/// with or without `%`. Anything else is ignored with a warning, and the
+/// next source or the default applies.
+fn parse_max_share(value: &str, source: &str) -> Option<u64> {
+    let digits = value.trim();
+    let digits = digits.strip_suffix('%').unwrap_or(digits).trim();
+    match digits.parse::<u64>() {
+        Ok(percent) if (1..=DISK_SHARE_MAX_PERCENT).contains(&percent) => Some(percent),
+        _ => {
+            tracing::warn!(
+                "ignoring {source}={value:?}: expected a whole percent from 1 to \
+                 {DISK_SHARE_MAX_PERCENT}, such as `10` or `\"10%\"`"
+            );
+            None
+        }
+    }
 }
 
 /// Phrase the effective store limit for stats / gc / doctor.
@@ -5500,12 +6622,26 @@ pub fn disk_share_budget(filesystem_bytes: Option<u64>) -> u64 {
 /// so. An explicit env/TOML value that happens to equal that number is labelled
 /// the same way; that collision is rare and still names a real bound.
 pub fn describe_max_size(max_size: u64, filesystem_bytes: Option<u64>) -> String {
-    let derived = disk_share_budget(filesystem_bytes);
+    describe_max_size_with(max_size, filesystem_bytes, None)
+}
+
+/// [`describe_max_size`] for a store whose share is `share`; see
+/// [`disk_share_budget_with`].
+pub fn describe_max_size_with(
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> String {
+    let derived = disk_share_budget_with(filesystem_bytes, share);
     if max_size != derived {
         return ByteSize(max_size).to_string();
     }
     match filesystem_bytes.filter(|&n| n > 0) {
-        Some(total) => format!("{} ({})", ByteSize(max_size), disk_share_note(total)),
+        Some(total) => format!(
+            "{} ({})",
+            ByteSize(max_size),
+            disk_share_note_with(total, share)
+        ),
         None => format!("{} (default; disk size unknown)", ByteSize(max_size)),
     }
 }
@@ -5519,6 +6655,20 @@ pub fn disk_share_note(total: u64) -> String {
         ByteSize(DISK_SHARE_FLOOR),
         ByteSize(DISK_SHARE_CAP)
     )
+}
+
+/// How the disk-share budget was derived for a volume of `total` bytes:
+/// `5% of 1.8 TiB, floor 5.0 GiB, cap 100.0 GiB` for the default share,
+/// `10% of 3.6 TiB, floor 5.0 GiB` for an explicit one, which has no cap.
+pub fn disk_share_note_with(total: u64, share: Option<u64>) -> String {
+    match share {
+        None => disk_share_note(total),
+        Some(percent) => format!(
+            "{percent}% of {}, floor {}",
+            ByteSize(total),
+            ByteSize(DISK_SHARE_FLOOR)
+        ),
+    }
 }
 
 /// Parse an index policy, warning when it is set but unknown.
@@ -5691,6 +6841,60 @@ mod invocation_tests {
             Some(root.join("home")),
             root.join("tmp"),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_anyone_can_write_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join(PROJECT_CONFIG_NAME);
+        std::fs::write(&project, "[cache]\n").unwrap();
+        let nested = root.path().join("work");
+        std::fs::create_dir(&nested).unwrap();
+        let env = snapshot(&nested, &[]);
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_ne!(resolve_config_path_for(&env).unwrap(), project);
+        // Named explicitly, the user has chosen it.
+        let chosen = snapshot(&nested, &[("KACHE_CONFIG", project.to_str().unwrap())]);
+        assert_eq!(resolve_config_path_for(&chosen).unwrap(), project);
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(resolve_config_path_for(&env).unwrap(), project);
+
+        // A link this user made to its own file is followed.
+        let linked = nested.join(PROJECT_CONFIG_NAME);
+        std::os::unix::fs::symlink(&project, &linked).unwrap();
+        assert_eq!(resolve_config_path_for(&env).unwrap(), linked);
+        // Something other than a file is not a config.
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        assert_eq!(resolve_config_path_for(&env).unwrap(), project);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_must_belong_to_this_user_root_or_the_project() {
+        let (me, other, project_owner) = (501, 502, 503);
+        assert!(project_config_owner_trusted(me, me, Some(me)));
+        assert!(project_config_owner_trusted(0, me, Some(me)));
+        // A checkout another account owns, as in a container building a
+        // bind-mounted tree: its own file configures its build.
+        assert!(project_config_owner_trusted(
+            project_owner,
+            me,
+            Some(project_owner)
+        ));
+        // A file left in a shared parent such as /tmp by a third account.
+        assert!(!project_config_owner_trusted(other, me, Some(me)));
+        assert!(!project_config_owner_trusted(other, me, None));
+        // Unmapped accounts all show as the overflow id.
+        assert!(!project_config_owner_trusted(
+            OVERFLOW_UID,
+            me,
+            Some(OVERFLOW_UID)
+        ));
     }
 
     #[test]
@@ -5882,6 +7086,38 @@ pull_request_prefix = "pr/42"
         );
         // Loading another request cannot overwrite the original snapshot.
         assert_eq!(Config::load_for(&one).unwrap().key_salt, a.key_salt);
+    }
+
+    #[test]
+    fn probe_memos_follow_the_writable_store_and_trust_domain() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("kache.toml"),
+            "[cache]\nlocal_store = 'local'\nreadonly_store = 'base'\nignore_env = true\n",
+        )
+        .unwrap();
+        let invocation = snapshot(
+            root.path(),
+            &[
+                ("KACHE_CONFIG", "kache.toml"),
+                ("KACHE_HOST_CONFIG", ""),
+                ("KACHE_CACHE_DIR", "ignored"),
+                ("KACHE_TRUST_DOMAIN", "trusted"),
+            ],
+        );
+        let expected = root.path().join("local/trusted/probes");
+        assert_eq!(probe_memo_dir_for(&invocation).unwrap(), expected);
+        assert_eq!(
+            Config::load_for(&invocation)
+                .unwrap()
+                .cache_dir
+                .join("probes"),
+            expected,
+        );
+        assert!(
+            !expected.exists(),
+            "resolving the path must not create memos"
+        );
     }
 
     #[test]

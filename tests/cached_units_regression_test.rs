@@ -154,6 +154,7 @@ fn cargo(
         .env("HOME", home)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTC_WRAPPER", kache_binary())
         .env("KACHE_LOG", "off")
@@ -367,8 +368,10 @@ fn concurrent_checkout_builds(changed_source: bool) {
     let workspaces = [fx.workspace.as_path(), second.path()];
     for (index, workspace) in workspaces.into_iter().enumerate() {
         let extra = usize::from(changed_source) * index;
+        let bin = workspace.join("app/src/bin");
+        std::fs::create_dir(&bin).unwrap();
         std::fs::write(
-            workspace.join("app/src/main.rs"),
+            bin.join("checkout_answer.rs"),
             format!("fn main() {{ println!(\"{{}}\", app::answer() + {extra}); }}\n"),
         )
         .unwrap();
@@ -391,6 +394,7 @@ fn concurrent_checkout_builds(changed_source: bool) {
         .map(|(workspace, target)| {
             cargo("build", workspace, &fx.home, &fx.cache, target, &[])
                 .args(["--offline", "--locked"])
+                .env("KACHE_EVENT_ROOT", workspace)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
@@ -406,24 +410,398 @@ fn concurrent_checkout_builds(changed_source: bool) {
         );
     }
     let events = events_since(&fx.cache, mark);
-    let mut runs = std::collections::BTreeMap::new();
+    let mut compiles = std::collections::BTreeMap::new();
+    let mut binary_keys = std::collections::BTreeSet::new();
     for event in &events {
         let key = field(event, "cache_key");
-        if !key.is_empty() {
-            *runs.entry(key).or_insert(0) += number(event, "compiler_runs");
+        if key.is_empty() {
+            continue;
+        }
+        if field(event, "crate_name") == "checkout_answer" {
+            binary_keys.insert(key);
+        }
+        if number(event, "compiler_runs") != 0 {
+            assert_eq!(number(event, "compiler_runs"), 1, "{event}");
+            compiles.entry(key).or_insert_with(Vec::new).push(event);
         }
     }
-    assert!(runs.values().any(|runs| *runs == 1), "{events:?}");
-    assert!(
-        runs.values().all(|runs| *runs <= 1),
-        "checkouts repeated a compile for the same key: {runs:?}\n{events:?}"
+    assert_eq!(
+        binary_keys.len(),
+        1 + usize::from(changed_source),
+        "{events:?}"
     );
+    assert!(!compiles.is_empty());
+    for (key, runs) in compiles {
+        match runs.as_slice() {
+            [_] => {}
+            [first, second] if changed_source && raced_other_checkout(first, second) => {}
+            _ => panic!("checkouts repeated a compile for {key}: {runs:?}"),
+        }
+    }
     for (index, target) in targets.iter().enumerate() {
-        let output = Command::new(target.join("debug/app")).output().unwrap();
+        let output = Command::new(target.join("debug/checkout_answer"))
+            .output()
+            .unwrap();
         assert!(output.status.success());
         let expected = (47 + usize::from(changed_source) * index).to_string();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
     }
+}
+
+/// A crate whose build script declares a header through an absolute symlink,
+/// as a build system's installed include directory holds them.
+#[cfg(unix)]
+fn write_linked_header_workspace(root: &Path) {
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "app/build.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=../include/value.h\"); }\n",
+    );
+    write("app/src/lib.rs", "pub const VALUE: u32 = 7;\n");
+    write("headers/value.h", "#define VALUE 7\n");
+    std::fs::create_dir(root.join("include")).unwrap();
+    let header = root.canonicalize().unwrap().join("headers/value.h");
+    std::os::unix::fs::symlink(header, root.join("include/value.h")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_absolute_symlink_does_not_split_checkouts() {
+    let fx = fixture_from(write_linked_header_workspace);
+    let second = TempDir::new().unwrap();
+    write_linked_header_workspace(second.path());
+    let build = |workspace: &Path, target: &Path| {
+        common::settle_writes(&[workspace]);
+        let mark = event_count(&fx.cache);
+        run(&mut cargo(
+            "build",
+            workspace,
+            &fx.home,
+            &fx.cache,
+            target,
+            &[],
+        ));
+        results_for(&events_since(&fx.cache, mark), "app").join(",")
+    };
+    let (one, two) = (target(&fx, "one"), target(&fx, "two"));
+    assert_eq!(build(&fx.workspace, &one), "miss");
+    assert_eq!(build(second.path(), &two), "local_hit");
+
+    std::fs::write(second.path().join("headers/value.h"), "#define VALUE 8\n").unwrap();
+    // Compiled again, to the bytes the store already holds: the crate does
+    // not use the header.
+    assert_eq!(build(second.path(), &two), "dup", "a changed header");
+}
+
+/// A crate whose generated code is included by another crate's macro, as with
+/// `tonic::include_proto!`. `located` uses `OUT_DIR` for nothing else; `baked`
+/// also returns it. Neither crate's source names `OUT_DIR`.
+fn write_macro_include_workspace(root: &Path) {
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"generated\", \"located\", \"baked\", \"app\"]\nresolver = \"2\"\n\
+         [profile.release]\nlto = true\n",
+    );
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+        )
+    };
+    write("generated/Cargo.toml", &manifest("generated", ""));
+    write(
+        "generated/src/lib.rs",
+        r#"#[macro_export]
+macro_rules! include_code {
+    ($name:literal) => { include!(concat!(env!("OUT_DIR"), "/", $name)); };
+}
+#[macro_export]
+macro_rules! code_dir { () => { env!("OUT_DIR") }; }
+"#,
+    );
+    for (name, extra) in [
+        ("located", ""),
+        (
+            "baked",
+            "#[inline(never)]\npub fn dir() -> &'static str { generated::code_dir!() }\n",
+        ),
+    ] {
+        write(
+            &format!("{name}/Cargo.toml"),
+            &manifest(name, "generated = { path = \"../generated\" }\n"),
+        );
+        write(
+            &format!("{name}/build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=value.txt");
+    let value = std::fs::read_to_string("value.txt").unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("code.rs"), format!("pub const VALUE: u32 = {};\n", value.trim())).unwrap();
+}
+"#,
+        );
+        write(&format!("{name}/value.txt"), "7\n");
+        write(
+            &format!("{name}/src/lib.rs"),
+            &format!("generated::include_code!(\"code.rs\");\n{extra}"),
+        );
+    }
+    write(
+        "app/Cargo.toml",
+        &manifest(
+            "app",
+            "located = { path = \"../located\" }\nbaked = { path = \"../baked\" }\n",
+        ),
+    );
+    write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{} {}\", located::VALUE, baked::dir()); }\n",
+    );
+}
+
+#[test]
+fn code_included_by_another_crates_macro_is_shared_unless_it_keeps_the_path() {
+    let fx = fixture_from(write_macro_include_workspace);
+    let second = TempDir::new().unwrap();
+    write_macro_include_workspace(second.path());
+    let build_profile = |profile: &str, workspace: &Path, target: &Path| {
+        common::settle_writes(&[workspace]);
+        let mark = event_count(&fx.cache);
+        run(cargo("build", workspace, &fx.home, &fx.cache, target, &[])
+            .args(["--profile", profile]));
+        let folder = if profile == "dev" { "debug" } else { profile };
+        let output = run(&mut Command::new(target.join(folder).join("app")));
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let (value, dir) = printed.trim().split_once(' ').unwrap();
+        // A baked path from another build would name another target directory.
+        assert!(Path::new(dir).starts_with(target), "{dir} in {target:?}");
+        let events = events_since(&fx.cache, mark);
+        let result = |name| results_for(&events, name).join(",");
+        (value.to_owned(), result("located"), result("baked"))
+    };
+    let build = |workspace: &Path, target: &Path| build_profile("dev", workspace, target);
+    let outcome = |value: &str, located: &str, baked: &str| {
+        (value.to_owned(), located.to_owned(), baked.to_owned())
+    };
+    let (one, two) = (target(&fx, "one"), target(&fx, "two"));
+    assert_eq!(build(&fx.workspace, &one), outcome("7", "miss", "miss"));
+    assert_eq!(
+        build(second.path(), &two),
+        outcome("7", "local_hit", "miss")
+    );
+
+    // The same directory again: the path it keeps is the right one.
+    std::fs::remove_dir_all(&two).unwrap();
+    assert_eq!(
+        build(second.path(), &two),
+        outcome("7", "local_hit", "local_hit")
+    );
+
+    // LTO compiles both to bitcode, which does not show the path it holds.
+    assert_eq!(
+        build_profile("release", &fx.workspace, &one),
+        outcome("7", "miss", "miss")
+    );
+    assert_eq!(
+        build_profile("release", second.path(), &two),
+        outcome("7", "dup", "miss"),
+        "both compile again; `located` to the same bytes"
+    );
+
+    // Changed generated code is a different input, whoever includes it.
+    for name in ["located", "baked"] {
+        std::fs::write(second.path().join(name).join("value.txt"), "8\n").unwrap();
+    }
+    std::fs::remove_dir_all(&two).unwrap();
+    assert_eq!(build(second.path(), &two), outcome("8", "miss", "miss"));
+}
+
+/// Integration tests of a package with a binary `tool`. `named` holds paths
+/// that a proc macro read with `std::env::var`, which rustc does not report.
+/// `plain` runs the same macro and holds none.
+fn write_macro_test_paths_workspace(root: &Path) {
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"macros\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        "macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "macros/src/lib.rs",
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value_of(input: TokenStream) -> TokenStream {
+    let name = input.to_string();
+    let value = std::env::var(name.trim_matches('"')).unwrap();
+    format!("{value:?}").parse().unwrap()
+}
+"#,
+    );
+    write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dev-dependencies]\nmacros = { path = \"../macros\" }\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n\n\
+         [[test]]\nname = \"named\"\nharness = false\n\n\
+         [[test]]\nname = \"plain\"\nharness = false\n\n\
+         [[test]]\nname = \"compared\"\nharness = false\n",
+    );
+    write("app/src/main.rs", "fn main() {}\n");
+    write(
+        "app/tests/named.rs",
+        r#"fn main() {
+    println!("{}", macros::value_of!("CARGO_BIN_EXE_tool"));
+    println!("{}", macros::value_of!("CARGO_TARGET_TMPDIR"));
+}
+"#,
+    );
+    write(
+        "app/tests/plain.rs",
+        "fn main() { println!(\"{}\", macros::value_of!(\"CARGO_PKG_NAME\")); }\n",
+    );
+    write(
+        "app/tests/compared.rs",
+        r#"fn main() {
+    let given = std::env::args().nth(1).unwrap();
+    println!("{}", given == macros::value_of!("CARGO_BIN_EXE_tool"));
+}
+"#,
+    );
+}
+
+#[test]
+fn a_test_path_only_a_macro_read_is_not_restored_into_another_target() {
+    let fx = fixture_from(write_macro_test_paths_workspace);
+    let second = TempDir::new().unwrap();
+    write_macro_test_paths_workspace(second.path());
+    let test = |workspace: &Path, target: &Path| {
+        common::settle_writes(&[workspace]);
+        let mark = event_count(&fx.cache);
+        let output = run(cargo("test", workspace, &fx.home, &fx.cache, target, &[])
+            .args(["-q", "--test", "named", "--test", "plain"]));
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = printed
+            .lines()
+            .filter(|line| Path::new(line).is_absolute())
+            .collect();
+        assert_eq!(paths.len(), 2, "{printed}");
+        for path in paths {
+            assert!(
+                Path::new(path).starts_with(target),
+                "{path} in {target:?}: {printed}"
+            );
+        }
+        let events = events_since(&fx.cache, mark);
+        let result = |name| results_for(&events, name).join(",");
+        (result("named"), result("plain"))
+    };
+    let outcome = |named: &str, plain: &str| (named.to_owned(), plain.to_owned());
+    let (one, two, three) = (target(&fx, "one"), target(&fx, "two"), target(&fx, "three"));
+    assert_eq!(test(&fx.workspace, &one), outcome("miss", "miss"));
+    assert_eq!(test(second.path(), &two), outcome("miss", "local_hit"));
+    // Another target directory of the same checkout.
+    assert_eq!(test(&fx.workspace, &three), outcome("miss", "local_hit"));
+    // Back in the first target directory the path is the right one.
+    std::fs::remove_dir_all(&one).unwrap();
+    assert_eq!(test(&fx.workspace, &one), outcome("local_hit", "local_hit"));
+}
+
+/// Optimized code compares with a constant in pieces, so the output holds no
+/// path to find. Short targets, as LLVM only does this up to a length.
+#[cfg(unix)]
+#[test]
+fn an_optimized_test_that_compares_a_path_is_not_shared_between_targets() {
+    let fx = fixture_from(write_macro_test_paths_workspace);
+    let targets = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let targets = targets.path().canonicalize().unwrap();
+    for (name, expected) in [("one", "miss"), ("two", "miss"), ("one", "local_hit")] {
+        let target = targets.join(name);
+        let _ = std::fs::remove_dir_all(&target);
+        common::settle_writes(&[&fx.workspace]);
+        let mark = event_count(&fx.cache);
+        let output = run(
+            cargo("test", &fx.workspace, &fx.home, &fx.cache, &target, &[])
+                .args(["-q", "--release", "--test", "compared", "--"])
+                .arg(target.join("release/tool")),
+        );
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            printed.lines().any(|line| line == "true"),
+            "{name}: {printed}"
+        );
+        let events = events_since(&fx.cache, mark);
+        assert_eq!(results_for(&events, "compared"), [expected], "{name}");
+    }
+}
+
+/// Discovery can time out on a different tree before the owner knows its
+/// final key. Both checkouts can then compile; only one may publish.
+fn raced_other_checkout(first: &Value, second: &Value) -> bool {
+    let root = field(first, "root");
+    let other = field(second, "root");
+    !root.is_empty()
+        && !other.is_empty()
+        && root != other
+        && [first, second].iter().any(|event| {
+            event["scheduler_decisions"]
+                .as_array()
+                .is_some_and(|decisions| {
+                    decisions.iter().any(|d| {
+                        field(d, "phase") == "discovery"
+                            && field(d, "outcome") == "timeout_fallback"
+                    })
+                })
+        })
+        && [first, second]
+            .iter()
+            .any(|e| matches!(field(e, "result"), "miss" | "dup"))
+        && [first, second].iter().any(|e| {
+            field(e, "result") == "skipped" && field(e, "skip_reason") == "peer-already-committed"
+        })
+}
+
+#[test]
+fn a_duplicate_compile_needs_another_checkout_a_discovery_timeout_and_one_publisher() {
+    let stored = serde_json::json!({
+        "root": "first", "result": "miss",
+        "scheduler_decisions": [{"phase": "discovery", "outcome": "timeout_fallback"}]
+    });
+    let mut skipped = serde_json::json!({
+        "root": "second", "result": "skipped", "skip_reason": "peer-already-committed"
+    });
+    assert!(raced_other_checkout(&stored, &skipped));
+    assert!(!raced_other_checkout(&stored, &stored));
+    let mut no_timeout = stored.clone();
+    no_timeout["scheduler_decisions"][0]["phase"] = "capacity".into();
+    assert!(!raced_other_checkout(&no_timeout, &skipped));
+    skipped["root"] = "first".into();
+    assert!(!raced_other_checkout(&stored, &skipped));
+    skipped["root"] = "second".into();
+    skipped["result"] = "miss".into();
+    assert!(!raced_other_checkout(&stored, &skipped));
 }
 
 /// A miss with no closure record and no remote keys from the compile's own
@@ -587,20 +965,7 @@ fn build_script_runs_are_restored_and_keyed_on_their_declarations() {
     let fx = fixture();
     let out_dir_contents = |target: &Path| -> Vec<(String, String)> {
         let mut found = Vec::new();
-        for build in std::fs::read_dir(target.join("debug/build")).unwrap() {
-            let build = build.unwrap().path();
-            if !build
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("withbuild-")
-            {
-                continue;
-            }
-            let out = build.join("out");
-            if !out.is_dir() {
-                continue;
-            }
+        for out in common::cargo_build_script_out_dirs(&target.join("debug"), "withbuild") {
             for entry in walkdir(&out) {
                 if entry.is_file() {
                     found.push((
@@ -1059,10 +1424,7 @@ fn bundled_c_library_scripts_hit_in_another_target_directory() {
             &[],
         ));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let build = target.join("debug/build");
-        let out_dir = std::fs::read_dir(&build)
-            .unwrap()
-            .map(|entry| entry.unwrap().path().join("out"))
+        let out_dir = common::cargo_build_script_out_dirs(&target.join("debug"), "bundled")
             .find(|out| out.join("lib/pkgconfig/bundled.pc").is_file())
             .expect("the bundled OUT_DIR");
         assert!(
@@ -1102,29 +1464,29 @@ fn clippy_units_hit_with_their_diagnostics() {
     )
     .unwrap();
 
+    // The assertions below use leaf's event. Other workspace members can
+    // contend for the same event log while the wrapper is reporting its hit.
+    let clippy_leaf = |phase: &str| {
+        let mut cmd = cargo(
+            "clippy",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            &target(&fx, phase),
+            &[],
+        );
+        cmd.args(["-p", "leaf"]);
+        cmd
+    };
     let mark = event_count(&fx.cache);
-    let cold = run(&mut cargo(
-        "clippy",
-        &fx.workspace,
-        &fx.home,
-        &fx.cache,
-        &target(&fx, "cold"),
-        &[],
-    ));
+    let cold = run(&mut clippy_leaf("cold"));
     let cold_err = String::from_utf8_lossy(&cold.stderr).into_owned();
     assert!(cold_err.contains("needless_return"), "{cold_err}");
     let events = events_since(&fx.cache, mark);
     assert_eq!(results_for(&events, "leaf"), vec!["miss"]);
 
     let mark = event_count(&fx.cache);
-    let warm = run(&mut cargo(
-        "clippy",
-        &fx.workspace,
-        &fx.home,
-        &fx.cache,
-        &target(&fx, "warm"),
-        &[],
-    ));
+    let warm = run(&mut clippy_leaf("warm"));
     let warm_err = String::from_utf8_lossy(&warm.stderr).into_owned();
     assert_eq!(
         results_for(&events_since(&fx.cache, mark), "leaf"),
@@ -1144,14 +1506,7 @@ fn clippy_units_hit_with_their_diagnostics() {
 
     // Different lint arguments are a different unit.
     let mark = event_count(&fx.cache);
-    let mut allowed = cargo(
-        "clippy",
-        &fx.workspace,
-        &fx.home,
-        &fx.cache,
-        &target(&fx, "allowed"),
-        &[],
-    );
+    let mut allowed = clippy_leaf("allowed");
     allowed.args(["--", "-A", "clippy::needless_return"]);
     let allowed = run(&mut allowed);
     assert!(!String::from_utf8_lossy(&allowed.stderr).contains("needless_return"));
@@ -1617,6 +1972,96 @@ fn single_static_spec_does_not_hide_an_unkeyed_bundle() {
     repeated_link_specs_cannot_hide_an_unkeyed_archive(&["static=foo"]);
 }
 
+/// Two target directories inside the workspace give an rlib one key, though
+/// each holds its own archive in a dependency's OUT_DIR or behind a symlink
+/// out of the unit's own. The rlib bundles that archive through an attribute,
+/// so neither build may store it for the other to restore.
+#[test]
+fn nested_target_directories_do_not_share_an_unkeyed_bundle() {
+    let fx = fixture_from(|_| {});
+    let source = fx.workspace.join("lib.rs");
+    std::fs::write(
+        &source,
+        "#[link(name = \"bar\", kind = \"static\")]\nextern \"C\" {\n\
+         fn bar_value() -> u32;\n}\n\
+         pub fn value() -> u32 { unsafe { bar_value() } }\n",
+    )
+    .unwrap();
+    let app_source = fx.workspace.join("app.rs");
+    std::fs::write(
+        &app_source,
+        "fn main() { println!(\"{}\", nested::value()); }\n",
+    )
+    .unwrap();
+    let config = write_config(&fx.cache);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("scheduler = true", "scheduler = false"),
+    )
+    .unwrap();
+
+    let build = |target: &Path, through_link: bool, value: u32| {
+        let profile = target.join("debug");
+        let deps = profile.join("deps");
+        let own = profile.join("build/nested-0123456789abcdef/out");
+        let sibling = profile.join("build/bar-sys-0123456789abcdef/out");
+        for dir in [&deps, &own, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_overlapping_native_archive(&sibling, "bar", value);
+        let search = if through_link {
+            let link = own.join("linked");
+            std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            link
+        } else {
+            sibling
+        };
+        let mark = event_count(&fx.cache);
+        run(hermetic_command(kache_binary(), &fx.cache, Some(&config))
+            .arg("rustc")
+            .arg(&source)
+            .args(["--crate-name=nested", "--crate-type=rlib", "--edition=2021"])
+            .arg("--out-dir")
+            .arg(&deps)
+            .arg("-L")
+            .arg(format!("native={}", search.display()))
+            .current_dir(&fx.workspace)
+            .env("HOME", &fx.home)
+            .env("CARGO_TARGET_DIR", target)
+            .env("OUT_DIR", &own));
+        let events = events_since(&fx.cache, mark);
+        let app = deps.join("app");
+        run(Command::new("rustc")
+            .arg(&app_source)
+            .arg("--extern")
+            .arg(format!("nested={}", deps.join("libnested.rlib").display()))
+            .arg("-L")
+            .arg(format!("native={}", search.display()))
+            .arg("-o")
+            .arg(&app));
+        let output = run(&mut Command::new(app));
+        (
+            results_for(&events, "nested")
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            String::from_utf8(output.stdout).unwrap().trim().to_string(),
+        )
+    };
+
+    for (shape, through_link) in [("sibling", false), ("symlink", true)] {
+        for (name, value) in [("target-a", 1), ("target-b", 2)] {
+            let target = fx.workspace.join(format!("{shape}-{name}"));
+            assert_eq!(
+                build(&target, through_link, value),
+                (vec!["skipped".to_string()], value.to_string()),
+                "{shape} {name}"
+            );
+        }
+    }
+}
+
 /// `stamped`'s build script reports the `ZERO_AR_DATE` it runs with.
 #[cfg(target_os = "macos")]
 fn write_stamped_workspace(root: &Path) {
@@ -1745,6 +2190,262 @@ fn main() {
     }
 }
 
+#[cfg(unix)]
+fn macro_consumer_fixture() -> Fixture {
+    fixture_from(|root| {
+        let write = |file: &str, contents: &str| {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nfacade={path='facade'}\n",
+        );
+        write(
+            "facade/Cargo.toml",
+            "[package]\nname='facade'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nasset={path='../asset'}\n",
+        );
+        write("facade/src/lib.rs", "pub use asset::asset;");
+        write(
+            "asset/Cargo.toml",
+            "[package]\nname='asset'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+        );
+        write(
+            "asset/src/lib.rs",
+            r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn asset(input: TokenStream) -> TokenStream {
+    if input.to_string() == "idle" {
+        return format!("{:?}", "idle").parse().unwrap();
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let value = std::fs::read_to_string(dir.join("seed")).unwrap();
+    let file = dir.join("nested/expanded");
+    if let Err(error) = std::fs::write(&file, value) {
+        if input.to_string() == "catch" && error.kind() == std::io::ErrorKind::PermissionDenied {
+            return format!("{:?}", "silently stale").parse().unwrap();
+        }
+        panic!("{error}");
+    }
+    format!("include_str!({:?})", file).parse().unwrap()
+}
+"#,
+        );
+        write(
+            "build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+    std::fs::write(dir.join("seed"), "generated").unwrap();
+}
+"#,
+        );
+        write(
+            "src/main.rs",
+            r#"fn main() { print!("{}", facade::asset!()); }"#,
+        );
+    })
+}
+
+/// Expansion runs after the build script; both phases need the same writable OUT_DIR.
+#[cfg(unix)]
+#[test]
+fn a_macro_can_update_its_consumers_out_dir_after_build_script_reuse() {
+    let fx = macro_consumer_fixture();
+    let hermetic_config = write_hermetic_config(&fx.cache);
+    let hermetic = [("KACHE_CONFIG", hermetic_config.as_str())];
+    let first = target(&fx, "one");
+    let second = target(&fx, "two");
+    for (round, dir) in [&first, &first, &second].into_iter().enumerate() {
+        if round == 1 {
+            run(&mut cargo(
+                "clean",
+                &fx.workspace,
+                &fx.home,
+                &fx.cache,
+                dir,
+                &hermetic,
+            ));
+        }
+        let output = run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            dir,
+            &hermetic,
+        ));
+        assert_eq!(output.stdout, b"generated");
+        let expanded = walkdir(&dir.join("debug/build"))
+            .into_iter()
+            .find(|path| path.ends_with("out/nested/expanded"))
+            .expect("the macro's side effect exists in this target");
+        assert_eq!(std::fs::read(expanded).unwrap(), b"generated");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reexported_macro_can_start_writing_after_its_implementation_changes() {
+    let fx = macro_consumer_fixture();
+    let config = write_hermetic_config(&fx.cache);
+    let path = target(&fx, "same-target");
+    let run_target = || {
+        run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            &path,
+            &[("KACHE_CONFIG", &config)],
+        ))
+    };
+    std::fs::write(
+        fx.workspace.join("src/main.rs"),
+        r#"fn main() { print!("{}", facade::asset!(idle)); }"#,
+    )
+    .unwrap();
+    assert_eq!(run_target().stdout, b"idle");
+    let source = fx.workspace.join("asset/src/lib.rs");
+    let script = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, script.replace(r#"== "idle""#, r#"== "unused""#)).unwrap();
+    assert_eq!(run_target().stdout, b"generated");
+    assert!(
+        walkdir(&path.join("debug/build"))
+            .iter()
+            .any(|p| p.ends_with("out/nested/expanded"))
+    );
+}
+
+/// Older stores have sealed runs but no evidence that the consumer tolerates them.
+#[cfg(unix)]
+#[test]
+fn upgrading_a_sealed_run_preserves_a_consumers_writable_outputs() {
+    let fx = macro_consumer_fixture();
+    let config = write_hermetic_config(&fx.cache);
+    let hermetic = [("KACHE_CONFIG", config.as_str())];
+    let command =
+        |verb: &str, path: &Path| cargo(verb, &fx.workspace, &fx.home, &fx.cache, path, &hermetic);
+    let main = fx.workspace.join("src/main.rs");
+    let change_macro = |mode: &str| {
+        std::fs::write(
+            &main,
+            format!("fn main() {{ print!(\"{{}}\", facade::asset!({mode})); }}"),
+        )
+        .unwrap();
+    };
+    let existing = target(&fx, "existing");
+    change_macro("idle");
+    assert_eq!(
+        run(&mut command("run", &target(&fx, "first"))).stdout,
+        b"idle"
+    );
+    // Reproduce an older learner that considered the idle macro read-only.
+    // The build script will create a genuine sealed run in the next target.
+    let markers = fx.cache.join("out-dirs/writable-consumers");
+    let marker = std::fs::read_dir(&markers)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("consumer-")
+        })
+        .unwrap();
+    std::fs::rename(&marker, marker.with_extension("observed")).unwrap();
+    let old_observation = command("run", &existing).output().unwrap();
+    assert!(
+        !old_observation.status.success(),
+        "a previous read-only observation cannot authorize a macro"
+    );
+    assert!(String::from_utf8_lossy(&old_observation.stderr).contains("cargo clean -p consumer"));
+    let out = walkdir(&existing.join("debug/build"))
+        .into_iter()
+        .find(|dir| dir.is_symlink() && dir.join("seed").is_file())
+        .expect("a genuine sealed run in the target");
+    let sealed = out.canonicalize().unwrap();
+    std::fs::remove_dir_all(&markers).unwrap();
+    change_macro("catch");
+    let stopped = command("run", &existing).output().unwrap();
+    assert!(!stopped.status.success());
+    assert!(String::from_utf8_lossy(&stopped.stderr).contains("cargo clean -p consumer"));
+    assert!(!sealed.join("nested/expanded").exists());
+    run(command("clean", &existing).args(["-p", "consumer"]));
+    assert_eq!(run(&mut command("run", &existing)).stdout, b"generated");
+    assert!(!out.is_symlink());
+    // A fresh target and an old store recover in the same Cargo invocation.
+    std::fs::remove_dir_all(&markers).unwrap();
+    assert_eq!(
+        run(&mut command("run", &target(&fx, "fresh"))).stdout,
+        b"generated"
+    );
+    assert_eq!(std::fs::read(sealed.join("seed")).unwrap(), b"generated");
+    assert!(!sealed.join("nested/expanded").exists());
+}
+
+#[test]
+fn declined_hermetic_runs_keep_generated_files_and_cargo_values_together() {
+    let fx = fixture_from(|root| {
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='path_values'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let dir = std::env::var("OUT_DIR").unwrap();
+    let path = std::path::Path::new(&dir);
+    // Writing beside OUT_DIR prevents sealing the hermetic run.
+    std::fs::write(path.parent().unwrap().join("side-file"), "").unwrap();
+    std::fs::write(path.join("values.rs"),
+        format!("const RECORDED: (&str, usize) = ({dir:?}, {});", dir.len())).unwrap();
+    println!("cargo:rustc-env=SCRIPT_DIR={dir}");
+    println!("cargo:rustc-env=SCRIPT_LEN={}", dir.len());
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            r#"include!(concat!(env!("OUT_DIR"), "/values.rs"));
+fn main() {
+    let dir = env!("OUT_DIR");
+    assert_eq!(RECORDED, (dir, dir.len()));
+    assert_eq!(env!("SCRIPT_DIR"), dir);
+    assert_eq!(env!("SCRIPT_LEN"), dir.len().to_string());
+}"#,
+        )
+        .unwrap();
+    });
+    let config = write_hermetic_config(&fx.cache);
+    for (name, expected) in [
+        ("a", "miss"),
+        ("longer-target", "miss"),
+        ("longer-target", "local_hit"),
+    ] {
+        let mark = event_count(&fx.cache);
+        run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            &target(&fx, name),
+            &[("KACHE_CONFIG", &config)],
+        ));
+        assert_eq!(
+            results_for(&events_since(&fx.cache, mark), "build_script_run"),
+            [expected],
+            "{name}"
+        );
+    }
+}
+
 /// A build script that derives values from its `OUT_DIR` path (its length, a
 /// sum of its bytes) leaves no path in its outputs, so only a hermetic run can
 /// share it: the script sees the same `OUT_DIR` in every target directory,
@@ -1760,8 +2461,13 @@ fn hermetic_runs_keep_values_derived_from_out_dir_consistent() {
         };
         write(
             "Cargo.toml",
-            "[package]\nname = \"derives\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"derives\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleaf={path='leaf'}\n",
         );
+        write(
+            "leaf/Cargo.toml",
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        write("leaf/src/lib.rs", "pub fn answer() -> u8 { 42 }");
         write(
             "build.rs",
             r#"fn main() {
@@ -1785,6 +2491,7 @@ fn main() {
     let sum: u64 = DIR.bytes().map(u64::from).sum();
     assert_eq!(seen, cargo, "the script's OUT_DIR is where Cargo's resolves");
     assert_eq!((LEN, SUM), (DIR.len(), sum), "values derived from the OUT_DIR the script saw");
+    assert_eq!(leaf::answer(), 42);
     println!("consistent");
 }
 "#,
@@ -1866,7 +2573,13 @@ fn main() {
 
     // Losing Cargo's saved stdout reruns the script with unchanged inputs,
     // while OUT_DIR remains a link. The sealed run must be linked again.
-    let saved_stdout = out_dir_of(&second).parent().unwrap().join("output");
+    let out_dir = out_dir_of(&second);
+    let unit = out_dir.parent().unwrap();
+    let saved_stdout = if unit.join("run").is_dir() {
+        unit.join("run/stdout")
+    } else {
+        unit.join("output")
+    };
     std::fs::remove_file(saved_stdout).unwrap();
     let mark = event_count(&fx.cache);
     let output = run(&mut cargo(
@@ -1933,4 +2646,249 @@ fn make_writable(root: &Path) {
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
         }
     }
+}
+
+#[test]
+fn image_sync_supplies_a_build_scripts_first_run_only_for_matching_inputs_and_image() {
+    let fx = fixture_from(|root| {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='producer'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("input"), "first").unwrap();
+        std::fs::write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=input");
+    println!("cargo:rerun-if-env-changed=IMAGE_FIXTURE_SUFFIX");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::create_dir_all(out.join("nested")).unwrap();
+    let value = std::fs::read_to_string("input").unwrap() + &std::env::var("IMAGE_FIXTURE_SUFFIX").unwrap_or_default();
+    std::fs::write(out.join("nested/result"), value).unwrap();
+}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/main.rs"), r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/nested/result"))); }"#).unwrap();
+    });
+    let image = format!("sha256:{}", "a".repeat(64));
+    let other = format!("sha256:{}", "b".repeat(64));
+    let remote = TempDir::new().unwrap();
+    let configure = |cache: &Path, image: Option<&str>| {
+        let base = std::fs::read_to_string(write_config(cache))
+            .unwrap()
+            .replace("local_only = true", "local_only = false");
+        let option = image.map_or_else(String::new, |v| format!("build_script_image = {v:?}\n"));
+        let path = cache.join("image.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{base}{option}\n[cache.remote]\ntype='filesystem'\npath={}\nprefix='images'\n",
+                toml::Value::String(remote.path().display().to_string())
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let sync = |cache: &Path, config: &Path, options: &[&str]| {
+        let mut cmd = hermetic_command(kache_binary(), cache, Some(config));
+        // The producer writes only to the fixture's temporary filesystem remote.
+        cmd.env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .current_dir(&fx.workspace)
+            .arg("sync")
+            .args(options);
+        run(&mut cmd);
+    };
+    let build =
+        |cache: &Path, config: &Path, name: &str, expected: &str, value: &str, suffix: &str| {
+            let at = event_count(cache);
+            let out = run(&mut cargo(
+                "run",
+                &fx.workspace,
+                &fx.home,
+                cache,
+                &target(&fx, name),
+                &[
+                    ("KACHE_CONFIG", config.to_str().unwrap()),
+                    ("IMAGE_FIXTURE_SUFFIX", suffix),
+                ],
+            ));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), value, "{name}");
+            assert_eq!(
+                results_for(&events_since(cache, at), "build_script_run"),
+                vec![expected],
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            events_since(cache, at)
+                .into_iter()
+                .find(|event| {
+                    field(event, "crate_name") == "build_script_build"
+                        && !field(event, "cache_key").is_empty()
+                })
+                .expect("Rust artifact key for compiling build.rs")["cache_key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+    let config = configure(&fx.cache, Some(&image));
+    let rust_key = build(&fx.cache, &config, "producer", "miss", "first", "");
+    let producer_key = events_since(&fx.cache, 0)
+        .into_iter()
+        .find(|e| field(e, "crate_name") == "build_script_run")
+        .unwrap()["cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sync(&fx.cache, &config, &["--push"]);
+    for (name, identity, result) in [
+        ("matching", Some(image.as_str()), "local_hit"),
+        ("unrelated-image", Some(other.as_str()), "miss"),
+        ("default", None, "miss"),
+    ] {
+        let cache = TempDir::new().unwrap();
+        let _stop = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), cache.path());
+        let config = configure(cache.path(), identity);
+        let matched = identity == Some(image.as_str());
+        let args = if matched {
+            &["--pull"][..]
+        } else {
+            &["--pull", "--all"][..]
+        };
+        sync(cache.path(), &config, args);
+        assert_eq!(
+            cache
+                .path()
+                .join("store")
+                .join(&producer_key)
+                .join("meta.json")
+                .exists(),
+            matched,
+            "a full listing must respect the selected image"
+        );
+        assert_eq!(
+            build(cache.path(), &config, name, result, "first", ""),
+            rust_key,
+            "the Rust compiler artifact must share outside the image"
+        );
+    }
+    let changed_env = TempDir::new().unwrap();
+    let _stop_env = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), changed_env.path());
+    let env_config = configure(changed_env.path(), Some(&image));
+    sync(changed_env.path(), &env_config, &["--pull"]);
+    build(
+        changed_env.path(),
+        &env_config,
+        "changed-env",
+        "miss",
+        "first!",
+        "!",
+    );
+    std::fs::write(fx.workspace.join("input"), "second").unwrap();
+    let cache = TempDir::new().unwrap();
+    let _stop = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), cache.path());
+    let config = configure(cache.path(), Some(&image));
+    sync(cache.path(), &config, &["--pull"]);
+    build(cache.path(), &config, "changed-input", "miss", "second", "");
+}
+
+#[test]
+fn image_sync_shares_build_scripts_declaring_trailing_slash_directories() {
+    let fx = fixture_from(|root| {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("inputs")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='producer'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inputs/data"), "first").unwrap();
+        std::fs::write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=inputs/");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let value = std::fs::read_to_string("inputs/data").unwrap();
+    std::fs::write(out.join("result"), value).unwrap();
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/result"))); }"#,
+        )
+        .unwrap();
+    });
+    let image = format!("sha256:{}", "c".repeat(64));
+    let remote = TempDir::new().unwrap();
+    let configure = |cache: &Path| {
+        let base = std::fs::read_to_string(write_config(cache))
+            .unwrap()
+            .replace("local_only = true", "local_only = false");
+        let path = cache.join("image.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{base}build_script_image = {image:?}\n\n[cache.remote]\ntype='filesystem'\npath={}\nprefix='images'\n",
+                toml::Value::String(remote.path().display().to_string())
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let sync = |cache: &Path, config: &Path, options: &[&str]| {
+        let mut cmd = hermetic_command(kache_binary(), cache, Some(config));
+        cmd.env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .current_dir(&fx.workspace)
+            .arg("sync")
+            .args(options);
+        run(&mut cmd);
+    };
+    let build = |cache: &Path, config: &Path, name: &str, expected: &str, value: &str| {
+        let at = event_count(cache);
+        let out = run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            cache,
+            &target(&fx, name),
+            &[("KACHE_CONFIG", config.to_str().unwrap())],
+        ));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), value, "{name}");
+        assert_eq!(
+            results_for(&events_since(cache, at), "build_script_run"),
+            vec![expected],
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let config = configure(&fx.cache);
+    build(&fx.cache, &config, "producer", "miss", "first");
+    sync(&fx.cache, &config, &["--push"]);
+    let consumer = TempDir::new().unwrap();
+    let _stop = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), consumer.path());
+    let consumer_config = configure(consumer.path());
+    sync(consumer.path(), &consumer_config, &["--pull"]);
+    build(
+        consumer.path(),
+        &consumer_config,
+        "matching",
+        "local_hit",
+        "first",
+    );
+    std::fs::write(fx.workspace.join("inputs/data"), "second").unwrap();
+    let changed = TempDir::new().unwrap();
+    let _stop_changed = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), changed.path());
+    let changed_config = configure(changed.path());
+    sync(changed.path(), &changed_config, &["--pull"]);
+    build(
+        changed.path(),
+        &changed_config,
+        "changed-input",
+        "miss",
+        "second",
+    );
 }

@@ -36,6 +36,22 @@ fn proxied_cargo(home: &Path, cache: &Path, target: &Path) -> Command {
     command
 }
 
+fn lease_test_command(shim: &Path, cache: &Path) -> Command {
+    let mut command = hermetic_command(shim, cache, None);
+    command
+        .env("CARGO_HOME", cache.join("cargo-home"))
+        .env("KACHE_BLAZE", "false")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("CARGO_UNSTABLE_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
 #[test]
 fn cargo_shim_holds_target_lease_for_whole_test() {
     let dir = tempfile::tempdir().unwrap();
@@ -69,7 +85,7 @@ fn cargo_shim_holds_target_lease_for_whole_test() {
             .chain(std::env::split_paths(&base_path)),
     )
     .unwrap();
-    let mut command = hermetic_command(shims.join("cargo"), &cache, None);
+    let mut command = lease_test_command(&shims.join("cargo"), &cache);
     let mut child = command
         .arg("test")
         .current_dir(&project)
@@ -93,12 +109,24 @@ fn cargo_shim_holds_target_lease_for_whole_test() {
     let lease = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(cache.join("target-use.lock"))
+        .open(common::target_use_lock(&cache, &project))
         .unwrap();
     assert!(
         matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         "the cargo shim released the target while its test was running"
     );
+    // Older cleaners request a whole-file lock, even on a scoped workspace.
+    let everything = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.join("target-use.lock"))
+        .unwrap();
+    assert!(matches!(
+        everything.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     assert!(target.join("debug/output").exists());
 
     std::fs::write(&go, "").unwrap();
@@ -126,13 +154,16 @@ fn cargo_shim_says_it_waits_for_target_cleanup_unless_quiet() {
         std::fs::write(project.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::os::unix::fs::symlink(KACHE_BIN, shims.join("cargo")).unwrap();
         kache_fs::testutil::write_executable(&real.join("cargo"), "#!/bin/sh\n: > \"$STARTED\"\n");
-        // Held the way `kache clean` and the daemon hold it while they delete.
+        // Held the way `kache clean` and the daemon hold it while they delete
+        // the project's target.
+        let lock = common::target_use_lock(&cache, &project);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
         let cleanup = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(cache.join("target-use.lock"))
+            .open(lock)
             .unwrap();
         cleanup.lock().unwrap();
 
@@ -143,7 +174,7 @@ fn cargo_shim_says_it_waits_for_target_cleanup_unless_quiet() {
                 .chain(std::env::split_paths(&base_path)),
         )
         .unwrap();
-        let mut command = hermetic_command(shims.join("cargo"), &cache, None);
+        let mut command = lease_test_command(&shims.join("cargo"), &cache);
         command
             .arg("build")
             .args(quiet.then_some("-q"))
@@ -391,11 +422,15 @@ fn worktree_build_dir_stays_out_of_nested_cargo_builds() {
     );
 
     assert!(
-        host.join("target/debug/.fingerprint").is_dir(),
+        common::cargo_fingerprints(&host.join("target/debug"), "proxy_host")
+            .next()
+            .is_some(),
         "the proxied build keeps its own intermediates in the worktree"
     );
     assert!(
-        nested_target.join("debug/.fingerprint").is_dir(),
+        common::cargo_fingerprints(&nested_target.join("debug"), "proxy_guest")
+            .next()
+            .is_some(),
         "the nested build must keep its intermediates where its build script put them"
     );
     assert!(
@@ -436,6 +471,55 @@ fn collapsed_single_use_rustc_option_passes_cargo_target_probe() {
         output.status.success(),
         "proxied cargo failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn explicit_cargo_checks_depth_before_probing_and_passes_it_to_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cache = dir.path().join("cache");
+    let cargo = dir.path().join("cargo");
+    let calls = dir.path().join("calls");
+    std::fs::create_dir_all(home.join(".cargo")).unwrap();
+    kache_fs::testutil::write_executable(
+        &cargo,
+        r#"#!/bin/sh
+echo "$KACHE_CARGO_SHIM_DEPTH $*" >> "$CALLS"
+echo 'cargo 1.99.0'
+"#,
+    );
+    let run = |depth| {
+        let mut command = hermetic_command(KACHE_BIN, &cache, Some(&cache.join("config.toml")));
+        command
+            .current_dir(&home)
+            .args(["cargo", "--", "build"])
+            .env("HOME", &home)
+            .env("CARGO_HOME", home.join(".cargo"))
+            .env("CALLS", &calls)
+            .env("KACHE_REAL_CARGO", &cargo)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env("KACHE_CARGO_SHIM_DEPTH", depth)
+            .output()
+            .unwrap()
+    };
+    let blocked = run("8");
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("8 levels deep"));
+    assert!(!calls.exists());
+    let allowed = run("7");
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(calls.lines().any(|line| line == "8 -V"), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("8 ") && line.ends_with(" build")),
+        "{calls}"
     );
 }
 
@@ -651,13 +735,25 @@ fn assert_cargo_lease_gone(holders: &Path) {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert!(left.is_empty(), "records left behind: {left:?}");
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(holders.parent().unwrap().join("target-use.lock"))
-        .unwrap();
-    lock.try_lock().unwrap();
-    lock.unlock().unwrap();
+    let cache = holders.parent().unwrap();
+    let mut paths = vec![cache.join("target-use.lock")];
+    let scoped = cache.join("target-use.d");
+    if scoped.exists() {
+        paths.extend(
+            std::fs::read_dir(scoped)
+                .unwrap()
+                .map(|entry| entry.unwrap().path()),
+        );
+    }
+    for path in paths {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+    }
 }
 
 #[test]
@@ -857,13 +953,17 @@ fn cargo_proxy_isolates_fingerprints_while_sharing_final_target_and_kache() {
 
     for worktree in [&worktree_a, &worktree_b, &worktree_c] {
         assert!(
-            worktree.join("target/debug/.fingerprint").is_dir(),
+            common::cargo_fingerprints(&worktree.join("target/debug"), "proxy_shared_target")
+                .next()
+                .is_some(),
             "intermediate fingerprints must be private to {}",
             worktree.display()
         );
     }
     assert!(
-        !shared_target.join("debug/.fingerprint").exists(),
+        common::cargo_fingerprints(&shared_target.join("debug"), "proxy_shared_target")
+            .next()
+            .is_none(),
         "the shared final target must not contain Cargo fingerprint state"
     );
 
@@ -938,13 +1038,12 @@ fn receipt_cleanup_removes_old_feature_units_and_keeps_next_check_fresh() {
     assert!(json["targets"][0]["plan"]["protected"].as_u64().unwrap() > 0);
     let planned_bytes = json["targets"][0]["plan"]["bytes"].clone();
     // Access time is intentionally misleading for every fingerprint file.
-    for unit in std::fs::read_dir(target.join("debug/.fingerprint")).unwrap() {
-        for file in std::fs::read_dir(unit.unwrap().path()).unwrap() {
-            filetime::set_file_atime(
-                file.unwrap().path(),
-                filetime::FileTime::from_unix_time(1, 0),
-            )
-            .unwrap();
+    let fingerprints: Vec<_> =
+        common::cargo_fingerprints(&target.join("debug"), "liveness_fixture").collect();
+    assert!(!fingerprints.is_empty());
+    for fingerprint in fingerprints {
+        for file in common::dir_entries(&fingerprint) {
+            filetime::set_file_atime(file, filetime::FileTime::from_unix_time(1, 0)).unwrap();
         }
     }
     let clean = run(&["clean", "--artifacts", "--json", "--yes"], true);
@@ -1724,7 +1823,11 @@ fn a_real_check_finishes_while_the_build_target_is_locked_and_records_its_compil
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(target.join("check/debug/.fingerprint").is_dir());
+    assert!(
+        common::cargo_fingerprints(&target.join("check/debug"), "compiler_gc_probe")
+            .next()
+            .is_some()
+    );
     held.unlock().unwrap();
     let version = Command::new("rustc").arg("--version").output().unwrap();
     let version = String::from_utf8(version.stdout).unwrap();
@@ -1977,5 +2080,92 @@ fn nested_cargo_shims_hand_cargo_one_more_level() {
             expected,
             "depth {depth:?}"
         );
+    }
+}
+
+#[test]
+fn stats_attribute_crate_compiles_to_the_cargo_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let cache = root.join("cache");
+    let target = project.join("target");
+    let _daemon = common::DaemonGuard::new(KACHE_BIN, &cache);
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='attributed'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub const N: u32 = 1;").unwrap();
+    let shim = root.join("cargo");
+    std::os::unix::fs::symlink(KACHE_BIN, &shim).unwrap();
+    for (exe, prefix, verb) in [
+        (Path::new(KACHE_BIN), &["cargo", "--"][..], "check"),
+        (shim.as_path(), &[][..], "build"),
+    ] {
+        let output = hermetic_command(exe, &cache, Some(&cache.join("config.toml")))
+            .current_dir(&project)
+            .args(prefix)
+            .args([
+                verb,
+                "--workspace",
+                "--config",
+                "env.FIXTURE_PRIVATE_VALUE='private-argument'",
+            ])
+            .env("RUSTC_WRAPPER", KACHE_BIN)
+            .env("KACHE_REAL_CARGO", env!("CARGO"))
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for flags in [&["--last-build"][..], &["--since", "1h"][..]] {
+        let output = hermetic_command(KACHE_BIN, &cache, Some(&cache.join("config.toml")))
+            .current_dir(&project)
+            .args(["stats", "--format", "json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let redacted = hermetic_command(KACHE_BIN, &cache, Some(&cache.join("config.toml")))
+            .current_dir(&project)
+            .args(["stats", "--format", "json", "--redact"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(redacted.status.success());
+        assert!(!String::from_utf8_lossy(&redacted.stdout).contains(project.to_str().unwrap()));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let meta = &report["meta"];
+        let scope = meta.get("session").unwrap_or(meta);
+        let commands = scope["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 2);
+        for (command, verb) in commands.iter().zip(["check", "build"]) {
+            assert_eq!(
+                command["argv"],
+                serde_json::json!(["cargo", verb, "--workspace"])
+            );
+            assert_eq!(command["cwd"], project.to_str().unwrap());
+            assert!(
+                report["all_events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["crate_name"] == "attributed"
+                        && e.get("cargo_command") == Some(command))
+            );
+        }
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-argument"));
     }
 }

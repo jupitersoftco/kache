@@ -348,6 +348,9 @@ struct WorkspaceExtraInputsConfig {
     /// Read by the prediction guard ([`crate::cache_key`]), not here.
     #[serde(rename = "guard_exclude")]
     _guard_exclude: Option<toml::Value>,
+    /// Read by the prediction guard too.
+    #[serde(rename = "guard_max_entries")]
+    _guard_max_entries: Option<toml::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2114,31 +2117,13 @@ fn walks_filesystem_root(glob_pattern: &str) -> bool {
         return false;
     };
     let base = Path::new(&glob_pattern[..=slash]);
-    // Unix: only absolute paths are rooted. Windows: `Path::is_absolute()` is
-    // false for a bare "/" (it expects a drive), but "/" is still the
-    // current-drive root and walks a huge tree — treat a leading RootDir as
-    // rooted there. Keeping the RootDir arm behind `cfg(windows)` makes the
-    // Linux mutation lane observe a single killable absolute check instead of
-    // an equivalent `||` / `&&` pair.
+    // On Windows a bare `/` would walk the root of the current drive.
     let rooted = path_base_is_rooted(base);
     rooted && base.parent().is_none()
 }
 
 fn path_base_is_rooted(base: &Path) -> bool {
-    if base.is_absolute() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        matches!(
-            base.components().next(),
-            Some(std::path::Component::RootDir)
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    base.has_root()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3155,13 +3140,17 @@ edition = "2021"
     }
 
     #[test]
-    fn workspace_guard_exclude_beside_extra_inputs_parses() {
+    fn workspace_guard_settings_beside_extra_inputs_parse() {
         let _lock = crate::config::config_path_lock();
         let (dir, provider, _, _) = workspace_fixture(false);
         let config = dir.path().join(".kache.toml");
         let _config = pin_config(&config);
         let args = rustc_args(&provider, "macro_provider", None);
-        std::fs::write(&config, "[workspace]\nguard_exclude = ['node_modules']\n").unwrap();
+        std::fs::write(
+            &config,
+            "[workspace]\nguard_exclude = ['node_modules']\nguard_max_entries = 50000\n",
+        )
+        .unwrap();
         assert!(
             resolve_workspace_snapshot(&args, &FileHasher::new())
                 .unwrap()
@@ -3169,7 +3158,7 @@ edition = "2021"
         );
         std::fs::write(
             &config,
-            "[workspace]\nguard_exclude = ['node_modules']\n[[workspace.extra_inputs]]\ncrates=['macro-provider']\ninputs=['shared/value.txt']\n",
+            "[workspace]\nguard_exclude = ['node_modules']\nguard_max_entries = 50000\n[[workspace.extra_inputs]]\ncrates=['macro-provider']\ninputs=['shared/value.txt']\n",
         )
         .unwrap();
         assert!(

@@ -86,6 +86,10 @@ impl Drop for Env {
 }
 
 impl Env {
+    fn socket(&self) -> std::path::PathBuf {
+        kache_config::config::default_daemon_socket(&self.cache, &self.cache, None)
+    }
+
     fn cmd(&self) -> Command {
         kache(&self.home, &self.cache)
     }
@@ -105,7 +109,12 @@ impl Env {
         .env("HOME", &self.home)
         .env("KACHE_DAEMON_IDLE_TIMEOUT", DAEMON_IDLE_BACKSTOP_SECS)
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
+        // These replace the rustflags of a project's own config.
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
         .output()
         .expect("run cargo build with kache wrapper")
     }
@@ -620,6 +629,41 @@ fn stats_on_empty_cache_succeeds() {
     e.cmd().args(["stats", "--since", "1h"]).assert().success();
 }
 
+/// Seeds sit outside the artifact store's size, so stats and the full clean
+/// name them on their own.
+#[test]
+fn stats_and_the_full_clean_report_incremental_seed_bytes() {
+    let e = env();
+    let output = e.cmd().args(["--json", "stats"]).output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value.get("incremental_seed_bytes").is_none(), "{value}");
+
+    let seed = e
+        .cache
+        .join("incremental-seeds/incremental.kache-auto/v2")
+        .join("ab".repeat(32));
+    std::fs::create_dir_all(seed.join("rustc")).unwrap();
+    std::fs::write(seed.join("worktree-seed-v1"), "ab".repeat(32)).unwrap();
+    std::fs::write(seed.join("rustc/dep-graph.bin"), [0u8; 936]).unwrap();
+
+    let output = e.cmd().args(["--json", "stats"]).output().unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["incremental_seed_bytes"], 1000, "{value}");
+    e.cmd()
+        .arg("stats")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Incremental seeds"));
+    e.cmd()
+        .args(["clean", "--cache", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "of incremental sessions kept for seeding",
+        ));
+}
+
 /// #897: a sub-hour window is accepted and named as requested, and a value
 /// that does not parse is an error rather than a silent 24h fallback.
 #[test]
@@ -718,7 +762,7 @@ fn stats_announces_auto_start_and_warns_on_daemon_config_mismatch() {
     e.cmd()
         .env("KACHE_CONFIG", &other)
         .env("KACHE_CACHE_DIR", &unusable_store)
-        .env("KACHE_SOCKET_PATH", e.cache.join("daemon.sock"))
+        .env("KACHE_SOCKET_PATH", e.socket())
         .arg("stats")
         .assert()
         .success()
@@ -1397,6 +1441,68 @@ fn terminal_session(
     )
 }
 
+#[cfg(unix)]
+#[test]
+fn stats_suggests_a_github_star_once_after_showing_cache_savings() {
+    const PROMPT: &str = "Did Kache help? Star it on GitHub.";
+    const LINK: &str = "https://github.com/kunobi-ninja/kache";
+    let run = |fixture: &Env, args: &[&str], stdin_terminal: bool, ci: bool| {
+        let mut command = kache_process_as(Path::new(KACHE_BIN), &fixture.home, &fixture.cache);
+        command
+            .args(args)
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .env("CI", if ci { "true" } else { "false" });
+        let (text, stderr, status) = terminal_session(command, 40, stdin_terminal);
+        assert!(status.success(), "{args:?}: {text}{stderr}");
+        text
+    };
+    let fixture = env();
+    let text = run(&fixture, &["stats"], true, false);
+    assert!(!text.contains(PROMPT), "{text}");
+
+    for args in [
+        &["stats"][..],
+        &["stats", "--last-build"],
+        &["stats", "--full"],
+    ] {
+        let fixture = env();
+        let event = serde_json::json!({
+            "ts": jiff::Timestamp::now().to_string(),
+            "root": fixture.home,
+            "session_id": "cached-build",
+            "crate_name": "fixture",
+            "result": "local_hit",
+            "elapsed_ms": 10,
+            "compile_time_ms": 2000,
+            "size": 128,
+            "schema": 18,
+        });
+        std::fs::write(fixture.cache.join("events.jsonl"), format!("{event}\n")).unwrap();
+
+        for args in [
+            &["stats", "--json"][..],
+            &["stats", "--format", "markdown"],
+            &["report", "--format", "text"],
+        ] {
+            let text = run(&fixture, args, true, false);
+            assert!(!text.contains(PROMPT), "{args:?}: {text}");
+        }
+        let text = run(&fixture, &["stats"], false, false);
+        assert!(!text.contains(PROMPT), "{text}");
+        let text = run(&fixture, &["stats"], true, true);
+        assert!(!text.contains(PROMPT), "{text}");
+
+        let text = run(&fixture, args, true, false);
+        assert!(
+            text.trim_end().ends_with(&format!("\n\n{PROMPT}\n{LINK}")),
+            "{args:?}: {text}"
+        );
+        let text = run(&fixture, &["stats"], true, false);
+        assert!(!text.contains(PROMPT), "{text}");
+    }
+}
+
 /// A preview reports the free-space question an interactive run would ask;
 /// `--yes` and a run without a terminal keep the default.
 #[cfg(unix)]
@@ -1976,7 +2082,7 @@ fn json_init_previews_without_writes_and_applies_without_prompts() {
     );
     let service_installed = body["service_installed"].clone();
     assert!(!e.home.join(".cargo/config.toml").exists());
-    assert!(!e.cache.join("daemon.sock").exists());
+    assert!(!e.socket().exists());
     let applied = e.cmd().args(args).arg("--yes").output().unwrap();
     assert!(applied.status.success(), "{applied:?}");
     let body: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
@@ -2379,6 +2485,40 @@ fn doctor_probes_the_cargo_target_dir_for_the_link_layout() {
     );
 }
 
+/// Fixtures rely on this to stay clear of the config in the home directory.
+#[test]
+fn doctor_stops_looking_for_cargo_config_where_cargo_does() {
+    let e = env();
+    let outer = TempDir::new().unwrap();
+    let project = outer.path().join("root/project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(outer.path().join(".cargo")).unwrap();
+    std::fs::write(
+        outer.path().join(".cargo/config.toml"),
+        "[build]\nbuild-dir = \"{unknown}\"\n",
+    )
+    .unwrap();
+    let resolved = |root: &Path| {
+        let output = kache_process_as(Path::new(KACHE_BIN), &e.home, &e.cache)
+            .env(common::CARGO_SEARCH_ROOT, root)
+            .arg("doctor")
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Link layout"), "{text}");
+        !text.contains("could not be resolved")
+    };
+    let root = outer.path().canonicalize().unwrap().join("root");
+    let root = if cfg!(unix) {
+        root
+    } else {
+        outer.path().join("root")
+    };
+    assert!(resolved(&root));
+    assert!(!resolved(outer.path().parent().unwrap()));
+}
+
 #[test]
 fn doctor_reports_an_unresolved_output_directory_without_claiming_link_support() {
     let e = env();
@@ -2692,7 +2832,7 @@ fn init_check_is_a_dry_run() {
     assert!(!e.home.join(".bashrc").exists());
     assert!(!e.home.join(".bash_profile").exists());
     assert!(!e.home.join(".local/lib/kache/shims").exists());
-    assert!(!e.cache.join("daemon.sock").exists());
+    assert!(!e.socket().exists());
 }
 
 #[test]
@@ -2715,7 +2855,7 @@ fn init_eof_does_not_accept_changes() {
     assert!(!e.home.join(".cargo/config.toml").exists());
     assert!(!e.home.join(".bashrc").exists());
     assert!(!e.home.join(".local/lib/kache/shims").exists());
-    assert!(!e.cache.join("daemon.sock").exists());
+    assert!(!e.socket().exists());
 }
 
 /// A retiring daemon answers once, then keeps its run lock without a socket.
@@ -2726,9 +2866,15 @@ fn init_rejects_unavailable_daemon_replacement() {
     use std::io::{BufRead, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     let e = env();
-    let socket = e.cache.join("daemon.sock");
+    let socket = e.socket();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(socket.parent().unwrap())
+        .unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
-    let run_lock = std::fs::File::create(e.cache.join("daemon.run.lock")).unwrap();
+    let run_lock = std::fs::File::create(e.socket().with_extension("run.lock")).unwrap();
     run_lock.lock().unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -2781,9 +2927,12 @@ fn compiler_upgrades_a_legacy_daemon_without_another_init() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let e = env();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&e.cache, std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = e.cache.join("daemon.sock");
+    let run_lock = std::fs::File::create(socket.with_extension("run.lock")).unwrap();
+    assert_eq!(e.socket(), socket);
     let listener = UnixListener::bind(&socket).unwrap();
-    let run_lock = std::fs::File::create(e.cache.join("daemon.run.lock")).unwrap();
     run_lock.lock().unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let server_done = Arc::clone(&done);
@@ -2975,7 +3124,13 @@ fn init_upgrade_keeps_the_service_manager_in_charge() {
     use std::io::{BufRead, Write};
     use std::os::unix::net::UnixListener;
     let e = env();
-    let socket = e.cache.join("daemon.sock");
+    let socket = e.socket();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(socket.parent().unwrap())
+        .unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -3051,7 +3206,7 @@ fn init_upgrade_keeps_the_service_manager_in_charge() {
         .unwrap();
     drop(std::os::unix::net::UnixStream::connect(&socket));
     server.join().unwrap();
-    let state = std::fs::read(e.cache.join("daemon.state.json"));
+    let state = std::fs::read(e.socket().with_extension("state.json"));
     e.cmd().args(["daemon", "stop"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Background cache: running"));
@@ -3116,7 +3271,7 @@ fn a_private_xdg_config_starts_its_own_daemon_beside_the_login_service() {
         .timeout(std::time::Duration::from_secs(60))
         .output()
         .unwrap();
-    let state = std::fs::read(e.cache.join("daemon.state.json"));
+    let state = std::fs::read(e.socket().with_extension("state.json"));
     e.cmd().args(["daemon", "stop"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let calls = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -3135,19 +3290,20 @@ fn daemon_restart_preserves_another_cache_daemon() {
     let a = env();
     let b = env();
     b.cmd().args(["daemon", "start"]).assert().success();
-    let before = std::fs::read(b.cache.join("daemon.state.json")).unwrap();
+    let before = std::fs::read(b.socket().with_extension("state.json")).unwrap();
     let before: serde_json::Value = serde_json::from_slice(&before).unwrap();
     a.cmd().args(["daemon", "start"]).assert().success();
     let own_before: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(a.cache.join("daemon.state.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(a.socket().with_extension("state.json")).unwrap())
+            .unwrap();
     let restart = a.cmd().args(["daemon", "restart"]).output().unwrap();
     let other = b
         .cmd()
         .args(["daemon", "status", "--json"])
         .output()
         .unwrap();
-    let after = std::fs::read(b.cache.join("daemon.state.json"));
-    let own_after = std::fs::read(a.cache.join("daemon.state.json"));
+    let after = std::fs::read(b.socket().with_extension("state.json"));
+    let own_after = std::fs::read(a.socket().with_extension("state.json"));
     // Clean both fixtures before assertions so failures leave no background work.
     a.cmd().args(["daemon", "stop"]).output().unwrap();
     b.cmd().args(["daemon", "stop"]).output().unwrap();
@@ -3177,7 +3333,7 @@ fn a_failing_test_still_stops_its_daemon() {
         e.cmd().args(["daemon", "start"]).assert().success();
         let run_lock = std::fs::OpenOptions::new()
             .write(true)
-            .open(e.cache.join("daemon.run.lock"))
+            .open(e.socket().with_extension("run.lock"))
             .expect("opening the live daemon's lifetime lock");
         assert!(
             matches!(run_lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
@@ -3219,12 +3375,15 @@ fn fake_systemd_path(dir: &Path, script: &str) -> std::ffi::OsString {
 
 /// The read-only systemd responses are independent of the build's XDG and
 /// KACHE routing overrides. Remaining calls reach each test's manager script.
+/// Like systemctl, they quote a value with a space as `$'...'` and print no
+/// line for an empty `EnvironmentFiles`.
 #[cfg(target_os = "linux")]
 fn systemd_probe_script() -> &'static str {
     r#"if [ "$1" = --user ] && [ "$2" = --no-pager ]; then
   case "$3" in
     show-environment)
       printf 'HOME=%s\nKACHE_HOST_CONFIG=\n' "$HOME"
+      printf '%s\n' "NIX_PROFILES=\$'/run/current-system/sw /nix/var/nix/profiles/default'"
       if [ "${KACHE_TEST_MANAGER_XDG_CACHE_HOME+x}" = x ]; then
         printf 'XDG_CACHE_HOME=%s\n' "$KACHE_TEST_MANAGER_XDG_CACHE_HOME"
       fi
@@ -3235,7 +3394,8 @@ fn systemd_probe_script() -> &'static str {
     show)
       unit="$HOME/.config/systemd/user/kache.service"
       exe=$(sed -n 's/^ExecStart=//p' "$unit" | sed 's/ daemon run$//')
-      printf 'FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=\nEnvironmentFiles=\nUnsetEnvironment=\n' "$unit"
+      environment=$(sed -n 's/^Environment=//p' "$unit" | tr '\n' ' ' | sed 's/ $//')
+      printf 'FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=%s\nUnsetEnvironment=\n' "$unit" "$environment"
       printf 'WorkingDirectory=!%s\n' "$HOME"
       printf 'ExecStart={ path=%s ; argv[]=%s daemon run ; ignore_errors=no ; }\n' "$exe" "$exe"
       exit 0 ;;
@@ -3306,7 +3466,8 @@ exit 0
                 .env("KACHE_RUNTIME_DIR", &requested);
         }
         let output = start.output().unwrap();
-        let state = std::fs::read(requested.join("daemon.state.json"));
+        let socket = kache_config::config::default_daemon_socket(&requested, &requested, None);
+        let state = std::fs::read(socket.with_extension("state.json"));
         // Both possible instances are task-owned; clean them even on failure.
         for store in [&requested, &manager_store] {
             e.cmd()
@@ -3324,6 +3485,86 @@ exit 0
             "global={global_xdg}, private={private_home_cache}"
         );
         if !private_home_cache {
+            let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
+            let pid: u32 = std::fs::read_to_string(e.home.join("manager.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(state["pid"], pid);
+        }
+    }
+}
+
+/// A unit declared outside `kache daemon install` names its own config and
+/// store and adds a restart policy and resource limits. A build with another
+/// config for the same store asks the manager to start it instead of
+/// spawning a daemon with the build's config (kunobi-ninja/kache#2292). A
+/// unit that names another store is not this build's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_declared_unit_is_judged_by_the_environment_it_sets() {
+    for same_store in [true, false] {
+        let e = env();
+        let unit = e.home.join(".config/systemd/user/kache.service");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        let declared = e.home.join("declared.toml");
+        std::fs::write(&declared, "").unwrap();
+        let unit_store = if same_store {
+            e.cache.clone()
+        } else {
+            e.home.join("another-store")
+        };
+        std::fs::write(
+            &unit,
+            format!(
+                "[Service]\nExecStart={KACHE_BIN} daemon run\nRestart=always\nMemoryMax=8G\n\
+                 Slice=build.slice\nEnvironment=KACHE_CONFIG={} KACHE_CACHE_DIR={store}\n\
+                 Environment=KACHE_RUNTIME_DIR={store}\n",
+                declared.display(),
+                store = unit_store.display(),
+            ),
+        )
+        .unwrap();
+        let calls = e.home.join("manager.calls");
+        // Start the daemon with the unit's own assignments, as systemd does.
+        let path = fake_systemd_path(
+            &e.home.join("bin"),
+            r#"
+printf 'start\n' >> "$KACHE_TEST_MANAGER_CALLS"
+for assignment in $(sed -n 's/^Environment=//p' "$HOME/.config/systemd/user/kache.service"); do
+  export "$assignment"
+done
+cd "$HOME" || exit 1
+"$KACHE_TEST_BIN" daemon run >/dev/null 2>&1 &
+echo $! > "$KACHE_TEST_MANAGER_PID"
+exit 0
+"#,
+        );
+        let output = e
+            .cmd()
+            .args(["daemon", "start"])
+            .env("PATH", path)
+            .env("KACHE_TEST_BIN", KACHE_BIN)
+            .env("KACHE_TEST_MANAGER_CALLS", &calls)
+            .env("KACHE_TEST_MANAGER_PID", e.home.join("manager.pid"))
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let state = std::fs::read(e.socket().with_extension("state.json"));
+        // Both possible instances are task-owned; clean them even on failure.
+        for store in [&e.cache, &unit_store] {
+            e.cmd()
+                .args(["daemon", "stop"])
+                .env("KACHE_CACHE_DIR", store)
+                .env("KACHE_RUNTIME_DIR", store)
+                .output()
+                .unwrap();
+        }
+        assert!(output.status.success(), "{output:?}");
+        assert!(state.is_ok(), "requested instance did not become ready");
+        assert_eq!(calls.exists(), same_store, "same store: {same_store}");
+        if same_store {
             let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
             let pid: u32 = std::fs::read_to_string(e.home.join("manager.pid"))
                 .unwrap()
@@ -4297,6 +4538,51 @@ fn daemon_status_subcommand_succeeds() {
     );
 }
 
+#[test]
+fn compiler_bootstrap_yields_to_another_starter_and_recovers() {
+    let e = env();
+    let runtime = e.cache.join("private-runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let lock = || {
+        kunobi_daemon::ProcessLock::try_acquire(runtime.join("daemon.lock"))
+            .unwrap()
+            .unwrap()
+    };
+    let start = || {
+        e.cmd()
+            .env("KACHE_RUNTIME_DIR", &runtime)
+            .args(["daemon", "start", "--if-idle"])
+            .output()
+            .unwrap()
+    };
+    let held = lock();
+    let busy = start();
+    assert!(!busy.status.success());
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("another process is starting the daemon")
+    );
+    drop(held);
+
+    let ready = start();
+    assert!(
+        ready.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    let held = lock();
+    let existing = start();
+    drop(held);
+    let stopped = e
+        .cmd()
+        .env("KACHE_RUNTIME_DIR", &runtime)
+        .args(["daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+    assert!(existing.status.success());
+    assert!(String::from_utf8_lossy(&existing.stderr).contains("daemon already running"));
+}
+
 /// kache-action looks for `<KACHE_RUNTIME_DIR>/daemon.sock`, spelled out in
 /// full, in `kache daemon status` to tell whether a release honors the
 /// runtime directory. On GitHub runners that directory is under $HOME, so the
@@ -4482,6 +4768,131 @@ fn why_miss_reports_key_mismatch_after_source_edit() {
         .assert()
         .success()
         .stdout(predicates::str::contains("kachediff"));
+}
+
+/// The setting is suggested only while it is off, and never for build script
+/// runs, which record no details either way.
+#[test]
+fn explain_suggests_explain_miss_only_when_it_can_help() {
+    let e = env();
+    let log = |name: &str, key_fields: serde_json::Value| {
+        let lines: String = [("s1", 1, "aa"), ("s2", 2, "bb")]
+            .iter()
+            .map(|(session, minute, key)| {
+                serde_json::json!({
+                    "ts": format!("2026-01-01T00:0{minute}:00Z"),
+                    "crate_name": name,
+                    "key_fields": key_fields,
+                    "package": "native-sys",
+                    "root": "/w",
+                    "session_id": session,
+                    "result": "miss",
+                    "elapsed_ms": 1,
+                    "size": 1,
+                    "cache_key": key,
+                    "schema": 32
+                })
+                .to_string()
+                    + "\n"
+            })
+            .collect();
+        std::fs::write(e.cache.join("events.jsonl"), lines).unwrap();
+    };
+    let suggested = || {
+        let output = e.cmd().arg("explain").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("miss details were not recorded"), "{text}");
+        text.contains("config set cache.explain_miss")
+    };
+    log("build_script_run", serde_json::json!({}));
+    assert!(!suggested(), "it cannot help a build script run");
+    log("native", serde_json::json!({"args": "digest"}));
+    assert!(suggested(), "it is off");
+    std::fs::write(
+        e.cache.join("config.toml"),
+        "[cache]\nexplain_miss = true\n",
+    )
+    .unwrap();
+    assert!(!suggested(), "it is on");
+}
+
+/// A recorded change is named, and a C miss gets its candidates, so neither
+/// report guesses at a source, dependency or compiler version change.
+#[test]
+fn explain_does_not_guess_past_a_recorded_change_or_for_c() {
+    let e = env();
+    let project = scaffold_lib("alone", "pub fn value() -> u32 { 42 }\n");
+    let source = project.path().join("unit.c");
+    std::fs::write(&source, "int unit(void) { return 1; }\n").unwrap();
+    let target = project.path().join("target");
+    for salt in ["one", "two"] {
+        std::fs::write(
+            e.cache.join("config.toml"),
+            format!("[cache]\nexplain_miss = true\nscheduler = false\ndaemon_publish = false\nkey_salt = \"{salt}\"\n"),
+        )
+        .unwrap();
+        let built = e.wrapper_build(project.path(), &target);
+        assert!(built.status.success(), "{built:?}");
+        std::fs::remove_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        e.cmd()
+            .args(["cc", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(project.path().join("unit.o"))
+            // Cargo sets it for this test; it would name the compile.
+            .env_remove("CARGO_PKG_NAME")
+            .assert()
+            .success();
+    }
+    let explained = |name: &str, words: &str| {
+        e.cmd()
+            .args(["explain", name])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("    - same config as "))
+            .stdout(predicates::str::contains(words))
+            .stdout(predicates::str::contains("likely a source").not());
+    };
+    explained("alone", "it can be the key salt");
+    #[cfg(unix)]
+    explained("unit.c", "`KACHE_LOG=trace`");
+}
+
+/// Two checkouts with different rustflags: the report says the flags differ. It
+/// neither guesses at another reason nor claims a checkout path that is not
+/// there, and it names an edit that came with the flags.
+#[test]
+fn explain_says_only_that_the_rustflags_differ() {
+    let e = env();
+    std::fs::write(
+        e.cache.join("config.toml"),
+        "[cache]\nexplain_miss = true\nscheduler = false\ndaemon_publish = false\n",
+    )
+    .unwrap();
+    for (flags, value) in [("", 42), ("\"-Cdebug-assertions=no\"", 43)] {
+        let project = scaffold_lib("flagged", &format!("pub fn value() -> u32 {{ {value} }}\n"));
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            format!("[build]\nrustflags = [{flags}]\n"),
+        )
+        .unwrap();
+        let built = e.wrapper_build(project.path(), &project.path().join("target"));
+        assert!(built.status.success(), "{built:?}");
+    }
+    e.cmd()
+        .args(["explain", "flagged"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("    - same config as "))
+        .stdout(predicates::str::contains(
+            "the rustflags or `cargo rustc` arguments differ",
+        ))
+        .stdout(predicates::str::contains("Also differs: sources"))
+        .stdout(predicates::str::contains("probably").not())
+        .stdout(predicates::str::contains("likely a source").not());
 }
 
 #[test]
@@ -5086,7 +5497,7 @@ fn why_miss_json_preserves_legacy_repeat_uncertainty() {
     assert!(output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["diagnosis"], "repeated_same_key");
-    assert_eq!(value["dependency_recording_missing"], true);
+    assert_eq!(value["dependency_recording_missing"], false);
     assert!(value["dependency_chain"].is_null());
 }
 
@@ -5283,6 +5694,42 @@ fn why_miss_compares_a_second_checkout_with_the_first() {
     assert_eq!(value["dependency_chain"]["roots"][0]["crate_name"], "leaf");
 }
 
+#[test]
+fn why_miss_points_to_the_crate_whose_link_inputs_changed() {
+    let e = env();
+    write_checkout_builds(
+        &e,
+        &[
+            ("/checkouts/a", "old", "one"),
+            ("/checkouts/b", "new", "two"),
+        ],
+    );
+    let events = e.cache.join("events.jsonl");
+    let mut input = String::new();
+    for line in std::fs::read_to_string(&events).unwrap().lines() {
+        let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+        let digest = event["key_fields"]["env_deps"].clone();
+        event["key_fields"] = serde_json::json!({"link":digest});
+        input.push_str(&event.to_string());
+        input.push('\n');
+    }
+    std::fs::write(events, input).unwrap();
+    for name in ["leaf", "app"] {
+        let output = e.cmd().args(["--json", "explain", name]).output().unwrap();
+        assert!(output.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let links: Vec<_> = value["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hint| hint.as_str())
+            .filter(|hint| hint.contains("--link-trace"))
+            .collect();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].contains("key diff --link-trace leaf first.log second.log"));
+    }
+}
+
 /// `leaf` computes the same key in both checkouts but produces a different
 /// artifact: the cascade ends there as `path_only`, and `leaf`'s own
 /// comparison says the key is not why it missed.
@@ -5349,7 +5796,9 @@ fn daemon_start_refuses_a_socket_path_too_long_for_a_unix_socket() {
     assert!(stderr.contains("KACHE_SOCKET_PATH"), "{stderr}");
     assert!(!stderr.contains("exited before readiness"), "{stderr}");
     assert!(
-        !deep.join("daemon.state.json").exists(),
+        !kache_config::config::default_daemon_socket(&deep, &deep, None)
+            .with_extension("state.json")
+            .exists(),
         "no daemon may have started"
     );
 }
@@ -5383,25 +5832,111 @@ fn daemon_start_needs_no_more_path_than_its_own_socket() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let limit = longest_bindable_socket_path(root.path());
-    let name = limit - root.path().as_os_str().len() - 1 - "/daemon.sock".len();
-    let runtime = root.path().join("d".repeat(name));
-    std::fs::create_dir_all(&runtime).unwrap();
-    assert_eq!(runtime.join("daemon.sock").as_os_str().len(), limit);
+    for suffix in ["daemon.sock", "ipc/d.sock"] {
+        let name = limit - root.path().as_os_str().len() - 2 - suffix.len();
+        let runtime = root.path().join("d".repeat(name));
+        std::fs::create_dir_all(&runtime).unwrap();
+        assert_eq!(runtime.join(suffix).as_os_str().len(), limit);
+        let socket = runtime.join("ipc/d.sock");
 
-    let start = kache(home.path(), &runtime)
-        .args(["daemon", "start"])
-        .output()
+        let start = kache(home.path(), &runtime)
+            .args(["daemon", "start"])
+            .output()
+            .unwrap();
+        // Read before stopping: the daemon removes both sockets on a clean exit.
+        let bound = socket.exists() && socket.with_extension("ctl").exists();
+        kache(home.path(), &runtime)
+            .args(["daemon", "stop"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&start.stderr);
+        assert!(start.status.success(), "{stderr}");
+        assert!(bound, "the daemon must have bound both endpoints: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_metadata_leaves_the_first_seed_for_build() {
+    let e = env();
+    let shim = e.home.join("cargo");
+    std::os::unix::fs::symlink(KACHE_BIN, &shim).unwrap();
+    let cargo = |program: &Path, dir: &Path| {
+        let mut command = kache_as(program, &e.home, &e.cache);
+        command
+            .current_dir(dir)
+            .env("KACHE_SOCKET_PATH", e.socket())
+            .env("KACHE_REAL_CARGO", env!("CARGO"))
+            .env("RUSTC_WRAPPER", KACHE_BIN)
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_CACHE_RUSTC_INFO");
+        command
+    };
+    // A local directory source keeps the registry dependency offline.
+    let dep = e.home.join("vendor/dep");
+    std::fs::create_dir_all(dep.join("src")).unwrap();
+    std::fs::write(dep.join("src/lib.rs"), "pub fn f() {}").unwrap();
+    std::fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='dep'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join(".cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(e.home.join(".cargo")).unwrap();
+    std::fs::write(
+        e.home.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+    )
+    .unwrap();
+    let checkout = |name: &str| {
+        let dir = e.home.join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\ndep='1'\n",
+        )
         .unwrap();
-    // Read before stopping: the daemon removes its record on a clean exit.
-    let bound = runtime.join("daemon.sock").exists();
-    // Stop before asserting, so a failure leaves no daemon behind.
-    kache(home.path(), &runtime)
-        .args(["daemon", "stop"])
-        .output()
+        dir
+    };
+    let donor = checkout("donor");
+    cargo(&shim, &donor).arg("build").assert().success();
+    let fingerprint = common::cargo_fingerprints(&donor.join("target/debug"), "dep")
+        .next()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&start.stderr);
-    assert!(start.status.success(), "{stderr}");
-    assert!(bound, "the daemon must have bound its socket: {stderr}");
+    std::fs::write(fingerprint.join("from-donor"), "").unwrap();
+
+    let fresh = checkout("fresh");
+    std::fs::copy(donor.join("Cargo.lock"), fresh.join("Cargo.lock")).unwrap();
+    // Cargo can save a probe in an existing empty directory.
+    let target = fresh.join("target");
+    std::fs::create_dir(&target).unwrap();
+    cargo(Path::new(KACHE_BIN), &fresh)
+        .args(["cargo", "--", "tree"])
+        .assert()
+        .success();
+    assert!(!target.join("debug").exists());
+    assert!(!target.join(".rustc_info.json").exists());
+    cargo(&shim, &fresh)
+        .args(["metadata", "--format-version=1"])
+        .assert()
+        .success();
+    assert!(!target.join("debug").exists());
+    assert!(!target.join(".rustc_info.json").exists());
+    // Simulate a nested launch with the parent command's empty override.
+    cargo(&shim, &fresh)
+        .env("KACHE_CARGO_SEED_TARGET_DIR", "")
+        .arg("build")
+        .assert()
+        .success();
+    assert!(
+        common::cargo_fingerprints(&target.join("debug"), "dep")
+            .any(|dir| dir.join("from-donor").is_file())
+    );
 }
 
 /// Cargo's first call for a target directory it has not built is its
@@ -5506,6 +6041,34 @@ fn the_target_info_probe_seeds_a_new_checkout() {
             !checkout.join("target").exists(),
             "{name} seeded the default target"
         );
+    }
+    // Cargo alone knows where `{workspace-path-hash}` puts this checkout.
+    let hashed = root.path().join("hashed");
+    std::fs::create_dir_all(hashed.join(".cargo")).unwrap();
+    std::fs::create_dir_all(hashed.join("src")).unwrap();
+    std::fs::write(hashed.join("src/lib.rs"), "").unwrap();
+    std::fs::write(hashed.join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(
+        hashed.join(".cargo/config.toml"),
+        "[build]\nbuild-dir='../builds/{workspace-path-hash}'\n",
+    )
+    .unwrap();
+    let metadata = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&hashed)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .unwrap();
+    assert!(metadata.status.success(), "{metadata:?}");
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    // Cargo reports the build directory since 1.91.
+    if let Some(intermediate) = metadata["build_directory"].as_str() {
+        probe(&hashed, "1");
+        assert!(
+            marker(Path::new(intermediate)).is_dir(),
+            "{intermediate} was not seeded"
+        );
+        assert!(!hashed.join("target").exists());
     }
     #[cfg(unix)]
     {
@@ -5754,6 +6317,29 @@ fn same_release_copy_keeps_the_running_daemon() {
     assert_eq!(before, after, "same release must retain the daemon PID");
 }
 
+/// With a runtime directory of its own, a daemon whose cache directory is
+/// removed can still be reached. It must exit all the same, even if one of its
+/// background writes creates the directory again first.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_cache_dir_is_removed_exits() {
+    let e = env();
+    let runtime = TempDir::new().unwrap();
+    let _daemon = common::DaemonGuard::new(KACHE_BIN, runtime.path());
+    e.cmd()
+        .env("KACHE_RUNTIME_DIR", runtime.path())
+        .args(["daemon", "start"])
+        .assert()
+        .success();
+    assert!(common::daemon_is_running(runtime.path()));
+
+    // The daemon can add a file between the walk and the last rmdir.
+    let removed = (0..3).any(|_| std::fs::remove_dir_all(&e.cache).is_ok());
+    assert!(removed, "could not remove {}", e.cache.display());
+
+    common::wait_for_daemon_exit(runtime.path(), std::time::Duration::from_secs(30)).unwrap();
+}
+
 #[test]
 fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() {
     let e = env();
@@ -5799,6 +6385,35 @@ fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() 
         !e.cache.join("events.jsonl").exists(),
         "probe events remain isolated"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn doctor_probe_removes_its_temporary_cache() {
+    let e = env();
+    // Not below the default temp dir: on macOS the probe's socket path would
+    // pass the Unix limit there, and the probe would run without a daemon.
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap().join(".rustup"));
+    let output = e
+        .cmd()
+        .env("RUSTUP_HOME", rustup_home)
+        .env("TMPDIR", &tmp_path)
+        .env("KACHE_TRUST_DOMAIN", "probe-test")
+        .args(["--json", "doctor", "--probe"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let left: Vec<_> = std::fs::read_dir(&tmp_path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("kache-doctor-"))
+        .collect();
+    assert!(left.is_empty(), "the probe left its cache behind: {left:?}");
 }
 
 #[test]
@@ -5888,7 +6503,7 @@ fn explain_json_distinguishes_uncached_compiles_hits_and_compiler_queries() {
             "no_cache_lookups",
         ),
     ] {
-        let event = serde_json::json!({"ts": chrono::Utc::now(), "crate_name":"demo", "result":result, "elapsed_ms":1, "size":1, "passthrough_reason":reason, "schema":26});
+        let event = serde_json::json!({"ts": kache_protocol::time::rfc3339_z(jiff::Timestamp::now()), "crate_name":"demo", "result":result, "elapsed_ms":1, "size":1, "passthrough_reason":reason, "schema":26});
         std::fs::write(e.cache.join("events.jsonl"), format!("{event}\n")).unwrap();
         let output = e
             .cmd()
@@ -5911,7 +6526,7 @@ fn doctor_reports_recent_store_warning_when_database_is_healthy() {
     drop(file);
     let marker_content = std::fs::read_to_string(&marker).unwrap();
     let timestamp = marker_content.trim().parse::<i64>().unwrap();
-    let recorded_at = chrono::DateTime::from_timestamp(timestamp, 0).unwrap();
+    let recorded_at = jiff::Timestamp::from_second(timestamp).unwrap();
 
     let output = e
         .cmd()
@@ -5938,7 +6553,7 @@ fn doctor_reports_recent_store_warning_when_database_is_healthy() {
         warning["detail"]
             .as_str()
             .unwrap()
-            .contains(&recorded_at.to_rfc3339())
+            .contains(&kache_protocol::time::rfc3339(recorded_at))
     );
     assert!(
         warning["detail"]
@@ -6116,7 +6731,9 @@ fn explain_all_lists_complete_history() {
         .stdout(predicates::str::contains("crate_0"))
         .stdout(predicates::str::contains("crate_14"))
         .stdout(predicates::str::contains("store_declined"))
-        .stdout(predicates::str::contains("inputs-changed"))
+        .stdout(predicates::str::contains(
+            "inputs changed, so this compile was not stored",
+        ))
         .stdout(predicates::str::contains("--print cfg"))
         .stdout(predicates::str::contains(
             "These records describe past builds. Rebuild to check the installed version.",

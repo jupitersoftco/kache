@@ -1,12 +1,16 @@
 //! Install names copied by ld64 into linked outputs.
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::macho_header::layout;
+use anyhow::{Context, Result, ensure};
 use std::io::Read;
 use std::path::Path;
 
 const MAX_HEADER: usize = 1 << 20;
+const MH_BUNDLE: u32 = 8;
 
-pub(super) fn read(path: &Path) -> Result<String> {
+/// A Mach-O bundle has no install name. Report its file type separately from
+/// an unreadable or unsupported library.
+pub(super) fn read(path: &Path) -> Result<Option<String>> {
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("reading Apple install name from {}", path.display()))?;
     let name = if path.extension().is_some_and(|ext| ext == "tbd") {
@@ -16,7 +20,7 @@ pub(super) fn read(path: &Path) -> Result<String> {
             bytes.len() <= MAX_HEADER,
             "text stub exceeds install-name parser limit"
         );
-        stub(std::str::from_utf8(&bytes)?)
+        stub(std::str::from_utf8(&bytes)?).map(Some)
     } else {
         let mut bytes = vec![0; 32];
         file.read_exact(&mut bytes)?;
@@ -33,7 +37,11 @@ pub(super) fn read(path: &Path) -> Result<String> {
         );
         bytes.resize(length, 0);
         file.read_exact(&mut bytes[32..])?;
-        macho(&bytes)
+        if word(&bytes[12..16]) == MH_BUNDLE {
+            Ok(None)
+        } else {
+            macho(&bytes).map(Some)
+        }
     };
     name.with_context(|| format!("unmodeled Apple install name in {}", path.display()))
 }
@@ -98,20 +106,6 @@ fn stub(text: &str) -> Result<String> {
         "invalid stub install name"
     );
     Ok(value.to_owned())
-}
-
-type Word = fn(&[u8]) -> u32;
-
-fn layout(bytes: &[u8]) -> Result<(usize, Word)> {
-    let little = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
-    let big = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
-    match bytes.get(..4) {
-        Some([0xce, 0xfa, 0xed, 0xfe]) => Ok((28, little)),
-        Some([0xcf, 0xfa, 0xed, 0xfe]) => Ok((32, little)),
-        Some([0xfe, 0xed, 0xfa, 0xce]) => Ok((28, big)),
-        Some([0xfe, 0xed, 0xfa, 0xcf]) => Ok((32, big)),
-        _ => bail!("unsupported Mach-O header (including universal binaries)"),
-    }
 }
 
 fn macho(bytes: &[u8]) -> Result<String> {
@@ -272,12 +266,15 @@ pub(super) mod tests {
             .unwrap()
             .set_len(1 << 28)
             .unwrap();
-        assert_eq!(read(&library).unwrap(), "@rpath/libfoo.dylib");
+        assert_eq!(
+            read(&library).unwrap().as_deref(),
+            Some("@rpath/libfoo.dylib")
+        );
         let stub = dir.path().join("libfoo.tbd");
         let mut text = b"--- !tapi-tbd\ninstall-name: @rpath/libfoo.dylib\n".to_vec();
         text.resize(MAX_HEADER, b' ');
         std::fs::write(&stub, &text).unwrap();
-        assert_eq!(read(&stub).unwrap(), "@rpath/libfoo.dylib");
+        assert_eq!(read(&stub).unwrap().as_deref(), Some("@rpath/libfoo.dylib"));
         text.push(b' ');
         std::fs::write(&stub, text).unwrap();
         assert!(read(&stub).is_err());

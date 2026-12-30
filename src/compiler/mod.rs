@@ -837,8 +837,7 @@ pub(crate) use kache_shims::resolve_program_on_path_with;
 
 /// Detect a real compiler invocation that must run uncached.
 ///
-/// MSVC `cl.exe` has no cache adapter and runs through this path when cc-rs
-/// selects it through `RUSTC_WRAPPER`.
+/// A `cl` invocation outside Windows keeps the generic passthrough.
 /// Cargo preserves `RUSTC` when it invokes `RUSTC_WRAPPER`, which identifies
 /// custom drivers such as Kani's `kani-compiler` without maintaining a list of
 /// tool names. (`nvcc` used to live here; since kunobi-ninja/kache#1024 it has
@@ -864,9 +863,10 @@ pub(crate) fn is_passthrough_compiler_invocation_with(
     if is_kache_subcommand_or_flag(program) {
         return false;
     }
-    command_basename(program)
-        .map(strip_windows_exe_suffix)
-        .is_some_and(|name| name.eq_ignore_ascii_case("cl"))
+    (!cfg!(windows)
+        && command_basename(program)
+            .map(strip_windows_exe_suffix)
+            .is_some_and(|name| name.eq_ignore_ascii_case("cl")))
         || configured_rustc.is_some_and(|rustc| rustc == std::ffi::OsStr::new(program.as_str()))
 }
 
@@ -1269,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn msvc_runs_uncached_without_a_configured_rustc() {
+    fn msvc_is_a_cc_adapter_on_windows() {
         for program in [
             "cl",
             "cl.exe",
@@ -1277,8 +1277,10 @@ mod tests {
             "/toolchain/bin/cl.exe",
             r"C:\Program Files\Microsoft Visual Studio\VC\bin\cl.exe",
         ] {
-            assert!(
+            assert_eq!(cc::CcCompiler::recognizes_name(program), cfg!(windows));
+            assert_eq!(
                 is_passthrough_compiler_invocation_with(&s(&[program, "-c", "file.c"]), None),
+                !cfg!(windows),
                 "{program}"
             );
         }
@@ -2240,6 +2242,39 @@ pub(crate) mod shim {
         )
     }
 
+    /// mise searches PATH again when the current project has no active compiler.
+    /// Hide Kache's marked farms from that search while preserving mise activation.
+    #[cfg(unix)]
+    pub(crate) fn prepare_mise_path(compiler: &str, env: &mut super::InvocationEnv) -> bool {
+        if !kache_shims::is_cc_compiler_name(compiler) {
+            return false;
+        }
+        let path = env.var_os("PATH");
+        let program = Path::new(compiler);
+        let resolved = if program.components().count() == 1 {
+            path.as_ref().and_then(|path| {
+                let dirs = std::env::split_paths(path)
+                    .filter_map(|dir| env.resolve(&dir))
+                    .collect::<Vec<_>>();
+                resolve_real_compiler_on(compiler, &dirs, None)
+            })
+        } else {
+            env.resolve(program)
+        };
+        let real = resolved.and_then(|p| p.canonicalize().ok());
+        if real.as_deref().and_then(Path::file_name) != Some("mise".as_ref()) {
+            return false;
+        }
+        if let Some(path) = path {
+            let dirs = std::env::split_paths(&path)
+                .filter(|dir| !env.resolve(dir).is_some_and(|dir| farm::has_marker(&dir)));
+            if let Ok(filtered) = std::env::join_paths(dirs) {
+                env.set("PATH", filtered);
+            }
+        }
+        true
+    }
+
     /// Live wiring for [`resolve_real_compiler`].
     pub(crate) fn resolve_real_compiler_from_env(name: &str) -> Option<PathBuf> {
         let path = std::env::var_os("PATH")?;
@@ -2419,6 +2454,26 @@ pub(crate) mod shim {
         )
     }
 
+    #[cfg(unix)]
+    fn clang_cl_aliases_clang_shim(
+        arg0: &str,
+        env: &super::InvocationEnv,
+        executable: Option<&Path>,
+    ) -> bool {
+        let target = env.resolve_program(Path::new(arg0)).and_then(|alias| {
+            let link = std::fs::read_link(&alias).ok()?;
+            Some(alias.parent()?.join(link))
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        let self_real = executable.and_then(|path| path.canonicalize().ok());
+        target.file_name() == Some("clang".as_ref())
+            && farm::resolves_to_kache(&target, self_real.as_deref(), &|path| {
+                path.canonicalize().ok()
+            })
+    }
+
     pub(crate) fn wrapper_args_for(
         argv: &[String],
         env: &super::InvocationEnv,
@@ -2430,6 +2485,15 @@ pub(crate) mod shim {
         }
         let launcher_driver = kache_shims::compiler_launcher_driver(arg0);
         let name = launcher_driver.or_else(|| super::command_basename(arg0))?;
+        // An alias to the clang shim selects the clang toolchain even when a
+        // separate clang-cl is on PATH. Resolve clang and keep the alias mode.
+        #[cfg(unix)]
+        let clang_cl_alias = name == "clang-cl"
+            && launcher_driver.is_none()
+            && clang_cl_aliases_clang_shim(arg0, env, executable);
+        #[cfg(not(unix))]
+        let clang_cl_alias = false;
+        let compiler_name = if clang_cl_alias { "clang" } else { name };
         let paths = env.var_os("PATH").unwrap_or_default();
         let paths = std::env::split_paths(&paths)
             .filter_map(|path| env.resolve(&path))
@@ -2440,7 +2504,7 @@ pub(crate) mod shim {
                 Err(error) => return Some(Err(error)),
             }
         } else {
-            resolve_real_compiler_on(name, &paths, executable)
+            resolve_real_compiler_on(compiler_name, &paths, executable)
         };
         let Some(real) = real else {
             let message = match launcher_driver {
@@ -2455,8 +2519,8 @@ pub(crate) mod shim {
                         .to_owned()
                 }
                 None => format!(
-                    "kache was invoked through a compiler shim named `{name}`, but no real `{name}` \
-                     was found on PATH behind it. Every `{name}` on PATH resolves to kache itself, \
+                    "kache was invoked through a compiler shim named `{name}`, but no real `{compiler_name}` \
+                     was found on PATH behind it. Every `{compiler_name}` on PATH resolves to kache itself, \
                      so there is nothing to run. Check that the real toolchain is still on PATH \
                      after the shim directory."
                 ),
@@ -2471,6 +2535,14 @@ pub(crate) mod shim {
         };
         let mut rewritten = Vec::with_capacity(argv.len());
         rewritten.push(real.to_string());
+        if clang_cl_alias
+            && !argv[1..]
+                .iter()
+                .take_while(|arg| arg.as_str() != "--")
+                .any(|arg| arg.starts_with("--driver-mode="))
+        {
+            rewritten.push("--driver-mode=cl".to_string());
+        }
         rewritten.extend_from_slice(&argv[1..]);
         Some(Ok(rewritten))
     }
@@ -2480,6 +2552,34 @@ pub(crate) mod shim {
 mod shim_tests {
     use super::shim::*;
     use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    #[test]
+    fn only_mise_compiler_shims_hide_marked_farms_from_the_child_path() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        std::fs::create_dir(cwd.join("farm")).unwrap();
+        std::fs::write(cwd.join("farm/.kache-shims"), "").unwrap();
+        std::fs::write(cwd.join("mise"), "").unwrap();
+        std::fs::write(cwd.join("gcc"), "").unwrap();
+        for name in ["clang", "cargo"] {
+            std::os::unix::fs::symlink("mise", cwd.join(name)).unwrap();
+        }
+        for (program, expected) in [
+            ("clang", "extras::bin"),
+            ("cargo", "extras:farm::bin"),
+            ("gcc", "extras:farm::bin"),
+        ] {
+            let mut env = super::InvocationEnv::from_parts(
+                [("PATH", "extras:farm::bin")],
+                Some(cwd.into()),
+                None,
+                cwd.into(),
+            );
+            prepare_mise_path(cwd.join(program).to_str().unwrap(), &mut env);
+            assert_eq!(env.var("PATH").unwrap(), expected, "{program}");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2628,6 +2728,105 @@ mod shim_tests {
         assert_eq!(real_tool_override("CARGO.EXE"), Some("KACHE_REAL_CARGO"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn clang_cl_alias_to_clang_shim_keeps_cl_mode() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let farm = cwd.join("farm");
+        let tools = cwd.join("tools");
+        for dir in [&farm, &tools] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        kache_shims::farm::write_marker(&farm).unwrap();
+        let kache = cwd.join("kache");
+        kache_fs::testutil::write_executable(&kache, "#!/bin/sh\nexit 1\n");
+        let clang = tools.join("clang");
+        kache_fs::testutil::write_executable(&clang, "#!/bin/sh\nexit 0\n");
+        symlink(&kache, farm.join("clang")).unwrap();
+
+        let alias = cwd.join("clang-cl");
+        symlink("farm/clang", &alias).unwrap();
+        let env = super::InvocationEnv::from_parts(
+            [("PATH", ".:farm:tools")],
+            Some(cwd.clone()),
+            None,
+            cwd,
+        );
+        for name in [alias.to_str().unwrap(), "./clang-cl", "clang-cl"] {
+            let argv = [name.to_string(), "/c".to_string(), "unit.c".to_string()];
+            let got = wrapper_args_for(&argv, &env, Some(&kache))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                got,
+                [clang.to_str().unwrap(), "--driver-mode=cl", "/c", "unit.c"]
+            );
+        }
+
+        for (args, expected) in [
+            (
+                vec!["--driver-mode=gcc", "-c", "unit.c"],
+                vec!["--driver-mode=gcc", "-c", "unit.c"],
+            ),
+            (
+                vec!["/c", "--", "--driver-mode=gcc"],
+                vec!["--driver-mode=cl", "/c", "--", "--driver-mode=gcc"],
+            ),
+        ] {
+            let argv = std::iter::once("clang-cl")
+                .chain(args)
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let got = wrapper_args_for(&argv, &env, Some(&kache))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got[0], clang.to_str().unwrap());
+            assert_eq!(&got[1..], expected);
+        }
+
+        let clang_cl = tools.join("clang-cl");
+        kache_fs::testutil::write_executable(&clang_cl, "#!/bin/sh\nexit 0\n");
+        let argv = [
+            "clang-cl".to_string(),
+            "/c".to_string(),
+            "unit.c".to_string(),
+        ];
+        let got = wrapper_args_for(&argv, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got[0],
+            clang.to_str().unwrap(),
+            "follow the alias's toolchain"
+        );
+
+        let launcher = alias.with_file_name("kache-clang-cl");
+        symlink("farm/clang", &launcher).unwrap();
+        let launcher_args = [launcher.to_str().unwrap().to_string(), "/c".to_string()];
+        let got = wrapper_args_for(&launcher_args, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, [clang_cl.to_str().unwrap(), "/c"]);
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&clang, &alias).unwrap();
+        let got = wrapper_args_for(&argv, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(Path::new(&got[0]), alias);
+        assert_eq!(&got[1..], ["/c", "unit.c"]);
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&kache, &alias).unwrap();
+        let got = wrapper_args_for(&argv, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, [clang_cl.to_str().unwrap(), "/c", "unit.c"]);
+    }
+
     #[test]
     fn native_launchers_resolve_the_selected_driver_in_the_clients_path() {
         let root = tempfile::tempdir().unwrap();
@@ -2670,7 +2869,7 @@ mod shim_tests {
             assert_eq!(&rewritten[1..], &argv[1..]);
             assert_eq!(
                 super::is_passthrough_compiler_invocation_for(&rewritten, &env),
-                driver == "cl"
+                driver == "cl" && !cfg!(windows)
             );
             std::fs::remove_file(&real).unwrap();
             let error = wrapper_args_for(&argv, &env, None).unwrap().unwrap_err();

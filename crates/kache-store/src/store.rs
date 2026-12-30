@@ -13,11 +13,52 @@ use std::time::Duration;
 
 use crate::config::{Config, IndexMode};
 
+/// Declarations bundled with a remote entry. Conflicting observations leave
+/// this remote identity unusable without overwriting local declarations.
+pub struct ImportedPrediction<'a> {
+    pub identity: &'a str,
+    pub schema: u32,
+    pub crate_name: &'a str,
+    pub json: &'a str,
+}
+
+impl ImportedPrediction<'_> {
+    fn record(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        let cache = crate::file_hash::FileHashCache::Borrowed(tx);
+        let value = match cache.get_input_prediction(self.identity)? {
+            Some((schema, old)) if schema == self.schema => {
+                if old == self.json || old == "null" {
+                    return Ok(());
+                }
+                "null"
+            }
+            _ => self.json,
+        };
+        cache.put_input_prediction(self.identity, self.schema, Some(self.crate_name), value)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorePutResult {
     pub output_blobs: u32,
     pub duplicate_blobs: u32,
     pub new_blobs: u32,
+    /// Snapshotting the outputs into staging: reflink, hardlink or copy.
+    pub stage: Duration,
+    /// Hashing the staged snapshots.
+    pub hash: Duration,
+    /// Renaming new blobs into the store.
+    pub publish: Duration,
+    /// The index transaction that registers the entry, `meta.json` included,
+    /// and any index write the caller adds with [`Self::time_index`].
+    pub index: Duration,
+    /// Waiting for the index write lock (`BEGIN IMMEDIATE`). The other
+    /// parts leave this wait out.
+    pub lock_wait: Duration,
+    /// Flushing the entry to disk before the store returns. Zero under
+    /// deferred durability unless the caller adds its own flush.
+    pub durability: Duration,
 }
 
 /// An entry whose remote bytes and declared artifact hashes were verified in
@@ -34,6 +75,61 @@ impl StorePutResult {
     pub fn is_full_dup(self) -> bool {
         self.output_blobs > 0 && self.duplicate_blobs == self.output_blobs
     }
+
+    /// Run an index write for this entry, charging its time to `index` and
+    /// its `BEGIN IMMEDIATE` waits to `lock_wait`.
+    pub fn time_index<T>(&mut self, write: impl FnOnce() -> T) -> T {
+        let writing = PutPart::start();
+        let written = write();
+        writing.end(&mut self.index, &mut self.lock_wait);
+        written
+    }
+
+    /// Run a flush of this entry, charging its time to `durability` and its
+    /// index write lock waits to `lock_wait`.
+    pub fn time_durability<T>(&mut self, flush: impl FnOnce() -> T) -> T {
+        let flushing = PutPart::start();
+        let flushed = flush();
+        flushing.end(&mut self.durability, &mut self.lock_wait);
+        flushed
+    }
+}
+
+thread_local! {
+    /// This thread's total wait for the index write lock, so a put can
+    /// charge the waits inside each of its parts to `lock_wait`.
+    static WRITER_LOCK_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+fn writer_lock_wait() -> Duration {
+    WRITER_LOCK_WAIT.with(std::cell::Cell::get)
+}
+
+fn charge_writer_lock_wait(waited: Duration) {
+    WRITER_LOCK_WAIT.with(|total| total.set(total.get() + waited));
+}
+
+/// The start of one timed part of a put. The part's time leaves out the
+/// index write lock waits inside it; [`Self::end`] charges those to
+/// `lock_wait` instead.
+struct PutPart {
+    started: std::time::Instant,
+    lock_wait_before: Duration,
+}
+
+impl PutPart {
+    fn start() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            lock_wait_before: writer_lock_wait(),
+        }
+    }
+
+    fn end(self, part: &mut Duration, lock_wait: &mut Duration) {
+        let waited = writer_lock_wait().saturating_sub(self.lock_wait_before);
+        *part += self.started.elapsed().saturating_sub(waited);
+        *lock_wait += waited;
+    }
 }
 
 /// Mark a blob read-only so accidental writes can't corrupt the shared,
@@ -48,6 +144,14 @@ const DURABILITY_MAX_VERIFIED_HANDLES: usize = 64;
 #[cfg(test)]
 thread_local! {
     static DURABILITY_SYNC_OBSERVATIONS: std::cell::RefCell<Option<Vec<kache_fs::InodeId>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once after opening metadata, before the index lookup confirms
+    /// that the entry is still committed.
+    static HIT_STATE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -69,6 +173,18 @@ fn sync_durability_file(file: &fs::File) -> std::io::Result<()> {
         Ok(())
     })?;
     file.sync_all()
+}
+
+/// Open metadata before checking its index row, without waiting on a FIFO.
+fn open_lookup_metadata(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// Open a published file for verification and flushing through the same handle.
@@ -123,10 +239,63 @@ fn verify_durability_file(
     Ok(file)
 }
 
-/// A hardlinked ingest must not publish a writable shared inode.
+/// What durability promotion keeps of a blob of a large entry, whose handles
+/// it cannot all keep open. Take it once `file` is open, since opening a blob
+/// on Windows moves its change time, and before its bytes are read, so a later
+/// write moves it. `None` when `path` no longer names `file`, or the
+/// filesystem gives no identity to trust: that blob is verified under the
+/// writer lock. A write within the same timestamp tick is not seen.
+fn open_blob_fingerprint(
+    path: &Path,
+    file: &fs::File,
+) -> Option<crate::file_hash::FileFingerprint> {
+    let fingerprint = crate::file_hash::FileFingerprint::from_path(path).ok()?;
+    let strong = fingerprint.inode != 0 || fingerprint.refs_id.is_some();
+    let same = kache_fs::file_identity(path).ok()? == kache_fs::handle_identity(file).ok()?;
+    (strong && same).then_some(fingerprint)
+}
+
+#[cfg(unix)]
+fn shared_blob_mode(mode: u32) -> u32 {
+    if mode & 0o111 == 0 { 0o444 } else { 0o555 }
+}
+
+/// Avoid hardlinking a private output that would need broader access to serve
+/// readers of the store. Its own copy may use the store's permissions.
+fn store_hardlink_source(source: &Path) -> bool {
+    fs::symlink_metadata(source).is_ok_and(|meta| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & shared_blob_mode(mode) != shared_blob_mode(mode) {
+                return false;
+            }
+        }
+        meta.file_type().is_file()
+    })
+}
+
+/// Seal a blob so it can be read through the store. An existing hardlink
+/// from an older writer may also name a private output. Remove write access
+/// from such an inode without granting new read or execute access.
 fn set_blob_readonly_checked(blob: &Path) -> std::io::Result<()> {
     let meta = fs::metadata(blob)?;
     let mut perms = meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let current = perms.mode();
+        let mut sealed = shared_blob_mode(current);
+        if meta.nlink() > 1 {
+            sealed &= current;
+        }
+        if current & 0o7777 == sealed {
+            return Ok(());
+        }
+        perms.set_mode(sealed);
+    }
+    #[cfg(not(unix))]
     perms.set_readonly(true);
     fs::set_permissions(blob, perms)
 }
@@ -312,21 +481,17 @@ fn is_blob_hash_name(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-/// Best-effort unlink of a blob file (clears read-only first).
+/// Best-effort unlink of a blob file. Another name may share its inode (a
+/// restored or ingested build output), so the removal changes its mode only
+/// where the platform refuses to unlink a read-only file.
 fn unlink_blob(blob: &Path) {
-    if blob.exists() {
-        if let Ok(meta) = fs::metadata(blob) {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(blob, perms);
-        }
-        if fs::remove_file(blob).is_err() && blob.exists() {
-            // Removal can fail transiently on Windows (sharing violation /
-            // delete-pending). The surviving blob may share an inode with a
-            // live build output (insert/restore hardlinks), so re-arm the
-            // read-only guard rather than leaving a writable blob behind.
-            set_blob_readonly(blob);
-        }
+    if crate::atomic::remove_file_robust(blob).is_err() {
+        // Removal can fail transiently on Windows (sharing violation /
+        // delete-pending). The surviving blob may share an inode with a
+        // live build output (insert/restore hardlinks), so re-arm the
+        // read-only guard rather than leaving a writable blob behind. A
+        // missing blob makes this a no-op.
+        set_blob_readonly(blob);
     }
 }
 
@@ -433,6 +598,12 @@ fn materialize_blob_with_durability(
     durable: bool,
 ) -> Result<bool> {
     if blob.is_file() {
+        // Content addressing hands every put of these bytes the blob already
+        // here, possibly sealed at a narrower mode by an older writer. The put
+        // about to reference it seals it, so a reused blob holds the same
+        // invariant as a published one. The put's locked phase runs this for
+        // every output, under the writer lock.
+        set_blob_readonly(blob);
         return Ok(false);
     }
     fs::create_dir_all(blob.parent().unwrap()).context("creating blob shard directory")?;
@@ -463,10 +634,7 @@ fn materialize_blob_with_durability(
                 && crate::link::try_reflink(source, tmp).is_ok();
             if reflink_ok {
                 ingest.set(StoreIngest::Reflink);
-            } else if allow_store_hardlink(
-                allow_hardlink,
-                fs::symlink_metadata(source).is_ok_and(|m| m.file_type().is_file()),
-            ) {
+            } else if allow_store_hardlink(allow_hardlink, store_hardlink_source(source)) {
                 match try_store_hard_link(source, tmp) {
                     Ok(()) => {
                         ingest.set(StoreIngest::Hardlink);
@@ -615,11 +783,17 @@ impl KeyLockSweepStats {
     }
 }
 
-/// The cache key a name in `store/` locks, or `None` for anything that is
-/// not `<valid key>.lock`: `gc.lock`, `durability.lock`, entry directories.
+/// Recover an index key from its on-disk directory name. Only checkout-bound
+/// entries have a leading dot in the store.
+fn key_of_entry_dir(name: &str) -> Option<&str> {
+    if let Some(key) = name.strip_prefix('.') {
+        return kache_format::is_checkout_key(key).then_some(key);
+    }
+    kache_format::is_valid_cache_key(name).then_some(name)
+}
+
 fn key_of_lock_name(name: &str) -> Option<&str> {
-    name.strip_suffix(".lock")
-        .filter(|key| kache_format::is_valid_cache_key(key))
+    key_of_entry_dir(name.strip_suffix(".lock")?)
 }
 
 /// Old enough to unlink? A modification time ahead of `now` reads as young.
@@ -867,11 +1041,192 @@ fn restore_source_writable_if_unshared(source: &Path, blob: &Path) {
         return;
     }
     if let Ok(meta) = fs::metadata(source) {
-        let mut perms = meta.permissions();
+        let perms = meta.permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(source, perms);
+            let _ = fs::set_permissions(source, crate::link::owner_writable(perms));
         }
+    }
+}
+
+/// Where a put reads the bytes it hashes for each output. The internal put
+/// matches on it in one place; the public puts only pass it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutSource {
+    /// A private file kache wrote itself and nobody else writes: a staged
+    /// compiler-output copy, a packed archive, a rewritten dep-info file. The
+    /// put hashes the file directly while the page cache still has it.
+    ///
+    /// Never pass a path that a compiler or a user can write to, such as a
+    /// build output. Nothing stops a writer here, and a write between the
+    /// snapshot and the hash that keeps the length would store bytes under
+    /// another file's hash.
+    Owned,
+    /// A file kache does not own that the build waits on while the put runs:
+    /// a rustc or build-script output. On Windows the put holds it open so
+    /// that no one else can write it, and hashes it directly. Where it cannot
+    /// be held, the put hashes its snapshot.
+    HeldWhileWaiting,
+    /// A file that may change while the put runs. The put hashes its
+    /// snapshot. No compile put passes it; the test-support `put` does.
+    Snapshot,
+}
+
+/// An open source file that a put hashes directly instead of its staged
+/// snapshot. An ReFS block clone flushes the source and shares none of its
+/// page cache, so hashing the clone reads every byte back from disk, while the
+/// source still has what was just written.
+///
+/// The snapshot must hold exactly these bytes: nobody else writes an owned
+/// file, and a held one refuses writers. [`Self::hash`] also requires the
+/// snapshot's length.
+struct SourceHandle(fs::File);
+
+impl SourceHandle {
+    /// Open a file kache owns.
+    fn owned(source: &Path) -> Option<Self> {
+        fs::File::open(source).ok().map(Self)
+    }
+
+    /// Open a file kache does not own so that no one else can write to it
+    /// while it is open: on Windows, a share mode without `FILE_SHARE_WRITE`
+    /// or `FILE_SHARE_DELETE`. Writes are refused through every link to the
+    /// file; rename and delete are refused only for this name, which therefore
+    /// names these bytes while it is held, so a reflink or copy of that path
+    /// taken meanwhile holds them too.
+    ///
+    /// The hold is safe only in a put that runs synchronously in the process
+    /// the build waits on, so that no compile touches the output until the
+    /// hold has ended. Beside the build it could refuse a later compile's
+    /// in-place write of the same output.
+    ///
+    /// The open fails while anyone has the file open for writing or mapped
+    /// writable. Unix has no open that refuses writers (`flock` is advisory),
+    /// so there it always fails.
+    #[cfg(windows)]
+    fn held(source: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(source)
+            .ok()
+            .map(Self)
+    }
+
+    #[cfg(not(windows))]
+    fn held(_source: &Path) -> Option<Self> {
+        None
+    }
+
+    /// The blake3 hex digest of the open file's bytes, which must number
+    /// `snapshot_len`: the length of the snapshot taken while it was open.
+    fn hash(mut self, snapshot_len: u64) -> Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update_reader(&mut self.0)
+            .context("reading the put's source")?;
+        anyhow::ensure!(
+            hasher.count() == snapshot_len,
+            "source has {} bytes but its snapshot has {snapshot_len}",
+            hasher.count()
+        );
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+}
+
+/// One output staged and hashed by a put.
+struct StagedOutput<'a> {
+    staged: PathBuf,
+    ingest: StoreIngest,
+    size: u64,
+    hash: String,
+    sealed: SealedOutput<'a>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: runs with `(source, staged)` after a put stages an output
+    /// and before it hashes it.
+    #[allow(clippy::type_complexity)]
+    static AFTER_STAGE: std::cell::RefCell<Option<Box<dyn FnMut(&Path, &Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Set [`AFTER_STAGE`] for the guard's lifetime.
+#[cfg(test)]
+struct AfterStage;
+
+#[cfg(test)]
+impl AfterStage {
+    fn run(hook: impl FnMut(&Path, &Path) + 'static) -> Self {
+        AFTER_STAGE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for AfterStage {
+    fn drop(&mut self) {
+        AFTER_STAGE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn after_stage(source: &Path, staged: &Path) {
+    #[cfg(test)]
+    AFTER_STAGE.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(source, staged);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = (source, staged);
+}
+
+/// A build output whose own inode a hardlinked staging snapshot sealed.
+///
+/// The output stays sealed only while a store name still is that inode, as
+/// after a warm restore. Every other outcome of its put (the blob already
+/// existed, a lost race, a refused output) gives it back its owner write bit
+/// when the put is done with it, on every exit path.
+struct SealedOutput<'a> {
+    source: &'a Path,
+    /// The store name that may share the output's inode: the staging
+    /// snapshot until its hash is known, then the blob it publishes to.
+    holder: Option<PathBuf>,
+}
+
+impl<'a> SealedOutput<'a> {
+    /// Only a hardlinked ingest seals the output; any other leaves it alone.
+    fn new(source: &'a Path, staged: &Path, ingest: StoreIngest) -> Self {
+        let holder = matches!(ingest, StoreIngest::Hardlink).then(|| staged.to_path_buf());
+        Self { source, holder }
+    }
+
+    fn held_by(&mut self, blob: PathBuf) {
+        if let Some(holder) = self.holder.as_mut() {
+            *holder = blob;
+        }
+    }
+}
+
+impl Drop for SealedOutput<'_> {
+    fn drop(&mut self) {
+        if let Some(holder) = &self.holder {
+            restore_source_writable_if_unshared(self.source, holder);
+        }
+    }
+}
+
+/// Locate a local entry without opening the store index.
+pub fn entry_path_in_store_dir(store_dir: &Path, cache_key: &str) -> PathBuf {
+    // Older sync clients look for store/<key> directly. Keep checkout-only
+    // entries outside that layout even when binaries share the index.
+    if kache_format::is_checkout_key(cache_key) {
+        store_dir.join(format!(".{cache_key}"))
+    } else {
+        store_dir.join(cache_key)
     }
 }
 
@@ -1114,6 +1469,124 @@ fn record_eviction_failure(stats: &mut GcStats, error: &anyhow::Error) {
     }
 }
 
+/// Where an entry removal moves the names it takes out of the store while it
+/// holds the index's write lock, so the files are removed once the lock is
+/// free again. Under the lock a rename takes the name out of the store, as an
+/// unlink did, so no publisher can adopt a file being removed; the unlink
+/// that frees a blob's extents (a filesystem journal commit, longer with
+/// online discard) runs outside it. A name that cannot be moved is removed
+/// under the lock as before.
+pub(crate) struct EvictedTrash {
+    dir: PathBuf,
+    made: bool,
+    taken: Vec<PathBuf>,
+}
+
+/// The trash's folder in `store/`: a name no cache key can have, which the
+/// entry-directory walks skip.
+pub(crate) const EVICTED_TRASH_DIR: &str = "evicted.trash";
+
+impl EvictedTrash {
+    pub(crate) fn new(store_dir: &Path) -> Self {
+        Self {
+            dir: store_dir.join(EVICTED_TRASH_DIR),
+            made: false,
+            taken: Vec::new(),
+        }
+    }
+
+    /// Take `path` out of the store's names. True when it is gone from
+    /// there (moved, or already absent); false when the caller must remove
+    /// it in place.
+    pub(crate) fn take(&mut self, path: &Path) -> bool {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        if !self.made {
+            if fs::create_dir_all(&self.dir).is_err() {
+                return false;
+            }
+            self.made = true;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let to = self.dir.join(format!(
+            "{name}.{}.{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::rename(path, &to).is_err() {
+            return false;
+        }
+        self.taken.push(to);
+        true
+    }
+
+    /// Remove what this removal took. A file left behind (Windows may refuse
+    /// a delete-pending one) goes at the next sweep's [`Self::empty_leftovers`].
+    pub(crate) fn empty(&mut self) {
+        for path in self.taken.drain(..) {
+            remove_trash_item(&path);
+        }
+    }
+
+    /// Remove everything in the trash folder. Returns how many items went.
+    pub(crate) fn empty_leftovers(&self) -> usize {
+        let Ok(items) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        items
+            .flatten()
+            .filter(|item| remove_trash_item(&item.path()))
+            .count()
+    }
+}
+
+/// Remove one trash item. True when it is gone, including when something
+/// else removed it first.
+fn remove_trash_item(path: &Path) -> bool {
+    let result = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            #[cfg(windows)]
+            if let Ok(files) = fs::read_dir(path) {
+                for file in files.flatten() {
+                    if let Ok(meta) = fs::metadata(file.path()) {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(file.path(), perms);
+                    }
+                }
+            }
+            fs::remove_dir_all(path)
+        }
+        Ok(_meta) => {
+            #[cfg(windows)]
+            {
+                let mut perms = _meta.permissions();
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+            fs::remove_file(path)
+        }
+        Err(e) => Err(e),
+    };
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                "gc: could not remove {} from the trash, left for the next sweep: {e}",
+                path.display()
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
 /// Registered blob bytes and blob rows an entry removal released — blobs
 /// whose last reference went away, not the entry's logical size
 /// (kunobi-ninja/kache#608). Denominated in `blobs` TABLE bytes, the same
@@ -1125,6 +1598,10 @@ pub struct RemovalReclaim {
     pub freed_bytes: u64,
     pub blobs_unlinked: usize,
     pub disk_bytes_reclaimed: u64,
+    /// How long the removal held the index's write lock: from the moment its
+    /// transaction had the lock to its commit. Not the wait for the lock,
+    /// nor the files it removed once it had let go.
+    pub write_lock_held: Duration,
 }
 
 /// What a removal read at `meta.json` before taking the write lock. Under the
@@ -1175,6 +1652,24 @@ pub struct TrackedTargetRoot {
 struct ShadowSelection {
     policy: &'static str,
     victims: std::collections::HashSet<String>,
+}
+
+/// What a size sweep's probe found live files outside the store holding, as
+/// bytes of last-reference blobs per entry.
+#[derive(Debug, Default)]
+struct HeldByLiveFiles {
+    /// Every last reference the entry holds is retained outside: removing it
+    /// frees nothing, and the removal is refused.
+    refused: std::collections::HashMap<String, u64>,
+    /// The entry also holds the last reference to a blob nothing else keeps,
+    /// so removing it frees those bytes and goes ahead.
+    partly: std::collections::HashMap<String, u64>,
+}
+
+impl HeldByLiveFiles {
+    fn total(&self) -> u64 {
+        self.refused.values().chain(self.partly.values()).sum()
+    }
 }
 
 /// The shadow's victims the live sweep left in the store, minus those any
@@ -1338,6 +1833,11 @@ pub const EVICTION_WRITE_SLICE: Duration = Duration::from_millis(50);
 /// writer polls at least once while the lock is free.
 pub const EVICTION_WRITE_PAUSE: Duration = Duration::from_millis(150);
 
+/// How far past its cap a spool of upload intents may be found. Publishers
+/// count the spool and add to it without a lock between them, so those at work
+/// together can pass the cap by one each, and each has a temporary file there.
+const UPLOAD_SPOOL_OVERSHOOT: usize = 1024;
+
 /// Paces an eviction sweep's writes so build processes waiting on the index
 /// write lock get it between slices.
 #[derive(Debug)]
@@ -1367,6 +1867,22 @@ impl EvictionWritePacer {
         Some(self.pause)
     }
 
+    /// [`Self::after_write`] for a removal that took `took` in all.
+    ///
+    /// Every removal that returns Ok held the index write lock, also when it
+    /// kept the entry (pinned, or still linked into a target directory), so
+    /// each one counts toward the write slice. Only the time it held it: a
+    /// removal also waits for the lock, and removes its files once it has
+    /// let go of it, most of its time on a busy disk. Counted in full, a
+    /// sweep paused after nearly every removal. A removal that kept its
+    /// entry does not say how long it held the lock, and counts in full.
+    fn after_removal(&mut self, removal: &GuardedRemoval, took: Duration) -> Option<Duration> {
+        self.after_write(match removal {
+            GuardedRemoval::Reclaimed(reclaim) => reclaim.write_lock_held,
+            GuardedRemoval::Skipped | GuardedRemoval::Unreclaimable => took,
+        })
+    }
+
     /// Another writer holds the lock: stand off for a full pause.
     fn after_contention(&mut self) -> Duration {
         self.held = Duration::ZERO;
@@ -1380,6 +1896,14 @@ impl EvictionWritePacer {
 /// on a separate connection, so metadata reads do not hold its Store mutex.
 const COMPILE_TIME_BACKFILL_BATCH: i64 = 10_000;
 
+/// Deletes the blobs of one entry whose refcount dropped to zero. A batch
+/// import runs it once per entry while it holds the index write lock, so it
+/// must find the entry's blobs through indexes, never by scanning `blobs`.
+const DELETE_ENTRY_UNREFERENCED_BLOBS: &str = "DELETE FROM blobs
+     WHERE refcount <= 0 AND hash IN (
+         SELECT hash FROM entry_blobs WHERE cache_key = ?1
+     )";
+
 /// How long a post-eviction demand record is kept (kunobi-ninja/kache#594).
 ///
 /// A tombstone earns its keep by answering "was this key wanted again soon
@@ -1389,6 +1913,17 @@ const COMPILE_TIME_BACKFILL_BATCH: i64 = 10_000;
 /// evicting tens of thousands of entries a fortnight stays in the low
 /// megabytes.
 pub const TOMBSTONE_RETENTION_DAYS: u64 = 14;
+
+/// How long one transaction of an index prune deletes rows before it
+/// commits: it holds the index's write lock this long, plus one row and the
+/// commit.
+pub(crate) const PRUNE_LOCK_HOLD: Duration = Duration::from_millis(100);
+
+/// How long an index prune leaves the write lock free before each of
+/// its transactions: a little longer than the longest sleep (100 ms) of
+/// SQLite's default busy handler between tries, the poll interval of a
+/// writer that has already waited a while.
+pub(crate) const PRUNE_LOCK_GAP: Duration = Duration::from_millis(110);
 
 /// Default maximum wait for another process to publish a key it is building.
 pub const BUILD_LOCK_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1412,6 +1947,10 @@ pub fn lock_poll_interval(attempt: u32) -> Duration {
 /// locked, and starts over when it does not.
 pub struct StoreLock {
     file: fs::File,
+    path: PathBuf,
+    /// The note this holder left beside the lock ([`StoreLock::mark_note`]),
+    /// removed before the lock is released.
+    note: Option<PathBuf>,
 }
 
 /// Lock guard for a cache key. Dropping it releases the OS lock.
@@ -1419,6 +1958,12 @@ pub type KeyLock = StoreLock;
 
 /// Lock guard for store-wide GC. Dropping it releases the OS lock.
 pub type GcLock = StoreLock;
+
+/// The note beside a lock file ([`StoreLock::mark_note`]): a file of its own
+/// because Windows refuses other processes a read of a locked file's bytes.
+fn note_path(lock_path: &Path) -> PathBuf {
+    lock_path.with_extension("note")
+}
 
 /// How often one acquisition reopens a lock file that was unlinked under it.
 /// Each retry needs the sweep to unlink the same path again, and a file this
@@ -1469,13 +2014,20 @@ impl StoreLock {
             .open(path)?)
     }
 
-    fn finish(mut file: fs::File) -> Result<Self> {
-        // Diagnostic only: lock ownership is determined exclusively by the OS.
-        use std::io::{Seek, SeekFrom, Write};
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        write!(file, "{}", std::process::id())?;
-        Ok(Self { file })
+    fn finish(mut file: fs::File, path: &Path, mark: bool) -> Result<Self> {
+        // The pid is diagnostic (ownership is the OS lock's), but the write
+        // also refreshes the mtime the key-lock and flight sweeps age by.
+        if mark {
+            use std::io::{Seek, SeekFrom, Write};
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            write!(file, "{}", std::process::id())?;
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            note: None,
+        })
     }
 
     /// Open, lock, then confirm the locked file is the one at `path`.
@@ -1483,10 +2035,12 @@ impl StoreLock {
     /// `lock` returns false when the file is held elsewhere. `after_open`
     /// runs between the open and the lock, where an unlink by the sweep does
     /// its damage; production passes a no-op and tests stage the race there.
+    /// With `mark`, the holder's pid is written into the file.
     fn acquire_current(
         path: &Path,
         mut lock: impl FnMut(&fs::File) -> Result<bool>,
         mut after_open: impl FnMut(),
+        mark: bool,
     ) -> Result<Option<Self>> {
         for _ in 0..LOCK_OPEN_ATTEMPTS {
             let file = Self::open(path)?;
@@ -1498,7 +2052,7 @@ impl StoreLock {
                 kache_fs::handle_identity(&file),
                 kache_fs::file_identity(path),
             ) {
-                return Ok(Some(Self::finish(file)?));
+                return Ok(Some(Self::finish(file, path, mark)?));
             }
             // Closing the handle releases the lock on the unlinked file.
         }
@@ -1526,12 +2080,58 @@ impl StoreLock {
                 Ok(true)
             },
             || {},
+            true,
         )?;
         lock.ok_or_else(|| anyhow::anyhow!("blocking lock on {} reported busy", path.display()))
     }
 
     pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
-        Self::acquire_current(path, Self::try_lock_file, || {})
+        Self::acquire_current(path, Self::try_lock_file, || {}, true)
+    }
+
+    /// [`StoreLock::try_acquire`] without writing the holder's pid, which
+    /// costs a filesystem transaction on every acquire. Use it for the
+    /// scheduler's permit and recovery slots, taken on every compile. Not for
+    /// a lock file a sweep ages by mtime: the pid write is what refreshes it.
+    pub fn try_acquire_unmarked(path: &Path) -> Result<Option<Self>> {
+        Self::acquire_current(path, Self::try_lock_file, || {}, false)
+    }
+
+    /// Leave `note` beside the lock for peers that find it held
+    /// ([`StoreLock::held_note`]), in place of any note a holder killed
+    /// earlier left there; `None` removes such a note. The note goes when the
+    /// lock is released. Best effort: a note that cannot be written reads as
+    /// none.
+    ///
+    /// Only the scheduler's discovery flights write notes; key and GC locks
+    /// never do. Lock-file sweeps remove lock files only, so a killed
+    /// holder's note stays until the next holder of the same lock replaces
+    /// or removes it, and the temp file of one killed between its write and
+    /// rename stays: small files, left only by holders that died holding.
+    pub fn mark_note(&mut self, note: Option<&str>) {
+        let path = note_path(&self.path);
+        let Some(note) = note else {
+            let _ = fs::remove_file(&path);
+            return;
+        };
+        let tmp = path.with_extension(format!("note.{}", std::process::id()));
+        if fs::write(&tmp, note).is_ok() && fs::rename(&tmp, &path).is_ok() {
+            self.note = Some(path);
+        } else {
+            // A killed holder's note must not stand in for this holder's.
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    /// The note the holder of the lock at `path` left
+    /// ([`StoreLock::mark_note`]), if any. Read while the lock is held, it is
+    /// the current holder's, none yet, or one a holder killed earlier left
+    /// until the current holder replaces it.
+    pub fn held_note(path: &Path) -> Option<String> {
+        fs::read_to_string(note_path(path))
+            .ok()
+            .filter(|note| !note.is_empty())
     }
 
     fn wait_until_available(
@@ -1560,6 +2160,9 @@ impl StoreLock {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
+        if let Some(note) = self.note.take() {
+            let _ = fs::remove_file(note);
+        }
         let _ = self.file.unlock();
     }
 }
@@ -1616,13 +2219,6 @@ const VERIFY_SAMPLE_RATE: u64 = 16;
 /// accrues over time (temporal sampling) rather than always (not) checking the
 /// same entries.
 static VERIFY_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Legacy process selector for `KACHE_VERIFY_RESTORES`. Store handles capture
-/// their verification policy at open. The old boolean `1`/`true` maps to
-/// `Always`, unset/`0`/`false`/`off` to `Off`.
-pub fn verify_restores_mode() -> VerifyRestores {
-    parse_verify_restores(std::env::var("KACHE_VERIFY_RESTORES").ok().as_deref())
-}
 
 /// Pure mapping from the env value to a mode (split out so it can be unit-tested
 /// without touching process env).
@@ -1752,8 +2348,45 @@ fn is_retryable_sqlite_open_error(err: &SqlError) -> bool {
     }
 }
 
+/// Keep `index.db-wal` and `index.db-shm` when this connection is the last
+/// one to close. SQLite otherwise checkpoints and deletes them, and a reader
+/// on a read-only mount cannot open a WAL index without them (see
+/// [`ArtifactStore::open_read_only`]): every lookup of such a reader would
+/// miss until some writer opened the store again. Every writer sets it, so
+/// whichever closes last keeps them.
+fn persist_wal_side_files(db: &Connection) -> rusqlite::Result<()> {
+    let mut persist: std::ffi::c_int = 1;
+    // SAFETY: the handle belongs to this open connection, the schema name is
+    // NUL-terminated, and SQLITE_FCNTL_PERSIST_WAL reads and writes one int.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            db.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut persist).cast(),
+        )
+    };
+    if rc == rusqlite::ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            Some("keeping the index WAL files on close".into()),
+        ))
+    }
+}
+
+/// The size SQLite truncates `index.db-wal` back to when a writer restarts
+/// it. A busy store's WAL cycles near the 1000-page autocheckpoint (about
+/// 4 MiB), so this never truncates in steady state. It bounds a WAL that grew
+/// while readers held snapshots, which a kept WAL ([`persist_wal_side_files`])
+/// would otherwise hold at its largest size.
+const INDEX_WAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
+
 fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
+    persist_wal_side_files(db)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "journal_size_limit", INDEX_WAL_SIZE_LIMIT_BYTES)?;
     db.pragma_update(None, "synchronous", mode.resolve().pragma_value())?;
     // Let concurrent writers retry for up to 5 s instead of failing immediately
     // with SQLITE_BUSY -- critical when 300+ wrapper processes hit the DB in parallel.
@@ -1767,10 +2400,18 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // added or changed below. It cannot vouch for the memo rule columns
     // ([`crate::file_hash::has_rule_columns`]), so those are checked too.
     // Both checks only read.
+    //
+    // A higher generation is a newer release's stamp. That release ran its
+    // own DDL, which holds every statement below, so this release skips them
+    // as on a current index and never stamps its own generation over the
+    // newer one: a build-script launcher keeps running the kache that
+    // installed it until the script is rebuilt, so two releases open one
+    // store for a while, and a downward stamp makes the newer one run its
+    // DDL again.
     let generation: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if generation == INDEX_SCHEMA_GENERATION
+    if generation >= INDEX_SCHEMA_GENERATION
         && crate::file_hash::has_rule_columns(db)?
-        && crate::cc_memo::has_shadowing_column(db)?
+        && crate::cc_memo::has_derived_columns(db)?
         && crate::cc_memo::has_header_macros_table(db)?
     {
         return Ok(());
@@ -1852,6 +2493,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // hash, recorded after the put by the rustc wrapper; a row without one
     // stands for every unit of its crate name.
     let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN unit_id TEXT NOT NULL DEFAULT ''");
+    // `<name>@<version>` of the registry package a Rust entry was compiled
+    // from, recorded with `unit_id`; NULL for anything else. A missing
+    // lockfile reference informs the size-pressure ranking.
+    let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN registry_package TEXT");
     // When the remote delivered this entry, in unix seconds; NULL for an
     // entry this machine built. Automatic eviction keeps recent imports
     // (kunobi-ninja/kache#1008, see [`IMPORT_PIN`]).
@@ -1860,6 +2505,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_entries_crate_name ON entries(crate_name);
          CREATE INDEX IF NOT EXISTS idx_entries_crate_unit ON entries(crate_name, unit_id);",
     )?;
+    // [`PHYSICAL_SIZE`] runs before every size-pressure decision, which the
+    // daemon makes after each upload. Summing a narrow index of sizes reads a
+    // fraction of the pages the blob rows, with their hex hashes, take.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_blobs_size ON blobs(size);")?;
 
     // Post-eviction demand tracking (kunobi-ninja/kache#594).
     //
@@ -1904,6 +2553,11 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
             compile_time_ms INTEGER NOT NULL DEFAULT 0
         );",
     )?;
+    // The live policy that kept the entry. Empty on rows from releases that
+    // did not record it.
+    let _ = db.execute_batch(
+        "ALTER TABLE shadow_victims ADD COLUMN live_policy TEXT NOT NULL DEFAULT ''",
+    );
 
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS incremental_dirs (
@@ -1936,9 +2590,18 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         .execute_batch("ALTER TABLE target_roots ADD COLUMN discovered INTEGER NOT NULL DEFAULT 0");
 
     crate::file_hash::ensure_file_hash_cache_schema(db)?;
-    db.pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION)?;
+    stamp_index_schema_generation(db)
+}
 
-    Ok(())
+fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
+    // A newer writer may have upgraded the index while our DDL ran. Read
+    // the current generation with the write lock held through the stamp.
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let generation: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if generation < INDEX_SCHEMA_GENERATION {
+        tx.pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION)?;
+    }
+    tx.commit()
 }
 
 /// The `user_version` an index carries once every statement of
@@ -1972,7 +2635,23 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
 /// 15: `cc_preprocess_memos.shadowing`. An older release stamps 14 back, so
 ///    the open also checks for the column.
 /// 16: `cc_header_macros`, checked for the same reason.
-const INDEX_SCHEMA_GENERATION: i64 = 16;
+/// 17: `entries.registry_package`, for lockfile-aware eviction order.
+/// 18: `idx_blobs_size`, so the size check stops scanning every blob row.
+/// 19: `cc_preprocess_memos.lookups`, checked as `shadowing` is.
+///
+/// A release that finds a higher number leaves it (and skips the DDL): the
+/// stamp only ever goes up. Releases before this rule stamp their own number
+/// back, so a newer one runs its DDL once more after such an open.
+const INDEX_SCHEMA_GENERATION: i64 = 19;
+
+/// Registered blob bytes, summed over `idx_blobs_size`.
+const PHYSICAL_SIZE: &str = "SELECT COALESCE(SUM(size), 0) FROM blobs";
+
+/// Blobs of at least `?1` bytes, read by a scan of the table. About two
+/// fifths of a store's blobs reach the 64 KiB floor target dedup asks for,
+/// so `idx_blobs_size` would add a lookup per row for each hash: five times
+/// slower on a store of 140,725 blobs.
+const BLOBS_AT_LEAST: &str = "SELECT hash, size FROM blobs NOT INDEXED WHERE size >= ?1";
 
 /// Raise the refcount of every blob `cache_key` maps to at least the
 /// references all mappings hold on it. Run before giving this key's
@@ -2026,13 +2705,7 @@ fn release_entry_blob_refs(conn: &rusqlite::Connection, cache_key: &str) -> rusq
          )",
         params![cache_key],
     )?;
-    conn.execute(
-        "DELETE FROM blobs
-         WHERE refcount <= 0 AND hash IN (
-             SELECT hash FROM entry_blobs WHERE cache_key = ?1
-         )",
-        params![cache_key],
-    )?;
+    conn.execute(DELETE_ENTRY_UNREFERENCED_BLOBS, params![cache_key])?;
     conn.execute(
         "DELETE FROM entry_blobs WHERE cache_key = ?1",
         params![cache_key],
@@ -2197,6 +2870,115 @@ fn try_open_index_db(db_path: &Path, mode: IndexMode) -> std::result::Result<Con
     }
 
     Err(last_error.expect("try_open_index_db must record an error before returning"))
+}
+
+/// Ask the operating system why the index cannot be opened. SQLite reports
+/// `SQLITE_CANTOPEN` for "Permission denied", "Too many open files" and
+/// others alike, and its error carries no errno (#1698).
+///
+/// Checks the index and its `-wal` and `-shm` sidecars, in that order, and
+/// describes the first one that is unusable. A missing file is fine: SQLite
+/// can create it. This runs after the failed open, so a condition that has
+/// cleared by then reports nothing.
+///
+/// It never opens any of the three files. On Unix, closing any descriptor for
+/// a file drops every `fcntl` lock the process holds on that file. The daemon
+/// keeps the index open while it opens more connections to it, so an open and
+/// close here would release the locks of those connections and let another
+/// process write in the middle of their transactions. `stat` and `access`
+/// answer the same questions without a descriptor. When the files look fine,
+/// [`index_dir_open_os_error`] checks whether the process can open anything.
+#[cfg(unix)]
+fn index_open_os_error(db_path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = db_path.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Some(format!("opening {} read/write: {error}", path.display())),
+        };
+        if !metadata.is_file() {
+            return Some(format!(
+                "opening {} read/write: not a regular file",
+                path.display()
+            ));
+        }
+        // `metadata` has already refused a path with a NUL byte, and such a
+        // file cannot exist.
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // One call per mode. The first refusal ends the search, so the errno
+        // read below belongs to it.
+        let refused = [libc::R_OK, libc::W_OK]
+            .into_iter()
+            // SAFETY: `c_path` is a NUL-terminated string that outlives the call.
+            .any(|mode| unsafe { libc::access(c_path.as_ptr(), mode) } != 0);
+        if refused {
+            let error = std::io::Error::last_os_error();
+            return Some(format!("opening {} read/write: {error}", path.display()));
+        }
+    }
+    index_dir_open_os_error(db_path.parent().filter(|dir| !dir.as_os_str().is_empty())?)
+}
+
+/// Whether the process can open the directory that holds the index. This is
+/// how the Unix probe notices "Too many open files" without opening the index:
+/// SQLite takes no lock on the directory, so closing it again is harmless.
+/// SQLite does not need to read the directory: it opens it only to sync it,
+/// and ignores a failure there. So a directory that can be searched and not
+/// read is named here even when it is not the cause.
+#[cfg(unix)]
+fn index_dir_open_os_error(dir: &Path) -> Option<String> {
+    match fs::File::open(dir) {
+        Ok(_) => None,
+        Err(error) => Some(format!("opening {}: {error}", dir.display())),
+    }
+}
+
+/// Ask the operating system why the index cannot be opened. SQLite reports
+/// `SQLITE_CANTOPEN` for many different causes and its error carries no
+/// errno (#1698).
+///
+/// Opens the index and its `-wal` and `-shm` sidecars read/write, in that
+/// order, and describes the first failure. Never creates, truncates or writes
+/// a file. A missing file is fine: SQLite can create it. This runs after the
+/// failed open, so a condition that has cleared by then reports nothing.
+///
+/// Opening is safe here, unlike on Unix: a Windows lock belongs to the handle
+/// that took it, and closing another handle to the same file leaves it alone.
+/// Tests build it on every platform, so the Linux mutation run covers it.
+#[cfg(any(test, not(unix)))]
+fn index_open_os_error_by_opening(db_path: &Path) -> Option<String> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = db_path.as_os_str().to_os_string();
+        path.push(suffix);
+        let path = PathBuf::from(path);
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Some(format!("opening {} read/write: {error}", path.display())),
+        }
+    }
+    None
+}
+
+/// Context for a failed index open: the path, plus what this platform's
+/// probe finds, if anything.
+fn index_open_failure_context(db_path: &Path) -> String {
+    let context = format!("opening index database {}", db_path.display());
+    #[cfg(unix)]
+    let found = index_open_os_error(db_path);
+    #[cfg(not(unix))]
+    let found = index_open_os_error_by_opening(db_path);
+    match found {
+        Some(os_error) => format!("{context} (a direct check reports: {os_error})"),
+        None => context,
+    }
 }
 
 /// Whether a SQLite error means the database file itself is unusable
@@ -2373,7 +3155,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
         let db_path = config.index_db_path();
         let (db, recovered) = open_index_db_reporting_recovery(&db_path, config.index_mode)
-            .with_context(|| format!("opening index database {}", db_path.display()))?;
+            .with_context(|| index_open_failure_context(&db_path))?;
 
         let store = Self {
             policy: std::marker::PhantomData,
@@ -2418,9 +3200,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// WAL side files on a writable mount even with a read-only connection.
     ///
     /// A WAL-mode index needs existing `index.db-wal` and `index.db-shm` files.
-    /// Missing files are refused before opening, but this check cannot prevent
-    /// their owner from removing them concurrently. Do not use SQLite's
-    /// immutable mode here: it would hide later commits in the live WAL.
+    /// Writers keep them when they close (`persist_wal_side_files`), so they
+    /// exist whether or not a writer runs. Missing files are refused before
+    /// opening, but this check cannot prevent their removal concurrently. Do
+    /// not use SQLite's immutable mode here: it would hide later commits in
+    /// the live WAL.
     ///
     /// [`Self::get`] stamps no hit and evicts or migrates nothing. A damaged
     /// or legacy entry is a miss. Mutators return an error, or do nothing for
@@ -2436,34 +3220,60 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         config: impl Into<Config>,
         options: StoreOptions,
     ) -> Result<Self> {
-        let config = config.into();
+        Self::open_read_only_index(config.into(), options, false)
+    }
+
+    /// Open an additional reader alongside this process's live WAL store.
+    /// Require the WAL files before opening and leave all access to the
+    /// index itself to SQLite, which manages the process's POSIX locks.
+    pub fn open_live_read_only(config: impl Into<Config>) -> Result<Self> {
+        Self::open_read_only_index(
+            config.into(),
+            StoreOptions::from_env(|name| std::env::var(name).ok()),
+            true,
+        )
+    }
+
+    fn open_read_only_index(config: Config, options: StoreOptions, live_wal: bool) -> Result<Self> {
         let db_path = config.index_db_path();
-        let mut header = [0u8; 20];
-        {
-            use std::io::Read;
-            let mut file = fs::File::open(&db_path)
-                .with_context(|| format!("read-only store: no index at {}", db_path.display()))?;
-            file.read_exact(&mut header).with_context(|| {
-                format!(
-                    "read-only store: reading the header of {}",
-                    db_path.display()
-                )
-            })?;
-        }
-        // Byte 18 of the SQLite header is the file format write version: 2 is WAL.
-        if header[18] == 2 {
-            for suffix in ["-wal", "-shm"] {
-                let mut side = db_path.clone().into_os_string();
-                side.push(suffix);
-                let side = PathBuf::from(side);
-                if !side.is_file() {
-                    anyhow::bail!(
-                        "read-only store: {} is in WAL mode and {} is missing, so its owner is not \
-                         running; a read-only open would create it",
-                        db_path.display(),
-                        side.display()
-                    );
-                }
+        let missing_side = ["-wal", "-shm"].into_iter().find_map(|suffix| {
+            let side = index_sidecar_path(&db_path, suffix);
+            (!side.is_file()).then_some(side)
+        });
+        anyhow::ensure!(
+            db_path.is_file(),
+            "read-only store: no index at {}",
+            db_path.display()
+        );
+        if let Some(side) = missing_side {
+            // Closing even a read-only descriptor outside SQLite can drop
+            // this process's locks. Only an external store can be probed to
+            // see whether it uses rollback journaling.
+            let needs_side_files = if live_wal {
+                true
+            } else {
+                let mut header = [0u8; 20];
+                use std::io::Read;
+                let mut file = fs::File::open(&db_path).with_context(|| {
+                    format!("read-only store: no index at {}", db_path.display())
+                })?;
+                file.read_exact(&mut header).with_context(|| {
+                    format!(
+                        "read-only store: reading the header of {}",
+                        db_path.display()
+                    )
+                })?;
+                // Byte 18 of the SQLite header is the write version: 2 is WAL.
+                header[18] == 2
+            };
+            if needs_side_files {
+                anyhow::bail!(
+                    "read-only store: {} is in WAL mode and {} is missing (removed, or last \
+                     closed by a Kache that did not keep it); a read-only open would create \
+                     it",
+                    db_path.display(),
+                    side.display()
+                );
             }
         }
         let db = open_index_db_readonly(&db_path)?;
@@ -2512,6 +3322,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let Ok(meta) = serde_json::from_str::<EntryMeta>(&content) else {
             return Ok(None);
         };
+        if meta.cache_key != cache_key {
+            return Ok(None);
+        }
         if meta.files.iter().any(|f| entry_dir.join(&f.name).exists()) {
             return Ok(None);
         }
@@ -2598,8 +3411,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.read_only {
             return;
         }
-        if let crate::file_hash::FileHashLookup::NeedsHash(fingerprint) =
-            self.file_hash_cache().lookup_cached(path)
+        if let crate::file_hash::FileHashLookup::NeedsHash(fingerprint) = self
+            .file_hash_cache()
+            .lookup_cached_from(path, crate::file_hash::KEY_INPUT_MEMO_MIN_BYTES)
         {
             self.file_hash_cache().record_cached(&fingerprint, hash);
         }
@@ -2608,6 +3422,38 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Borrow the persistent memo without exposing the index connection.
     pub fn file_hash_cache(&self) -> crate::file_hash::FileHashCache<'_> {
         crate::file_hash::FileHashCache::Borrowed(&self.db)
+    }
+
+    /// Store the input prediction for `identity`, first deleting the one
+    /// stored for `stale`, in one write transaction that waits for a busy
+    /// index as long as a compile store does. The prediction is written after
+    /// its run is stored, and a lookup cannot compute that run's key without
+    /// it.
+    pub fn record_input_prediction(
+        &self,
+        stale: Option<&str>,
+        identity: &str,
+        schema: u32,
+        crate_name: Option<&str>,
+        prediction_json: &str,
+    ) -> Result<()> {
+        self.refuse_write("record an input prediction")?;
+        let tx = self.begin_immediate_writer()?;
+        let cache = crate::file_hash::FileHashCache::Borrowed(&tx);
+        if let Some(stale) = stale {
+            cache.delete_input_prediction(stale)?;
+        }
+        cache.put_input_prediction(identity, schema, crate_name, prediction_json)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_imported_prediction(&self, prediction: &ImportedPrediction<'_>) -> Result<()> {
+        self.refuse_write("import an input prediction")?;
+        let tx = self.begin_immediate_writer()?;
+        prediction.record(&tx)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Check if a committed entry exists for this cache key.
@@ -2642,37 +3488,51 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.read_only {
             return self.get_read_only(cache_key);
         }
-        if !self.contains(cache_key) {
-            // If we previously evicted this key, this miss is the demand
-            // signal an eviction policy needs and a live-store snapshot can
-            // never show (kunobi-ninja/kache#594). Read-only unless a
-            // not-yet-demanded tombstone actually matches.
+        let entry_dir = self.entry_dir(cache_key);
+        let metadata = open_lookup_metadata(&entry_dir.join("meta.json"));
+        let state = if matches!(&metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            None
+        } else {
+            self.lookup_hit_state(cache_key)?
+        };
+        let Some((durable, last_accessed)) = state else {
+            // If a sweep evicted this key, its first subsequent miss feeds the
+            // eviction policy's reuse estimate. See kunobi-ninja/kache#594.
             self.note_tombstone_demand(cache_key);
             return Ok(None);
-        }
-
-        let entry_dir = self.entry_dir(cache_key);
-        let meta_path = entry_dir.join("meta.json");
-        let content = fs::read_to_string(&meta_path).context("reading entry meta.json")?;
+        };
+        use std::io::Read as _;
+        let mut file = metadata.context("opening entry meta.json")?;
+        let metadata = file.metadata().context("stat of entry meta.json")?;
+        anyhow::ensure!(metadata.is_file(), "entry metadata is not a regular file");
+        let mut content = String::with_capacity(metadata.len().min(64 * 1024) as usize);
+        file.read_to_string(&mut content)
+            .context("reading entry meta.json")?;
         let meta: EntryMeta = serde_json::from_str(&content).context("parsing entry meta.json")?;
-
-        // Lazy migration: if legacy artifacts still live in the entry dir, migrate them
-        let needs_migration = meta.files.iter().any(|f| entry_dir.join(&f.name).exists());
-        if needs_migration && let Err(e) = self.migrate_entry_to_blobs(&meta) {
-            tracing::warn!(
-                "lazy migration failed for {}: {e}",
-                &cache_key[..16.min(cache_key.len())]
-            );
+        if meta.cache_key != cache_key {
+            tracing::warn!(cache_key, "cache entry metadata key mismatch");
             return Ok(None);
         }
 
-        // Decide once per hit whether to content-verify, so all of an entry's
-        // blobs are checked together (or none) and `Sampled` advances its
-        // counter once per hit, not once per blob (kunobi-ninja/kache#332).
-        // An entry stored without an fsync (deferred durability) is verified
-        // byte for byte until the flush lands: a crash between the two could
-        // have left a blob whose size is right and whose bytes are not.
-        let pending_durability = !self.entry_is_durable(cache_key);
+        // Legacy migration can change the indexed artifact generation.
+        let needs_migration = meta.files.iter().any(|f| entry_dir.join(&f.name).exists());
+        let durable = if needs_migration {
+            if let Err(error) = self.migrate_entry_to_blobs(&meta) {
+                tracing::warn!(
+                    "lazy migration failed for {}: {error:#}",
+                    &cache_key[..16.min(cache_key.len())]
+                );
+                return Ok(None);
+            }
+            self.entry_is_durable(cache_key)
+        } else {
+            durable
+        };
+
+        // Verify the blobs from a pending publication until its fsync lands.
+        // Decide once per hit so sampled verification advances once per entry.
+        let pending_durability = !durable;
         let verify_content =
             pending_durability || should_verify_this_restore(self.options.verify_restores);
 
@@ -2729,24 +3589,41 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // needs no write, and in a contended cell every hit's write would
         // queue behind the misses' store transactions. Hit counts therefore
         // count at most one hit per entry per [`HIT_STAMP_INTERVAL`].
-        let age_seconds: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT strftime('%s', 'now') - strftime('%s', last_accessed) FROM entries \
-                 WHERE cache_key = ?1",
-                params![cache_key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if age_seconds.is_none_or(|age| age >= HIT_STAMP_INTERVAL.as_secs() as i64) {
-            self.db.execute(
-                "UPDATE entries SET last_accessed = datetime('now'), hit_count = hit_count + 1 \
-                 WHERE cache_key = ?1",
-                params![cache_key],
-            )?;
+        if crate::file_hash::unix_now().saturating_sub(last_accessed)
+            >= HIT_STAMP_INTERVAL.as_secs() as i64
+        {
+            self.stamp_hit_if_due(cache_key)?;
         }
 
         Ok(Some(meta))
+    }
+
+    /// Read committed state after opening metadata. An eviction between
+    /// those steps is a miss even when another entry still holds the blob.
+    fn lookup_hit_state(&self, cache_key: &str) -> rusqlite::Result<Option<(bool, i64)>> {
+        #[cfg(test)]
+        if let Some(hook) = HIT_STATE_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        self.db
+            .prepare_cached(
+                "SELECT durable, unixepoch(last_accessed) FROM entries
+                 WHERE cache_key = ?1 AND committed = 1",
+            )?
+            .query_row(params![cache_key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+    }
+
+    fn stamp_hit_if_due(&self, cache_key: &str) -> rusqlite::Result<()> {
+        // Another process can refresh the stamp while this process verifies blobs.
+        self.db
+            .prepare_cached(
+                "UPDATE entries SET last_accessed = datetime('now'), hit_count = hit_count + 1
+                 WHERE cache_key = ?1 AND committed = 1
+                   AND unixepoch('now') - unixepoch(last_accessed) >= ?2",
+            )?
+            .execute(params![cache_key, HIT_STAMP_INTERVAL.as_secs() as i64])?;
+        Ok(())
     }
 
     /// Acquire a build lock for a cache key. Returns None if another process holds it.
@@ -2791,12 +3668,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         StoreLock::try_acquire(&self.config.store_dir().join("durability.lock"))
     }
 
-    /// Block until the cross-process GC lock is held.
-    ///
-    /// Durable upload-intent publication uses the same lock as every
-    /// production GC driver: either GC finishes first and publication
-    /// revalidates that the payload survived, or the intent becomes durable
-    /// before GC snapshots its protected keys.
+    /// Block until the cross-process GC lock is held: for a sweep a person
+    /// asked for. Nothing a build does may wait here, as a sweep holds the
+    /// lock for as long as it ranks and evicts. Upload intents take no lock:
+    /// a sweep looks for one right before it removes an entry.
     pub fn acquire_gc_lock(&self) -> Result<GcLock> {
         self.refuse_write("acquire a GC lock")?;
         StoreLock::acquire(&self.config.store_dir().join("gc.lock"))
@@ -2869,6 +3744,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stdout,
             stderr,
             0,
+            PutSource::Snapshot,
         )
     }
 
@@ -2884,6 +3760,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stdout: &str,
         stderr: &str,
         compile_time_ms: u64,
+        source: PutSource,
     ) -> Result<StorePutResult> {
         self.put_with_compile_time_policy(
             cache_key,
@@ -2897,6 +3774,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             true,
+            source,
             None,
         )
     }
@@ -2916,6 +3794,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stdout: &str,
         stderr: &str,
         compile_time_ms: u64,
+        source: PutSource,
     ) -> Result<StorePutResult> {
         self.put_with_compile_time_policy(
             cache_key,
@@ -2929,6 +3808,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             false,
+            source,
             None,
         )
     }
@@ -2948,6 +3828,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stderr: &str,
         compile_time_ms: u64,
         rustc_version: Option<&str>,
+        source: PutSource,
     ) -> Result<StorePutResult> {
         self.put_with_compile_time_policy(
             cache_key,
@@ -2961,6 +3842,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             true,
+            source,
             rustc_version,
         )
     }
@@ -2979,22 +3861,25 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stderr: &str,
         compile_time_ms: u64,
         allow_source_hardlinks: bool,
+        source: PutSource,
         rustc_version: Option<&str>,
     ) -> Result<StorePutResult> {
         self.refuse_write("store an entry")?;
         let entry_dir = self.entry_dir(cache_key);
 
-        // Phase 1: stage every output into a private snapshot and hash THE
-        // SNAPSHOT — never the live build output — before any committed entry
-        // can reference it. The digest is computed over exactly the bytes
-        // that will be published under it, so a post-build mutator (strip,
-        // codesign, wasm post-processing) changing the file between staging
-        // and hashing cannot store content X under address H(Y) (review
-        // finding #3). No DB writes happen here, so a crash leaves at most an
-        // unpublished staging file (`sweep_stale_staging`) or orphan blob
-        // files (`sweep_orphan_blobs`), never a half-registered entry.
-        // `sources` is kept so Phase 2 can re-materialize a blob if a
-        // concurrent remove unlinks it.
+        // Phase 1: stage every output into a private snapshot and hash the
+        // bytes that snapshot holds before any committed entry can reference
+        // it. Where the put opens the source ([`SourceHandle`]), the snapshot
+        // is taken while it is open and the hash reads the source; otherwise
+        // the hash reads the snapshot. Either way the digest
+        // is computed over exactly the bytes that will be published under it,
+        // so a post-build mutator (strip, codesign, wasm post-processing)
+        // changing the file between staging and hashing cannot store content
+        // X under address H(Y) (review finding #3). No DB writes happen here,
+        // so a crash leaves at most an unpublished staging file
+        // (`sweep_stale_staging`) or orphan blob files (`sweep_orphan_blobs`),
+        // never a half-registered entry. `sources` is kept so Phase 2 can
+        // re-materialize a blob if a concurrent remove unlinks it.
         let mut cached_files = Vec::new();
         let mut sources: Vec<(PathBuf, bool)> = Vec::new();
         let mut seen_output_blobs = std::collections::HashSet::new();
@@ -3011,8 +3896,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             );
             // The mode is read from the compiler's output, never from the
             // staging snapshot taken below. That snapshot is authoritative for
-            // *bytes* — hashing it rather than the live output is the whole
-            // point of #822 — but it is not authoritative for permissions:
+            // *bytes* — the hash covers the bytes the snapshot holds, not the
+            // live output — but it is not authoritative for permissions:
             // `stage_blob_from_source` prefers `try_reflink`, whose Linux
             // implementation creates the temp with `File::create` before the
             // FICLONE ioctl, so a 0o755 binary reads back at the umask on every
@@ -3033,23 +3918,34 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let use_source_hardlink =
                 source_hardlink_allowed::<P>(allow_source_hardlinks, store_name, executable);
 
-            let (staged, ingest) = self.stage_blob_from_source(source_path, use_source_hardlink)?;
-            let staged_meta = match fs::metadata(&staged) {
-                Ok(meta) => meta,
-                Err(e) => {
-                    Self::discard_staged_blob(&staged);
-                    return Err(anyhow::Error::new(e)
-                        .context(format!("stating staged blob for {store_name}")));
-                }
+            // The one place a put's `PutSource` decides how an output is read:
+            // each arm picks what its hash reads, then the output is staged.
+            let opening = PutPart::start();
+            let handle = match source {
+                PutSource::Owned => SourceHandle::owned(source_path),
+                PutSource::HeldWhileWaiting => SourceHandle::held(source_path),
+                PutSource::Snapshot => None,
             };
-            let size = staged_meta.len();
+            opening.end(&mut put_result.stage, &mut put_result.lock_wait);
+            let StagedOutput {
+                staged,
+                ingest,
+                size,
+                hash,
+                sealed: mut sealed_output,
+            } = self.stage_output(
+                source_path,
+                store_name,
+                use_source_hardlink,
+                handle,
+                &mut put_result,
+            )?;
             if size == 0 && !zero_byte_is_valid_output::<P>(store_name, crate_types) {
                 Self::discard_staged_blob(&staged);
                 anyhow::bail!("refusing to cache zero-byte artifact: {}", store_name);
             }
             total_size += size;
-
-            let hash = crate::file_hash::hash_file(&staged)?;
+            sealed_output.held_by(self.blob_path(&hash));
             if seen_output_blobs.insert(hash.clone()) {
                 put_result.output_blobs += 1;
                 if self.blob_path(&hash).is_file() {
@@ -3059,7 +3955,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 }
             }
 
+            let publishing = PutPart::start();
             self.publish_staged_blob(&staged, ingest, &hash, size)?;
+            publishing.end(&mut put_result.publish, &mut put_result.lock_wait);
 
             cached_files.push(CachedFile {
                 name: store_name.clone(),
@@ -3124,6 +4022,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // calling the busy handler. The lock is then held across blob
         // rematerialization, so a queue of compile stores can outlast one
         // busy_timeout window.
+        let indexing = PutPart::start();
         let tx = self.begin_immediate_writer()?;
         // A prior generation of this cache_key may still hold blob
         // references, most commonly a stranded row whose removal was
@@ -3175,7 +4074,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             params![cache_key, crate_name, crate_type_str, profile, num_features, total_size as i64, content_hash, compile_time_ms as i64, kache_format::CACHE_KEY_VERSION, false, meta.rustc_version],
         )?;
         tx.commit()?;
-        self.finish_strict_durability(cache_key)?;
+        indexing.end(&mut put_result.index, &mut put_result.lock_wait);
+        put_result.time_durability(|| self.finish_strict_durability(cache_key))?;
 
         // Both ingest phases may hardlink a compiler output to the immutable
         // blob and mark the shared inode read-only, changing ctime. Seed only
@@ -3204,6 +4104,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Strict stores verify and flush before success. A failed flush leaves
     /// committed entries pending for retry rather than certifying their bytes.
     pub fn import_downloaded_entry(&self, cache_key: &str) -> Result<()> {
+        self.import_downloaded_entry_with_prediction(cache_key, None)
+    }
+
+    fn import_downloaded_entry_with_prediction(
+        &self,
+        cache_key: &str,
+        prediction: Option<&ImportedPrediction<'_>>,
+    ) -> Result<()> {
         self.refuse_write("import an entry")?;
         let entry_dir = self.entry_dir(cache_key);
         let meta_path = entry_dir.join("meta.json");
@@ -3309,6 +4217,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             "INSERT OR REPLACE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, imported_at, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, unixepoch(), 1, ?11)",
             params![cache_key, meta.crate_name, crate_type_str, meta.profile, num_features, total_size as i64, content_hash, meta.compile_time_ms as i64, meta.key_schema, false, meta.rustc_version],
         )?;
+        if let Some(prediction) = prediction {
+            prediction.record(&tx)?;
+        }
         tx.commit()?;
 
         // Remove downloaded duplicates whose content-addressed inode already
@@ -3333,8 +4244,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// serialized with Store publishers and preserves any committed generation
     /// that won the race.
     pub fn import_restored_entry(&self, cache_key: &str) -> Result<()> {
+        self.import_restored_entry_with_prediction(cache_key, None)
+    }
+
+    /// Commit the imported entry and its declared inputs in one transaction.
+    pub fn import_restored_entry_with_prediction(
+        &self,
+        cache_key: &str,
+        prediction: Option<&ImportedPrediction<'_>>,
+    ) -> Result<()> {
         self.refuse_write("import an entry")?;
-        match self.import_downloaded_entry(cache_key) {
+        match self.import_downloaded_entry_with_prediction(cache_key, prediction) {
             Ok(()) => Ok(()),
             Err(import_error) => match self.discard_uncommitted_restored_entry(cache_key) {
                 Ok(()) => Err(import_error),
@@ -3498,37 +4418,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let total_size: u64 = meta.files.iter().map(|file| file.size).sum();
             let crate_type = meta.crate_types.join(",");
             let content_hash = compute_content_hash(&meta.files);
-            // A crash or legacy importer may have left an uncommitted row.
-            // It is not a cache hit and must not permanently block a verified
-            // replacement through INSERT OR IGNORE. Undo any partial mapping
-            // bookkeeping in this same transaction before replacing it.
-            tx.execute(
-                "UPDATE blobs
-                 SET refcount = MAX(0, refcount - COALESCE((
-                     SELECT refs FROM entry_blobs
-                     WHERE cache_key = ?1 AND hash = blobs.hash
-                 ), 0))
-                 WHERE hash IN (
-                     SELECT hash FROM entry_blobs WHERE cache_key = ?1
-                 ) AND EXISTS (
-                     SELECT 1 FROM entries
-                     WHERE cache_key = ?1 AND committed = 0
-                 )",
-                params![entry.cache_key],
-            )?;
-            tx.execute(
-                "DELETE FROM entry_blobs
-                 WHERE cache_key = ?1 AND EXISTS (
-                     SELECT 1 FROM entries
-                     WHERE cache_key = ?1 AND committed = 0
-                 )",
-                params![entry.cache_key],
-            )?;
+            // An unfinished generation cannot win INSERT OR IGNORE. Keep its
+            // mappings until we release its references below.
             tx.execute(
                 "DELETE FROM entries WHERE cache_key = ?1 AND committed = 0",
                 params![entry.cache_key],
             )?;
-            tx.execute("DELETE FROM blobs WHERE refcount <= 0", [])?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO entries (cache_key, crate_name, crate_type, profile, num_features, size, content_hash, compile_time_ms, key_schema, committed, durable, imported_at, compile_time_backfilled, rustc_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, unixepoch(), 1, ?11)",
                 params![
@@ -3554,8 +4449,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             if inserted == 0 {
                 continue;
             }
-            // No row owned this key, so a mapping still recorded for it is
-            // a leftover whose references nothing else will release.
+            // This key had an unfinished row or none at all. Release its old
+            // mappings before counting the new files, preserving shared blobs
+            // even when an older importer failed to count every mapping.
             release_entry_blob_refs(&tx, &entry.cache_key)?;
 
             for file in &meta.files {
@@ -3883,12 +4779,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             // Entry dirs are named by cache key. Anything else under store/ is
             // not ours to interpret, and an unvalidated name would be a path
-            // component we then join (see `is_valid_cache_key`).
-            if !kache_format::is_valid_cache_key(name) {
+            // component we then join.
+            let Some(key) = key_of_entry_dir(name) else {
                 continue;
-            }
+            };
 
-            match self.rebuild_one_entry(name, &path) {
+            match self.rebuild_one_entry(key, &path) {
                 Ok(Some(blobs)) => {
                     stats.entries_rebuilt += 1;
                     stats.blobs_registered += blobs;
@@ -4082,12 +4978,62 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         self.config.store_dir().join("staging")
     }
 
+    /// Stage one output of a put and hash it: through `source` when the put
+    /// opened one, otherwise the snapshot. A hardlink ingest drops `source`
+    /// ([`Self::stage_blob_from_source_held`]). The time of both steps is
+    /// added to `timings`.
+    fn stage_output<'a>(
+        &self,
+        path: &'a Path,
+        store_name: &str,
+        allow_hardlink: bool,
+        mut source: Option<SourceHandle>,
+        timings: &mut StorePutResult,
+    ) -> Result<StagedOutput<'a>> {
+        let staging = PutPart::start();
+        let (staged, ingest) =
+            self.stage_blob_from_source_held(path, allow_hardlink, &mut source)?;
+        let sealed = SealedOutput::new(path, &staged, ingest);
+        let size = match fs::metadata(&staged) {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                Self::discard_staged_blob(&staged);
+                return Err(
+                    anyhow::Error::new(e).context(format!("stating staged blob for {store_name}"))
+                );
+            }
+        };
+        staging.end(&mut timings.stage, &mut timings.lock_wait);
+        after_stage(path, &staged);
+        let hashing = PutPart::start();
+        let hashed = match source {
+            Some(source) => source.hash(size),
+            None => crate::file_hash::hash_file(&staged),
+        };
+        hashing.end(&mut timings.hash, &mut timings.lock_wait);
+        match hashed {
+            Ok(hash) => Ok(StagedOutput {
+                staged,
+                ingest,
+                size,
+                hash,
+                sealed,
+            }),
+            Err(e) => {
+                Self::discard_staged_blob(&staged);
+                Err(e.context(format!("hashing compiler output for {store_name}")))
+            }
+        }
+    }
+
     /// Stage one put-phase artifact into a private snapshot under the store.
     ///
-    /// The snapshot — not the live build output — is what gets hashed and
-    /// published, which is what upholds the content-address invariant: a file
-    /// that changes after this point cannot end up stored under another file's
-    /// digest (review finding #3). Ingest order mirrors [`materialize_blob_with_durability`]:
+    /// The snapshot — not the live build output — is what gets published, and
+    /// its bytes are what gets hashed: the snapshot itself, or the source
+    /// through a [`SourceHandle`] opened before the snapshot and still open
+    /// after it. That upholds the content-address invariant: a file that changes
+    /// after this point cannot end up stored under another file's digest
+    /// (review finding #3). Ingest order mirrors [`materialize_blob_with_durability`]:
     /// reflink first, then hardlink where the kind allows inode sharing, then a
     /// real copy. The returned path must be consumed by
     /// [`Self::publish_staged_blob`] or removed by [`discard_staged_blob`].
@@ -4115,6 +5061,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         source: &Path,
         allow_hardlink: bool,
     ) -> Result<(PathBuf, StoreIngest)> {
+        self.stage_blob_from_source_held(source, allow_hardlink, &mut None)
+    }
+
+    /// [`Self::stage_blob_from_source`] while `held` has the source open. A
+    /// hardlink ingest closes it (sets it to `None`): the snapshot is then the
+    /// source's own inode, and flushing it opens that inode for writing, which
+    /// a held handle refuses. Hashing the snapshot reads the same cached pages
+    /// anyway.
+    fn stage_blob_from_source_held(
+        &self,
+        source: &Path,
+        allow_hardlink: bool,
+        held: &mut Option<SourceHandle>,
+    ) -> Result<(PathBuf, StoreIngest)> {
         let dir = self.staging_dir();
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating staging directory {}", dir.display()))?;
@@ -4125,7 +5085,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let tmp = free_staging_path(|nonce| dir.join(format!("stage-{pid}-{nonce}.tmp")))
             .with_context(|| format!("reserving a staging name in {}", dir.display()))?;
 
-        let stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
+        let mut stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
             // Short-circuit: the real reflink is only attempted when no test
             // emulation claimed the staging slot, and never when the
             // force-hardlink seam (test-only) pretends CoW is unavailable so a
@@ -4135,10 +5095,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     || crate::link::try_reflink(source, tmp).is_ok());
             let ingest = if reflink_ok {
                 StoreIngest::Reflink
-            } else if allow_store_hardlink(
-                allow_hardlink,
-                fs::symlink_metadata(source).is_ok_and(|m| m.file_type().is_file()),
-            ) {
+            } else if allow_store_hardlink(allow_hardlink, store_hardlink_source(source)) {
+                *held = None;
                 // Refused for symlink sources: hashing followed the link, but a
                 // hardlink would link the symlink itself — a pointer into mutable
                 // external state, never valid for a blob (same rule as
@@ -4368,6 +5326,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         Ok(())
     }
 
+    /// Remove what an entry removal left in the trash: a crash between taking
+    /// a name and removing it, or a delete Windows refused. An eviction also
+    /// does this when it starts, but a sweep that evicts nothing never gets
+    /// there, and the store's size does not count these files. Returns how
+    /// many items went.
+    pub fn sweep_evicted_trash(&self) -> usize {
+        if self.read_only {
+            return 0;
+        }
+        EvictedTrash::new(&self.config.store_dir()).empty_leftovers()
+    }
+
     /// Reclaim crash-orphaned staging files older than `min_age`. A put killed
     /// between staging and publish leaves its snapshot here; unlike an orphaned
     /// blob it has no DB row to consult, so age is the only liveness signal —
@@ -4397,16 +5367,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             stats.scanned += 1;
             let size = meta.len();
-            // Staging temps may be hardlinked (and therefore read-only); clear
-            // that before unlinking. Counted only when the file is really gone,
-            // so Windows sharing violations don't over-claim reclaimed bytes.
-            let removed = (|| -> std::io::Result<()> {
-                let mut perms = meta.permissions();
-                perms.set_readonly(false);
-                fs::set_permissions(entry.path(), perms)?;
-                fs::remove_file(entry.path())
-            })()
-            .is_ok();
+            // Staging temps may be hardlinked to a build output (and therefore
+            // read-only); the removal leaves that shared inode's mode alone.
+            // Counted only when the file is really gone, so Windows sharing
+            // violations don't over-claim reclaimed bytes.
+            let removed = crate::atomic::remove_file_robust(&entry.path()).is_ok();
             if removed {
                 stats.removed += 1;
                 stats.bytes_reclaimed += size;
@@ -4516,13 +5481,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// outlast one `busy_timeout` window (5s). Each attempt waits out that
     /// window. A lock that stays taken still fails the put.
     fn begin_immediate_writer(&self) -> Result<rusqlite::Transaction<'_>> {
+        let started = std::time::Instant::now();
         let mut attempt = 1u32;
         loop {
             match rusqlite::Transaction::new_unchecked(
                 &self.db,
                 rusqlite::TransactionBehavior::Immediate,
             ) {
-                Ok(tx) => return Ok(tx),
+                Ok(tx) => {
+                    charge_writer_lock_wait(started.elapsed());
+                    return Ok(tx);
+                }
                 Err(err) => {
                     let err = anyhow::Error::from(err);
                     if attempt < COMPILE_STORE_LOCK_ATTEMPTS && is_sqlite_contention(&err) {
@@ -4533,6 +5502,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         attempt += 1;
                         continue;
                     }
+                    charge_writer_lock_wait(started.elapsed());
                     return Err(err);
                 }
             }
@@ -4558,16 +5528,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         Ok(())
     }
 
-    /// Whether an entry's blobs and metadata have reached disk. Unknown rows
-    /// read as durable: the size check and the verification policy still apply.
+    /// Whether an entry's blobs and metadata have reached disk. A lookup reads
+    /// this after [`Self::contains`] found the entry committed.
     fn entry_is_durable(&self, cache_key: &str) -> bool {
-        self.db
+        match self
+            .db
             .query_row(
                 "SELECT durable FROM entries WHERE cache_key = ?1",
                 params![cache_key],
                 |row| row.get::<_, bool>(0),
             )
-            .unwrap_or(true)
+            .optional()
+        {
+            Ok(Some(durable)) => durable,
+            // Gone since `contains` found it: another build evicted it, and
+            // its blob may still be on disk. Hash it rather than trust its size.
+            Ok(None) => false,
+            // An index that cannot say: the size check and the verification
+            // policy still apply.
+            Err(_) => true,
+        }
     }
 
     /// Entries stored without an fsync that no flush has reached yet.
@@ -4650,20 +5630,70 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
 
-        // Keep the common case's bulk IO outside the writer lock. Large
-        // entries verify sequentially under it rather than retaining enough
-        // handles to exhaust a normal process descriptor limit.
+        // Every blob is verified and flushed before the writer lock: a flush
+        // waits for the filesystem's journal, and every lookup and store
+        // waits on that lock. The common case keeps each verified handle
+        // open, so the identity check under the lock proves the flushed file
+        // is still the published one. A large entry cannot keep that many
+        // descriptors open: it keeps each blob's fingerprint from before its
+        // bytes were read instead. Under the lock, a blob whose fingerprint
+        // moved, or that could not be verified here, is verified there, as
+        // every blob of such an entry was before.
         let sequential = meta.files.len() > DURABILITY_MAX_VERIFIED_HANDLES;
         let mut verified = Vec::new();
-        if !sequential {
-            for cached in unique_files.values() {
-                let Some(blob) = self.verify_pending_blob(cache_key, cached, &mut sync_file, None)
+        let mut fingerprinted = Vec::new();
+        // After one blob fails its check here (a busy index on Windows, a
+        // damaged blob), the rest wait for the lock rather than each one
+        // trying again.
+        let mut checking = true;
+        for cached in unique_files.values() {
+            if sequential {
+                let blob = self.blob_path(&cached.hash);
+                let fingerprint = if checking {
+                    // Compared again under the lock, so a write while the
+                    // bytes are read or flushed moves it.
+                    let mut opened = None;
+                    checking = self
+                        .verify_pending_blob(
+                            cache_key,
+                            cached,
+                            &mut sync_file,
+                            None,
+                            |path, file| {
+                                opened = open_blob_fingerprint(path, file);
+                            },
+                        )
+                        .is_some();
+                    opened.filter(|_| checking)
+                } else {
+                    None
+                };
+                fingerprinted.push((cached, blob, fingerprint));
+            } else {
+                let Some(flushed) =
+                    self.verify_pending_blob(cache_key, cached, &mut sync_file, None, |_, _| {})
                 else {
                     return Ok(false);
                 };
-                verified.push(blob);
+                verified.push(flushed);
             }
         }
+        // The metadata and its directory are flushed before the writer lock
+        // too: on macOS each flush is an F_FULLFSYNC, and every lookup and
+        // store waits on the lock. Under the lock the identity checks below
+        // prove the flushed handle is still the published file; `meta.json`
+        // is only ever replaced by a rename, never rewritten in place.
+        let mut metadata_file = match open_published_file(&meta_path) {
+            Ok(file) => file,
+            Err(_) => return Ok(false),
+        };
+        let mut current_meta = Vec::new();
+        std::io::Read::read_to_end(&mut metadata_file, &mut current_meta)?;
+        if current_meta != meta_bytes {
+            return Ok(false);
+        }
+        sync_file(&metadata_file).context("flushing entry metadata")?;
+        crate::atomic::fsync_dir(&entry_dir).context("flushing entry directory")?;
         before_promotion();
         let tx = self.begin_immediate_writer()?;
         let current_hash: Option<String> = tx
@@ -4677,35 +5707,32 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if current_hash.as_deref() != Some(content_hash.as_str()) {
             return Ok(false);
         }
-        let mut metadata_file = match open_published_file(&meta_path) {
-            Ok(file) => file,
-            Err(_) => return Ok(false),
-        };
-        let mut current_meta = Vec::new();
-        std::io::Read::read_to_end(&mut metadata_file, &mut current_meta)?;
-        if current_meta != meta_bytes {
-            return Ok(false);
-        }
-        if sequential {
-            for cached in unique_files.values() {
-                let Some((blob, file)) =
-                    self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx))
-                else {
-                    return Ok(false);
-                };
-                if kache_fs::file_identity(&blob).ok() != Some(kache_fs::handle_identity(&file)?) {
-                    return Ok(false);
-                }
-            }
-        } else {
-            for (blob, file) in &verified {
-                if kache_fs::file_identity(blob).ok() != Some(kache_fs::handle_identity(file)?) {
-                    return Ok(false);
-                }
+        for (blob, file) in &verified {
+            if kache_fs::file_identity(blob).ok() != Some(kache_fs::handle_identity(file)?) {
+                return Ok(false);
             }
         }
-        sync_file(&metadata_file).context("flushing entry metadata")?;
-        crate::atomic::fsync_dir(&entry_dir).context("flushing entry directory")?;
+        for (cached, blob, fingerprint) in &fingerprinted {
+            if let Some(fingerprint) = fingerprint
+                && crate::file_hash::FileFingerprint::from_path(blob)
+                    .ok()
+                    .as_ref()
+                    == Some(fingerprint)
+            {
+                continue;
+            }
+            // The blob may have been replaced or rewritten since its flush, or
+            // its check before the lock failed: verify and flush it under the
+            // lock, as the path names it now.
+            let Some((blob, file)) =
+                self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx), |_, _| {})
+            else {
+                return Ok(false);
+            };
+            if kache_fs::file_identity(&blob).ok() != Some(kache_fs::handle_identity(&file)?) {
+                return Ok(false);
+            }
+        }
         if kache_fs::file_identity(&meta_path).ok()
             != Some(kache_fs::handle_identity(&metadata_file)?)
         {
@@ -4721,17 +5748,21 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// A crash can preserve size and timestamps while damaging bytes. Bypass
     /// the hash memo and sync the same open file whose content was verified.
+    /// `opened` sees that file before its bytes are read.
     fn verify_pending_blob(
         &self,
         cache_key: &str,
         cached: &CachedFile,
         sync_file: &mut impl FnMut(&fs::File) -> std::io::Result<()>,
         writer_guard: Option<&rusqlite::Transaction<'_>>,
+        opened: impl FnOnce(&Path, &fs::File),
     ) -> Option<(PathBuf, fs::File)> {
         let blob = self.blob_path(&cached.hash);
         let checked = (|| -> Result<fs::File> {
             let file = verify_durability_file(&blob, cached, sync_file, |path| {
-                self.open_pending_blob(path, writer_guard)
+                let file = self.open_pending_blob(path, writer_guard)?;
+                opened(path, &file);
+                Ok(file)
             })?;
             crate::atomic::fsync_dir(blob.parent().expect("blob path has a parent"))?;
             Ok(file)
@@ -4773,7 +5804,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     pub fn entry_dir(&self, cache_key: &str) -> PathBuf {
-        self.config.store_dir().join(cache_key)
+        entry_path_in_store_dir(&self.config.store_dir(), cache_key)
     }
 
     /// Calculate the total size of the store.
@@ -4795,20 +5826,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// dir: SQLite, meta.json files, and any blob whose best-effort unlink
     /// was deferred sit outside this sum.
     pub fn physical_size(&self) -> Result<u64> {
-        let size: i64 =
-            self.db
-                .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
-                    row.get(0)
-                })?;
+        let size: i64 = self.db.query_row(PHYSICAL_SIZE, [], |row| row.get(0))?;
         Ok(size as u64)
     }
 
     /// Every indexed blob of at least `min_size` bytes, as `(hash, size)`.
     /// One query, where listing the blob directories would stat every file.
     pub fn blobs_at_least(&self, min_size: u64) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT hash, size FROM blobs WHERE size >= ?1")?;
+        let mut stmt = self.db.prepare(BLOBS_AT_LEAST)?;
         let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -4832,22 +5857,68 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// `-C metadata` hash. Every cache key folds that hash in, so a store
     /// with no row for (crate name, unit) holds no key the unit can produce;
     /// the crate-presence probe behind deferred discovery reads it.
-    pub fn record_entry_unit(&self, cache_key: &str, unit: &str) -> Result<()> {
+    ///
+    /// `registry_package` is `<name>@<version>` when the unit was compiled
+    /// from a registry package, for [`Self::eviction_candidates_for`].
+    pub fn record_entry_unit(
+        &self,
+        cache_key: &str,
+        unit: &str,
+        registry_package: Option<&str>,
+    ) -> Result<()> {
         self.refuse_write("record a unit")?;
-        if unit.is_empty() {
+        if unit.is_empty() && registry_package.is_none() {
             return Ok(());
         }
         self.db.execute(
-            "UPDATE entries SET unit_id = ?2 WHERE cache_key = ?1",
-            params![cache_key, unit],
+            "UPDATE entries
+                SET unit_id = CASE WHEN ?2 = '' THEN unit_id ELSE ?2 END,
+                    registry_package = COALESCE(?3, registry_package)
+              WHERE cache_key = ?1",
+            params![cache_key, unit, registry_package],
         )?;
         Ok(())
+    }
+
+    /// Every `<name>@<version>` the `Cargo.lock` of a tracked checkout lists:
+    /// the registry packages a build here can still ask for. `None` when it
+    /// cannot be told, because no checkout is tracked or one whose workspace
+    /// still exists has no lockfile that reads; nothing is then outdated.
+    pub fn live_registry_packages(&self) -> Option<std::collections::HashSet<String>> {
+        let roots = self.tracked_target_roots(0).ok()?;
+        let mut live = std::collections::HashSet::new();
+        let mut lockfiles = std::collections::HashSet::new();
+        for root in &roots {
+            if !root.workspace_root.is_dir() {
+                continue;
+            }
+            let lockfile = root
+                .workspace_root
+                .ancestors()
+                .map(|dir| dir.join("Cargo.lock"))
+                .find(|path| path.is_file())?;
+            if lockfiles.insert(lockfile.clone()) {
+                live.extend(locked_packages(&std::fs::read_to_string(&lockfile).ok()?)?);
+            }
+        }
+        (!lockfiles.is_empty()).then_some(live)
     }
 
     /// Remember an incremental compilation directory seen by the wrapper.
     pub fn remember_incremental_dir(&self, path: &Path) -> Result<()> {
         self.refuse_write("record an incremental directory")?;
         let path = path.to_string_lossy().into_owned();
+        // Cleanup uses last_seen only for ordering. Avoid taking the write
+        // lock for every unit in the same build.
+        let fresh: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incremental_dirs
+             WHERE path = ?1 AND last_seen > datetime('now', '-300 seconds'))",
+            params![path],
+            |row| row.get(0),
+        )?;
+        if fresh {
+            return Ok(());
+        }
         self.db.execute(
             "INSERT OR REPLACE INTO incremental_dirs (path, last_seen) VALUES (?1, datetime('now'))",
             params![path],
@@ -5206,7 +6277,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// Remove registered incremental directories and prune stale registry rows.
-    pub fn clean_registered_incremental_dirs(&self) -> Result<usize> {
+    ///
+    /// `hold(dir)` gives a guard kept while `dir` is removed, or `None` while
+    /// a build may be using it. A build without Kache in the same target
+    /// writes there, so such a directory stays, still registered, until a
+    /// later pass can hold it.
+    pub fn clean_registered_incremental_dirs<G>(
+        &self,
+        hold: impl Fn(&Path) -> Option<G>,
+    ) -> Result<usize> {
         self.refuse_write("clean incremental directories")?;
         let paths: Vec<String> = {
             let mut stmt = self
@@ -5239,6 +6318,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 continue;
             }
 
+            let Some(_held) = hold(&path) else {
+                continue;
+            };
             match fs::remove_dir_all(&path) {
                 Ok(()) => {
                     self.db.execute(
@@ -5276,6 +6358,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         origin: SweepOrigin,
     ) -> Result<Vec<crate::eviction::EntryFeatures>> {
+        // A test executable is recorded without a crate type. C and C++
+        // objects have no profile either.
         let mut stmt = self.db.prepare(
             "SELECT cache_key, size, hit_count, content_hash, committed,
                     (julianday('now') - julianday(last_accessed)) * 24.0,
@@ -5287,9 +6371,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     EXISTS(SELECT 1 FROM entry_blobs eb2
                             WHERE eb2.cache_key = entries.cache_key),
                     last_accessed >= datetime('now', ?1),
-                    COALESCE(imported_at >= unixepoch() - ?2, 0)
+                    COALESCE(imported_at >= unixepoch() - ?2, 0),
+                    registry_package,
+                    profile <> '' AND crate_type IN ('', 'bin')
+                        AND substr(crate_name, 1, 13) <> 'build_script_'
              FROM entries",
         )?;
+        let live = self.live_registry_packages();
         let rows = stmt
             .query_map(
                 params![
@@ -5321,6 +6409,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         reclaimable_bytes,
                         recently_accessed: row.get(9)?,
                         recently_imported: row.get(10)?,
+                        outdated: match (&live, row.get::<_, Option<String>>(11)?) {
+                            (Some(live), Some(package)) => !live.contains(&package),
+                            _ => false,
+                        },
+                        executable: row.get(12)?,
                     })
                 },
             )?
@@ -5334,9 +6427,56 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// every eviction policy must retain that entry until the upload path
     /// retires the file. Read errors abort the sweep rather than treating an
     /// unreadable spool as empty and destroying data needed for replay.
+    ///
+    /// Every spool of the store counts: a writer with a scoped prefix queues
+    /// in `upload-queue-<scope>`, and an eviction by any daemon or command
+    /// sharing the store must keep those entries as well as its own.
     fn durable_upload_keys(&self) -> Result<std::collections::HashSet<String>> {
-        let dir = self.config.upload_spool_dir();
-        let entries = match fs::read_dir(&dir) {
+        let mut keys = std::collections::HashSet::new();
+        for dir in self.upload_spool_dirs()? {
+            keys.extend(self.spool_upload_keys(&dir)?);
+        }
+        Ok(keys)
+    }
+
+    /// Whether a spool among `spools` holds an intent for `key` right now.
+    fn upload_intent_exists(spools: &[PathBuf], key: &str) -> bool {
+        let name = format!("{key}.json");
+        spools.iter().any(|dir| dir.join(&name).exists())
+    }
+
+    /// The unscoped spool and every scoped `upload-queue-*` directory beside
+    /// it. A missing cache directory has only the unscoped one, which is then
+    /// missing too; any other read error fails closed.
+    fn upload_spool_dirs(&self) -> Result<Vec<PathBuf>> {
+        let unscoped = self.config.upload_spool_dir();
+        let scoped = format!(
+            "{}-",
+            unscoped.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let mut dirs = vec![unscoped];
+        let parent = &self.config.cache_dir;
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(dirs),
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", parent.display()));
+            }
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", parent.display()))?;
+            if entry.file_name().to_string_lossy().starts_with(&scoped)
+                && entry.file_type()?.is_dir()
+            {
+                dirs.push(entry.path());
+            }
+        }
+        Ok(dirs)
+    }
+
+    /// The keys one spool directory pins; a missing directory pins none.
+    fn spool_upload_keys(&self, dir: &Path) -> Result<std::collections::HashSet<String>> {
+        let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(std::collections::HashSet::new());
@@ -5347,7 +6487,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         Self::durable_upload_keys_from_names(
             entries.map(|entry| entry.map(|entry| entry.file_name())),
-            self.config.upload_spool_max_jobs,
+            self.config
+                .upload_spool_max_jobs
+                .saturating_add(UPLOAD_SPOOL_OVERSHOOT),
         )
         .with_context(|| format!("reading {}", dir.display()))
     }
@@ -5392,9 +6534,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stop_at: Option<(u64, u64)>,
         shadow: Option<&ShadowSelection>,
         durable_upload_keys: &std::collections::HashSet<String>,
-        held: &std::collections::HashMap<String, u64>,
+        held: &HeldByLiveFiles,
         stop: &mut dyn FnMut() -> bool,
     ) -> GcStats {
+        // What a removal cut short (a crash, a kill) left between taking a
+        // name out of the store and removing the file.
+        EvictedTrash::new(&self.config.store_dir()).empty_leftovers();
         let mut stats = GcStats::default();
         let mut eviction_writes = std::time::Duration::ZERO;
         let (slice, pause) = self.eviction_pacing;
@@ -5404,8 +6549,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             None => (0, None),
         };
         let mut evicted = std::collections::HashSet::new();
+        let mut held_released = 0u64;
         // The shadow's victims are stamped with the sweep's start, so the
         // sweep's own tombstones are never older than them.
+        // Where intents published while the walk runs land: publishing one
+        // takes no lock, so the walk looks for it right before each removal.
+        let spools = self
+            .upload_spool_dirs()
+            .unwrap_or_else(|_| vec![self.config.upload_spool_dir()]);
         let swept_at: Option<String> = shadow.and_then(|_| {
             self.db
                 .query_row("SELECT datetime('now')", [], |row| row.get(0))
@@ -5421,7 +6572,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             {
                 break;
             }
-            if durable_upload_keys.contains(key) {
+            // An intent published since the sweep read the spool counts too.
+            // One published between this look and the removal finds its entry
+            // gone, and the upload gives up on it.
+            if durable_upload_keys.contains(key) || Self::upload_intent_exists(&spools, key) {
                 stats.entries_pinned += 1;
                 tracing::debug!(
                     key = key.as_str(),
@@ -5442,18 +6596,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             // Found held by this sweep's probe, and counted there: its
             // removal would be refused.
-            if held.contains_key(key) {
+            if held.refused.contains_key(key) {
                 continue;
             }
             let write_started = std::time::Instant::now();
             let removal = self.remove_entry_guarded(key, Some(EVICTION_IDLE_GRACE));
             let took = write_started.elapsed();
             eviction_writes += took;
-            // Every removal that returns Ok held the index write lock, also
-            // when it kept the entry (pinned, or still linked into a target
-            // directory), so each one counts toward the write slice.
-            if removal.is_ok()
-                && let Some(pause) = pacer.after_write(took)
+            if let Ok(outcome) = &removal
+                && let Some(pause) = pacer.after_removal(outcome, took)
             {
                 std::thread::sleep(pause);
             }
@@ -5469,7 +6620,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     stats.bytes_freed += reclaim.freed_bytes;
                     stats.disk_bytes_reclaimed += reclaim.disk_bytes_reclaimed;
                     stats.blobs_removed += reclaim.blobs_unlinked;
-                    current_size = current_size.saturating_sub(reclaim.freed_bytes);
+                    let held_part = held.partly.get(key).copied().unwrap_or(0);
+                    held_released += held_part;
+                    // Only a budget that excluded these bytes on entry must
+                    // exclude them from the removal credit as well.
+                    let excluded = self.config.held_bytes_budget.left_out(held_part);
+                    current_size =
+                        current_size.saturating_sub(reclaim.freed_bytes.saturating_sub(excluded));
                     // Telemetry, deliberately outside remove_entry_guarded so
                     // the removal mechanism stays free of it (#595). Recorded
                     // after the fact rather than in the delete transaction: a
@@ -5507,9 +6664,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
         stats.evict_write_ms = eviction_writes.as_millis() as u64;
+        stats.bytes_held = held.total().saturating_sub(held_released);
+        stats.entries_unreclaimable += held.refused.len();
         if let (Some(shadow), Some(swept_at)) = (shadow, swept_at) {
-            let kept = shadow_only_victims(shadow, &evicted, by_key, durable_upload_keys, held);
-            self.record_shadow_victims(shadow.policy, &swept_at, &kept);
+            let kept =
+                shadow_only_victims(shadow, &evicted, by_key, durable_upload_keys, &held.refused);
+            self.record_shadow_victims(policy, shadow.policy, &swept_at, &kept);
         }
         stats
     }
@@ -5531,13 +6691,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         probe_held_bytes: bool,
         origin: SweepOrigin,
     ) -> Result<GcStats> {
-        self.evict_with_stop(policy, stop_at, probe_held_bytes, origin, &mut || false)
+        self.evict_with_stop(policy, stop_at, None, probe_held_bytes, origin, &mut || {
+            false
+        })
     }
 
     fn evict_with_stop(
         &self,
         policy: &dyn crate::eviction::EvictionPolicy,
         stop_at: Option<(u64, u64)>,
+        evict_over: Option<u64>,
         probe_held_bytes: bool,
         origin: SweepOrigin,
         stop: &mut dyn FnMut() -> bool,
@@ -5547,10 +6710,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if order.is_empty() {
             return Ok(GcStats::default());
         }
-        // Rebuild cost about to be destroyed. The current policy does not
-        // consider this when ranking (#594) — surfacing it is how we find out
-        // whether that matters in practice, on real stores, before changing
-        // any behavior. `0` for entries not yet backfilled.
+        // Rebuild cost across the selected candidates before the sweep
+        // applies its byte budget. Unmeasured entries contribute zero.
         let selected: std::collections::HashSet<&str> = order.iter().map(|k| k.as_str()).collect();
         let cost_ms: i64 = candidates
             .iter()
@@ -5569,11 +6730,31 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let held = if probe_held_bytes {
             self.held_by_live_files(&candidates)?
         } else {
-            std::collections::HashMap::new()
+            HeldByLiveFiles::default()
         };
-        let bytes_held: u64 = held.values().sum();
+        let bytes_held = held.total();
         let left_out = self.config.held_bytes_budget.left_out(bytes_held);
         let stop_at = stop_at.map(|(current, target)| (current.saturating_sub(left_out), target));
+        // An automatic sweep is asked for by the store's size less what
+        // target directories held at the last sweep, or by the full size when
+        // no recent figure is on record. Target directories take and let go
+        // of many GB between sweeps. Measured again, a store whose own part
+        // is not over `evict_over` has nothing to give back: evicting down to
+        // the target there only throws away entries early.
+        if let (Some(over), Some((own, _))) = (evict_over, stop_at)
+            && probe_held_bytes
+            && own <= over
+        {
+            tracing::info!(
+                "gc: the store's own part is {own} bytes once {bytes_held} held by target \
+                 directories are left out, not over the trigger ({over}): nothing evicted"
+            );
+            return Ok(GcStats {
+                bytes_held,
+                entries_unreclaimable: held.refused.len(),
+                ..GcStats::default()
+            });
+        }
         let shadow = stop_at.map(|(current, target)| {
             use crate::eviction::EvictionPolicy as _;
             let candidate = crate::eviction::ValueDensityPolicy;
@@ -5590,7 +6771,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let by_key: std::collections::HashMap<&str, &crate::eviction::EntryFeatures> =
             candidates.iter().map(|e| (e.key.as_str(), e)).collect();
         let durable_upload_keys = self.durable_upload_keys()?;
-        let mut stats = self.apply_eviction(
+        Ok(self.apply_eviction(
             &order,
             &by_key,
             policy.name(),
@@ -5599,25 +6780,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &durable_upload_keys,
             &held,
             stop,
-        );
-        stats.bytes_held = bytes_held;
-        stats.entries_unreclaimable += held.len();
-        Ok(stats)
+        ))
     }
 
     /// Per entry, the bytes of blobs it holds the last reference to that a
     /// live file outside the store (a clone or hardlink in a target
-    /// directory) holds as well. Evicting the entry would unlink those
-    /// names and free nothing (kunobi-ninja/kache#725), so a size-driven
-    /// sweep counts them apart instead of evicting everything else trying to
-    /// get under a budget they keep it over (kunobi-ninja/kache#1206).
+    /// directory) holds as well. Unlinking those names frees no disk blocks.
+    /// An entry that also owns private blobs can still reclaim their bytes.
     ///
     /// Empty under `gc_evict_shared`, which evicts such entries anyway.
     fn held_by_live_files(
         &self,
         candidates: &[crate::eviction::EntryFeatures],
-    ) -> Result<std::collections::HashMap<String, u64>> {
-        let mut held = std::collections::HashMap::new();
+    ) -> Result<HeldByLiveFiles> {
+        let mut held = HeldByLiveFiles::default();
         if self.config.gc_evict_shared {
             return Ok(held);
         }
@@ -5646,9 +6822,24 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             })
             .collect::<Vec<_>>()
         };
-        for (key, hash, size, _, _) in last_refs {
-            if crate::filesystem::blob_has_external_retainer(&self.blob_path(&hash)) {
-                *held.entry(key).or_insert(0) += size.max(0) as u64;
+        let paths: Vec<PathBuf> = last_refs
+            .iter()
+            .map(|(_, hash, _, _, _)| self.blob_path(hash))
+            .collect();
+        let retained = probe_external_retainers(&paths);
+        // Only entries with external retainers need a map entry. A large
+        // store may have many private blobs and no retained ones.
+        for ((key, _, size, _, _), retained) in last_refs.iter().zip(&retained) {
+            if *retained {
+                *held.refused.entry(key.clone()).or_default() += (*size).max(0) as u64;
+            }
+        }
+        for ((key, _, size, _, _), retained) in last_refs.into_iter().zip(retained) {
+            if !retained
+                && size > 0
+                && let Some(bytes) = held.refused.remove(&key)
+            {
+                held.partly.insert(key, bytes);
             }
         }
         Ok(held)
@@ -5666,6 +6857,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         self.evict_for(SweepOrigin::Requested)
     }
 
+    fn revision_pressure_policy(&self) -> Result<crate::eviction::RevisionPressurePolicy> {
+        // Retain normal priority for the two newest versions and timestamp
+        // ties. The inner lookup uses idx_entries_crate_unit.
+        let mut stmt = self.db.prepare(
+            "SELECT e.cache_key FROM entries e
+              WHERE e.size >= ?1 AND e.committed = 1 AND e.profile = 'dev'
+                AND e.unit_id <> '' AND e.registry_package IS NULL AND e.hit_count = 0
+                AND EXISTS (
+                    SELECT 1 FROM entries n
+                     WHERE n.crate_name = e.crate_name AND n.unit_id = e.unit_id
+                       AND n.committed = 1 AND n.profile = 'dev'
+                       AND n.registry_package IS NULL AND n.created_at > e.created_at
+                     LIMIT 1 OFFSET 1)",
+        )?;
+        let superseded = stmt
+            .query_map([crate::eviction::LARGE_REVISION_BYTES], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(crate::eviction::RevisionPressurePolicy { superseded })
+    }
+
     /// [`Self::evict`] for a sweep started by `origin`.
     pub fn evict_for(&self, origin: SweepOrigin) -> Result<GcStats> {
         self.refuse_write("evict")?;
@@ -5680,18 +6891,22 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             return Ok(GcStats::default());
         }
 
-        // The ranking is computed once and walked while deleting: each entry's
-        // score is independent of the others, so the order stays valid as rows
-        // disappear. The walk subtracts the bytes each removal actually freed
+        // Rank once using the revisions present before the sweep. The walk
+        // subtracts the bytes each removal actually freed
         // (last-reference blobs), so the stop condition tracks the physical
         // store without re-querying. A removal that frees less than its
         // ranked `reclaimable_bytes` promised (a twin evicted earlier in the
         // same sweep) only makes the sweep continue longer — never stop early.
-        self.evict_with(
-            &crate::eviction::SizePressurePolicy,
+        // An automatic sweep evicts only while the store's own part, as the
+        // probe measures it, is over the trigger; a requested one keeps the
+        // band.
+        self.evict_with_stop(
+            &self.revision_pressure_policy()?,
             Some((size_before, target)),
+            (origin == SweepOrigin::Automatic).then_some(self.config.max_size),
             true,
             origin,
+            &mut || false,
         )
     }
 
@@ -5705,7 +6920,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             return Ok(GcStats::default());
         }
         self.evict_with_stop(
-            &crate::eviction::SizePressurePolicy,
+            &self.revision_pressure_policy()?,
+            None,
             None,
             false,
             SweepOrigin::Automatic,
@@ -5755,7 +6971,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             None,
             None,
             &durable_upload_keys,
-            &std::collections::HashMap::new(),
+            &HeldByLiveFiles::default(),
             &mut || false,
         ))
     }
@@ -6043,10 +7259,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Record the entries the shadow policy would have evicted in this sweep
     /// that the live one kept (kunobi-ninja/kache#594). A key already
-    /// recorded keeps its first sweep. Best-effort, like
-    /// [`Self::record_tombstone`].
+    /// recorded against the same live policy keeps its first sweep.
+    /// Best-effort, like [`Self::record_tombstone`].
     fn record_shadow_victims(
         &self,
+        live_policy: &str,
         policy: &str,
         swept_at: &str,
         victims: &[&crate::eviction::EntryFeatures],
@@ -6058,9 +7275,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let tx = self.db.unchecked_transaction()?;
             {
                 let mut insert = tx.prepare(
-                    "INSERT OR IGNORE INTO shadow_victims
-                        (cache_key, swept_at, shadow_policy, size, hit_count, compile_time_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO shadow_victims
+                        (cache_key, swept_at, shadow_policy, size, hit_count, compile_time_ms,
+                         live_policy)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(cache_key) DO UPDATE SET
+                        swept_at = excluded.swept_at,
+                        shadow_policy = excluded.shadow_policy,
+                        size = excluded.size,
+                        hit_count = excluded.hit_count,
+                        compile_time_ms = excluded.compile_time_ms,
+                        live_policy = excluded.live_policy
+                     WHERE shadow_victims.live_policy <> excluded.live_policy",
                 )?;
                 for victim in victims {
                     insert.execute(params![
@@ -6070,6 +7296,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         victim.size,
                         victim.hit_count,
                         victim.compile_time_ms,
+                        live_policy,
                     ])?;
                 }
             }
@@ -6081,7 +7308,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// What each policy's evictions cost in later recompilation, over the
-    /// sweeps both sides were recorded for (kunobi-ninja/kache#594).
+    /// sweeps of the current live policy that both sides were recorded for
+    /// (kunobi-ninja/kache#594).
     ///
     /// The live side is every shadowed tombstone since the first recorded
     /// shadow victim. The shadow side is the tombstones it agreed with plus
@@ -6092,10 +7320,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// unknown cost are left out, as in [`Self::shadow_demand_split`].
     pub fn shadow_counterfactual(&self) -> Result<ShadowCounterfactual> {
         let row = self.db.query_row(
-            "WITH since AS (SELECT MIN(swept_at) AS t FROM shadow_victims),
+            "WITH shadowed AS (SELECT * FROM shadow_victims WHERE live_policy = ?1),
+             since AS (SELECT MIN(swept_at) AS t FROM shadowed),
              live AS (
                 SELECT * FROM eviction_tombstones
-                 WHERE shadow_policy = 'value-density' AND compile_time_ms > 0
+                 WHERE policy = ?1
+                   AND shadow_policy = 'value-density' AND compile_time_ms > 0
                    AND evicted_at >= (SELECT t FROM since)
              ),
              own AS (
@@ -6103,7 +7333,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                        (COALESCE(e.hit_count, 0) > sv.hit_count
                         OR COALESCE(t.hit_count, 0) > sv.hit_count
                         OR t.demanded_at IS NOT NULL) AS demanded
-                  FROM shadow_victims sv
+                  FROM shadowed sv
                   LEFT JOIN entries e ON e.cache_key = sv.cache_key
                   LEFT JOIN eviction_tombstones t
                          ON t.cache_key = sv.cache_key AND t.evicted_at >= sv.swept_at
@@ -6115,17 +7345,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 (SELECT COALESCE(SUM(compile_time_ms), 0) FROM live WHERE demanded_at IS NOT NULL),
                 (SELECT COUNT(*) FROM live
                   WHERE shadow_would_evict = 1
-                    AND cache_key NOT IN (SELECT cache_key FROM shadow_victims))
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
                   + (SELECT COUNT(*) FROM own),
                 (SELECT COALESCE(SUM(size), 0) FROM live
                   WHERE shadow_would_evict = 1
-                    AND cache_key NOT IN (SELECT cache_key FROM shadow_victims))
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
                   + (SELECT COALESCE(SUM(size), 0) FROM own),
                 (SELECT COALESCE(SUM(compile_time_ms), 0) FROM live
                   WHERE shadow_would_evict = 1 AND demanded_at IS NOT NULL
-                    AND cache_key NOT IN (SELECT cache_key FROM shadow_victims))
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
                   + (SELECT COALESCE(SUM(compile_time_ms), 0) FROM own WHERE demanded)",
-            [],
+            [crate::eviction::SIZE_PRESSURE_POLICY],
             |row| {
                 let count = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
                 Ok(ShadowCounterfactual {
@@ -6192,17 +7422,72 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ///
     /// Run from the GC sweep. A tombstone's value is the demand signal in the
     /// window after eviction; past that it is only taking up space.
+    ///
+    /// Neither table has an SQL index on its stamp, so finding the old rows
+    /// reads the whole table. That read runs outside a write transaction,
+    /// and the rows then go by key, a short transaction at a time
+    /// ([`PRUNE_LOCK_HOLD`]), each after the write lock was left free for
+    /// [`PRUNE_LOCK_GAP`], so puts get the lock while a long prune runs.
     pub fn prune_tombstones(&self, keep_days: u64) -> Result<usize> {
         self.refuse_write("prune tombstones")?;
         let cutoff = format!("-{keep_days} days");
-        let removed = self.db.execute(
-            "DELETE FROM eviction_tombstones WHERE evicted_at < datetime('now', ?1)",
-            params![cutoff],
-        )?;
-        self.db.execute(
-            "DELETE FROM shadow_victims WHERE swept_at < datetime('now', ?1)",
-            params![cutoff],
-        )?;
+        let removed = self.prune_rows_older_than("eviction_tombstones", "evicted_at", &cutoff)?;
+        self.prune_rows_older_than("shadow_victims", "swept_at", &cutoff)?;
+        Ok(removed)
+    }
+
+    /// Delete the rows of `table` whose `stamp` is older than `cutoff` (an
+    /// SQLite date modifier).
+    fn prune_rows_older_than(&self, table: &str, stamp: &str, cutoff: &str) -> Result<usize> {
+        let keys = self.keys_older_than(table, stamp, cutoff)?;
+        self.delete_old_rows_by_key(table, stamp, &keys, cutoff)
+    }
+
+    /// The keys of `table` whose `stamp` is older than `cutoff`, read
+    /// without the write lock.
+    fn keys_older_than(&self, table: &str, stamp: &str, cutoff: &str) -> Result<Vec<String>> {
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT cache_key FROM {table} WHERE {stamp} < datetime('now', ?1)"
+        ))?;
+        let keys = stmt
+            .query_map(params![cutoff], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    /// Delete `keys` from `table`, each only while its `stamp` is still older
+    /// than `cutoff`: a key evicted again since the read has a fresh row,
+    /// which stays. Leaves the write lock free for [`PRUNE_LOCK_GAP`] before
+    /// each transaction and commits after [`PRUNE_LOCK_HOLD`].
+    fn delete_old_rows_by_key(
+        &self,
+        table: &str,
+        stamp: &str,
+        keys: &[String],
+        cutoff: &str,
+    ) -> Result<usize> {
+        let delete =
+            format!("DELETE FROM {table} WHERE cache_key = ?1 AND {stamp} < datetime('now', ?2)");
+        let mut removed = 0;
+        let mut keys = keys.iter().peekable();
+        while keys.peek().is_some() {
+            std::thread::sleep(PRUNE_LOCK_GAP);
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let started = std::time::Instant::now();
+            {
+                let mut stmt = tx.prepare_cached(&delete)?;
+                for key in keys.by_ref() {
+                    removed += stmt.execute(params![key, cutoff])?;
+                    if started.elapsed() >= PRUNE_LOCK_HOLD {
+                        break;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
         Ok(removed)
     }
 
@@ -6246,8 +7531,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 COUNT(CASE WHEN shadow_would_evict = 0 THEN 1 END),
                 COUNT(CASE WHEN shadow_would_evict = 0 AND demanded_at IS NOT NULL THEN 1 END)
              FROM eviction_tombstones
-             WHERE shadow_policy = 'value-density' AND compile_time_ms > 0",
-            [],
+             WHERE policy = ?1 AND shadow_policy = 'value-density' AND compile_time_ms > 0",
+            [crate::eviction::SIZE_PRESSURE_POLICY],
             |row| {
                 Ok(ShadowDemandSplit {
                     agreed: row.get::<_, i64>(0)?.max(0) as usize,
@@ -6524,29 +7809,39 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             hook();
         }
 
-        // Eviction only: refuse to drop an entry whose last-ref blobs are
+        // Eviction only: refuse to drop an entry whose last-ref blobs are all
         // still cloned into a worktree (kunobi-ninja/kache#725). Unlinking
-        // those names frees no disk and destroys a still-usable hit.
+        // those names frees no disk and destroys a still-usable hit. An entry
+        // that also holds the last reference to a blob nothing else keeps is
+        // removed: refusing it would strand those bytes, and a size sweep
+        // over its budget would find nothing to evict.
         // Explicit `remove_entry` (purge / doctor) passes `skip_if_idle_lt =
         // None` and still unlinks. The filesystem probe runs before the write
         // lock is taken: the lock does not stop a restore from linking a
         // blob, so probing under it adds no safety and keeps builds waiting.
-        let retained_blobs: Vec<(&str, i64)> =
-            if skip_if_idle_lt.is_some() && !self.config.gc_evict_shared {
-                let mut held_refs: std::collections::HashMap<&str, i64> =
-                    std::collections::HashMap::new();
-                for hash in &hashes {
-                    *held_refs.entry(hash.as_str()).or_insert(0) += 1;
-                }
-                held_refs
-                    .into_iter()
-                    .filter(|(hash, _)| {
-                        crate::filesystem::blob_has_external_retainer(&self.blob_path(hash))
-                    })
-                    .collect()
+        let probed_blobs: Vec<(&str, i64, bool)> = if skip_if_idle_lt.is_some()
+            && !self.config.gc_evict_shared
+        {
+            let mut refs: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+            for hash in &hashes {
+                *refs.entry(hash.as_str()).or_insert(0) += 1;
+            }
+            let probed: Vec<(&str, i64, bool)> = refs
+                .into_iter()
+                .map(|(hash, refs)| {
+                    let retained =
+                        crate::filesystem::blob_has_external_retainer(&self.blob_path(hash));
+                    (hash, refs, retained)
+                })
+                .collect();
+            if probed.iter().any(|(_, _, retained)| *retained) {
+                probed
             } else {
                 Vec::new()
-            };
+            }
+        } else {
+            Vec::new()
+        };
 
         // IMMEDIATE takes the write lock before the first read. A DEFERRED
         // transaction would read first and upgrade to a writer at the DELETE,
@@ -6558,6 +7853,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let locked_at = std::time::Instant::now();
 
         // Active-pin guard (kunobi-ninja/kache#326, #182): bail out — under
         // the write lock, before any decrement or unlink — if the entry was
@@ -6576,15 +7872,30 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
 
-        // A blob found retained above blocks the removal only while this
-        // entry holds its last references, and that needs the lock.
-        for (hash, held) in retained_blobs {
-            let rc: i64 = tx.query_row(
-                "SELECT refcount FROM blobs WHERE hash = ?1",
-                params![hash],
-                |row| row.get(0),
-            )?;
-            if holds_last_reference(rc, held) {
+        // Which last references this entry holds needs the lock: the removal
+        // is refused only when every one of them is retained outside.
+        if !probed_blobs.is_empty() {
+            let mut refs_and_size =
+                tx.prepare_cached("SELECT refcount, size FROM blobs WHERE hash = ?1")?;
+            let mut only_retained = false;
+            for (hash, refs, retained) in probed_blobs {
+                let Some((rc, size)) = refs_and_size
+                    .query_row([hash], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                if holds_last_reference(rc, refs) {
+                    if !retained && size > 0 {
+                        only_retained = false;
+                        break;
+                    }
+                    only_retained |= retained;
+                }
+            }
+            if only_retained {
                 return Ok(RemovalAttempt::Unreclaimable);
             }
         }
@@ -6670,6 +7981,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // rebuild reclaims it) or orphaned blob files (the orphan sweep
         // reclaims those), never a live row without its files.
         tx.commit()?;
+        reclaim.write_lock_held = locked_at.elapsed();
 
         // Cleanup pass: a second short transaction whose only purpose is the
         // write lock. Serializing the filesystem deletions against same-key
@@ -6694,7 +8006,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             |row| row.get(0),
         )?;
 
-        if republished == 0 {
+        // What the pass takes out of the store's names, removed from disk once
+        // the lock is free again (see [`EvictedTrash`]).
+        let mut trash = EvictedTrash::new(&self.config.store_dir());
+        if republished == 0 && !trash.take(&entry_dir) {
             // Remove the entry directory (just meta.json in new format, may
             // have artifacts in legacy entries). Windows can surface external
             // interference as delete-pending errors (sharing violations from
@@ -6752,13 +8067,16 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 let blob = self.blob_path(&hash);
                 let disk =
                     crate::filesystem::blob_reclaimable_bytes(&blob).unwrap_or(size.max(0) as u64);
-                unlink_blob(&blob);
+                if !trash.take(&blob) {
+                    unlink_blob(&blob);
+                }
                 reclaim.freed_bytes += size.max(0) as u64;
                 reclaim.disk_bytes_reclaimed += disk;
                 reclaim.blobs_unlinked += 1;
             }
         }
         cleanup_tx.commit()?;
+        trash.empty();
 
         // The key's lock file outlives its entry, and only the full GC's
         // capped sweep removed it. Remove it here by the sweep's rules,
@@ -7161,9 +8479,69 @@ fn finish_transaction(db: &rusqlite::Connection, succeeded: bool) -> Result<()> 
     }
     Ok(())
 }
+
+/// Probe each blob for a live file outside the store holding its blocks.
+/// A sweep probes every last-reference blob of the store, each probe a
+/// filesystem round trip; spread over a few threads the sweep holds
+/// `gc.lock` for a fraction of the time.
+fn probe_external_retainers(paths: &[PathBuf]) -> Vec<bool> {
+    const MAX_PROBE_THREADS: usize = 8;
+    const MIN_PROBES_PER_THREAD: usize = 256;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_PROBE_THREADS)
+        .min(paths.len().div_ceil(MIN_PROBES_PER_THREAD))
+        .max(1);
+    if threads == 1 {
+        return paths
+            .iter()
+            .map(|path| crate::filesystem::blob_has_external_retainer(path))
+            .collect();
+    }
+    let chunk = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = paths
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| crate::filesystem::blob_has_external_retainer(path))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests;
 
 #[path = "store/compiler_gc.rs"]
 mod compiler_gc;
 pub use compiler_gc::CompilerEntries;
+
+/// Each `<name>@<version>` a `Cargo.lock` lists; `None` when it does not
+/// parse or lists nothing.
+fn locked_packages(lockfile: &str) -> Option<Vec<String>> {
+    let lock = lockfile.parse::<toml::Table>().ok()?;
+    let packages: Vec<String> = lock
+        .get("package")?
+        .as_array()?
+        .iter()
+        .filter_map(|package| {
+            let name = package.get("name")?.as_str()?;
+            let version = package.get("version")?.as_str()?;
+            Some(format!("{name}@{version}"))
+        })
+        .collect();
+    (!packages.is_empty()).then_some(packages)
+}

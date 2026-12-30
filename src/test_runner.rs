@@ -27,6 +27,8 @@ use std::time::Duration;
 use crate::scheduler::{self, TestWant};
 
 mod delegate;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod usage;
 #[cfg(unix)]
 pub(crate) use delegate::runner_var;
 
@@ -98,6 +100,29 @@ fn binary_label(binary: &OsStr) -> String {
     }
 }
 
+/// The directory the binary runs from: removing any target that holds it
+/// would take the binary and the files it reads beside it.
+fn binary_scope(binary: &OsStr) -> crate::target_use::Scope {
+    use crate::target_use::Scope;
+    let path = Path::new(binary);
+    // CreateProcess can append .exe when the supplied name lacks an extension.
+    #[cfg(windows)]
+    if path.extension().is_none() {
+        return Scope::Everything;
+    }
+    let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return Scope::Everything;
+    };
+    let Ok(real) = path.canonicalize() else {
+        return Scope::Everything;
+    };
+    let Some(real_dir) = real.parent() else {
+        return Scope::Everything;
+    };
+    // The launcher can be a symlink into another target. Keep both directories.
+    Scope::within([dir.to_owned(), real_dir.to_owned()])
+}
+
 /// Run `args` (the test binary, then its arguments) and return the exit code
 /// for the runner. Returns only when the binary could not be run or has
 /// exited; a binary killed by a signal kills the runner with it.
@@ -122,7 +147,14 @@ pub fn run(args: &[OsString]) -> i32 {
     let cache_dir = config.as_ref().map(|config| config.cache_dir.as_path());
     let test_args = args[1..].iter().map(OsString::as_os_str);
     let target_use = match cache_dir
-        .map(|dir| crate::target_use::shared_for(dir, &binary_label(&args[0]), test_args))
+        .map(|dir| {
+            let scope = if crate::target_use::SCOPED_LOCKS {
+                binary_scope(&args[0])
+            } else {
+                crate::target_use::Scope::Everything
+            };
+            crate::target_use::shared_for(dir, &scope, &binary_label(&args[0]), test_args)
+        })
         .transpose()
     {
         Ok(lease) => lease,
@@ -131,10 +163,8 @@ pub fn run(args: &[OsString]) -> i32 {
             return RUN_FAILED;
         }
     };
-    let scheduler_dir = config
-        .as_ref()
-        .filter(|config| config.scheduler)
-        .map(|config| config.cache_dir.as_path());
+    let scheduling = config.as_ref().filter(|config| config.scheduler);
+    let scheduler_dir = scheduling.map(|config| config.cache_dir.as_path());
     let prefix = match delegate::prefix() {
         Ok(prefix) => prefix,
         Err(error) => {
@@ -144,10 +174,18 @@ pub fn run(args: &[OsString]) -> i32 {
     };
     let marker = (!prefix.is_empty()).then(|| delegate::delegate_marker(&prefix));
     let command = [prefix, args.to_vec()].concat();
-    match (scheduler_dir, plan(args, &env, scheduler_dir)) {
-        (Some(cache_dir), Plan::Schedule { key, want }) => {
+    match (scheduling, plan(args, &env, scheduler_dir)) {
+        (Some(config), Plan::Schedule { key, want }) => {
             let _target_use = target_use;
-            run_scheduled(&command, marker, cache_dir, &env, &key, want)
+            // The lease wait follows the pressure ceiling only with the experiment on,
+            // and the pressure check applies to it as to a compile.
+            let _pressure = scheduler::pressure::InvocationPressureScope::enter(
+                config.scheduler_memory_pressure,
+            );
+            let _tests = scheduler::pressure::TestPressureScope::enter(
+                config.scheduler_test_memory_pressure,
+            );
+            run_scheduled(&command, marker, config, &env, &key, want)
         }
         _ => match target_use {
             Some(lease) => run_protected(&command, marker, lease),
@@ -252,12 +290,14 @@ fn positive(value: &str) -> Option<u32> {
     value.parse().ok().filter(|threads| *threads > 0)
 }
 
-/// How long to wait for a lease before running without one.
-pub(crate) fn wait_budget(env: &TestEnv) -> Duration {
+/// How long to wait for a lease before running without one; `None` waits
+/// until granted. Under nextest a finite wait is capped at `NEXTEST_WAIT`.
+pub(crate) fn wait_budget(env: &TestEnv, config: &crate::config::Config) -> Option<Duration> {
+    let limit = config.scheduler_wait_limit();
     if env.nextest_mode.is_some() {
-        NEXTEST_WAIT
+        limit.map(|limit| limit.min(NEXTEST_WAIT))
     } else {
-        scheduler::WAIT_TIMEOUT
+        limit
     }
 }
 
@@ -337,21 +377,26 @@ fn exec(args: &[OsString], marker: Option<String>) -> i32 {
     }
 }
 
-/// Run the binary under a test lease, then record its peak RSS.
+/// Run the binary under a test lease, then record its peak RSS. While it
+/// runs, the lease shrinks to the slots it uses (see [`usage`]), never below
+/// the slots its memory takes.
 fn run_scheduled(
     args: &[OsString],
     marker: Option<String>,
-    cache_dir: &Path,
+    config: &crate::config::Config,
     env: &TestEnv,
     key: &str,
     want: TestWant,
 ) -> i32 {
     let lease = scheduler::acquire_test_lease(
-        cache_dir,
+        &config.cache_dir,
         scheduler::default_pool_size(),
         want,
-        wait_budget(env),
+        wait_budget(env, config),
     );
+    if let Err(error) = crate::invocation::process::check() {
+        return run_failed(&args[0], &error);
+    }
     let mut command = test_command(args, marker);
     if let Some(lease) = &lease {
         command.envs(lease_env(want, lease.marker_path(), lease.held()));
@@ -361,9 +406,21 @@ fn run_scheduled(
         Err(error) => return run_failed(&args[0], &error),
     };
     signals::forward_to(child.id());
-    let status = child.wait();
-    drop(lease);
-    scheduler::record_test_rss(cache_dir, key);
+    let status = match lease {
+        Some(mut lease) => {
+            lease.name_holder(&Path::new(&args[0]).to_string_lossy());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                usage::wait(&mut child, lease, want)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                child.wait()
+            }
+        }
+        None => child.wait(),
+    };
+    scheduler::record_test_rss(&config.cache_dir, key);
     match status {
         Ok(status) => finish(exit_disposition(status.code(), signals::of(&status))),
         Err(error) => run_failed(&args[0], &error),
@@ -488,6 +545,31 @@ mod tests {
         ] {
             assert!(!is_help_flag(OsStr::new(binary)), "{binary}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_symlink_keeps_both_binary_directories() {
+        use crate::target_use::Scope;
+        let temp = tempfile::tempdir().unwrap();
+        let launch = temp.path().join("launch");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&launch).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let program = target.join("test");
+        std::fs::write(&program, "").unwrap();
+        let link = launch.join("test");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        assert_eq!(
+            binary_scope(link.as_os_str()),
+            Scope::within([launch, target])
+        );
+        std::fs::remove_file(program).unwrap();
+        assert_eq!(binary_scope(link.as_os_str()), Scope::Everything);
+        assert_eq!(binary_scope(OsStr::new("test")), Scope::Everything);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        assert_eq!(binary_scope(link.as_os_str()), Scope::Everything);
     }
 
     #[test]
@@ -748,13 +830,24 @@ mod tests {
     }
 
     #[test]
-    fn wait_budget_is_shorter_under_nextest() {
-        assert_eq!(wait_budget(&env()), scheduler::WAIT_TIMEOUT);
+    fn wait_budget_follows_the_scheduler_limit_and_the_nextest_cap() {
         let nextest = TestEnv {
             nextest_mode: Some("process-per-test".into()),
             ..env()
         };
-        assert_eq!(wait_budget(&nextest), Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let with = |secs: u64| crate::config::Config {
+            scheduler_wait_timeout_secs: secs,
+            ..crate::test_support::test_config(dir.path().to_path_buf())
+        };
+        let secs = Duration::from_secs;
+        let defaults = crate::test_support::test_config(dir.path().to_path_buf());
+        assert_eq!(wait_budget(&env(), &defaults), Some(secs(1800)));
+        assert_eq!(wait_budget(&env(), &with(45)), Some(secs(45)));
+        assert_eq!(wait_budget(&env(), &with(0)), None);
+        assert_eq!(wait_budget(&nextest, &defaults), Some(secs(120)));
+        assert_eq!(wait_budget(&nextest, &with(45)), Some(secs(45)));
+        assert_eq!(wait_budget(&nextest, &with(0)), None);
     }
 
     #[test]

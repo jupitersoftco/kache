@@ -253,6 +253,14 @@ fn selection_lines(selection: &kache_shims::Selection) -> Vec<String> {
     lines
 }
 
+pub(crate) fn finish_launchd_reload(reload: bool, job: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        !(reload && job == Some(LABEL)),
+        "configuration changed, requesting restart from launchd"
+    );
+    Ok(())
+}
+
 /// Render the launchd plist that runs `exe daemon run` with the given log paths.
 /// Pure (no I/O) so the generated XML is unit-testable without touching launchd.
 fn launchd_plist_content(
@@ -617,6 +625,9 @@ pub(crate) fn manages_instance_until(
     config: &crate::config::Config,
     deadline: std::time::Instant,
 ) -> Result<bool> {
+    let Ok(requested_socket) = config.available_socket_path() else {
+        return Ok(false);
+    };
     let Some(service) = service_file_path().filter(|path| path.is_file()) else {
         return Ok(false);
     };
@@ -626,7 +637,7 @@ pub(crate) fn manages_instance_until(
         let Some(socket) = systemd_environment::socket(&service, budget) else {
             return Ok(false);
         };
-        Ok(canonical_or_original(&config.socket_path()) == canonical_or_original(&socket))
+        Ok(canonical_or_original(&requested_socket) == canonical_or_original(&socket))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -635,27 +646,72 @@ pub(crate) fn manages_instance_until(
         // ambiguous without a manager-specific environment probe.
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         let xdg = std::env::var_os("XDG_CONFIG_HOME");
-        let host = std::env::var_os("KACHE_HOST_CONFIG");
-        if unknown_non_linux_environment(&home, xdg.as_deref(), host.as_deref()) {
+        if unknown_non_linux_environment(&home, xdg.as_deref()) {
             return Ok(false);
         }
-        configured_instance_matches(
-            &config.socket_path(),
+        let Some(default_host) = crate::config::default_host_config_path() else {
+            return Ok(false);
+        };
+        let host = std::env::var_os("KACHE_HOST_CONFIG");
+        login_service_instance_matches(
+            &requested_socket,
             crate::config::default_cache_dir(),
-            std::iter::once(PathBuf::from(crate::config::HOST_CONFIG_PATH))
-                .chain(std::iter::once(crate::config::config_file_path())),
+            default_host,
+            host.as_deref(),
+            crate::config::config_file_path(),
         )
     }
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
-fn unknown_non_linux_environment(
-    home: &Path,
-    xdg: Option<&std::ffi::OsStr>,
-    host: Option<&std::ffi::OsStr>,
-) -> bool {
+fn unknown_non_linux_environment(home: &Path, xdg: Option<&std::ffi::OsStr>) -> bool {
     xdg.is_some_and(|path| Path::new(path) != home.join(".config"))
-        || host.is_some_and(|path| !path.is_empty())
+}
+
+/// Whether the login service runs the requested instance, read from the
+/// service's default host file and its user config. A build's
+/// `KACHE_HOST_CONFIG` may or may not be set where the service manager
+/// starts the daemon too, so a host file the build names counts only when the
+/// service runs the same instance with it as without it: for example, when
+/// neither it nor the default host file sets a store or runtime directory
+/// the user config leaves unset.
+#[cfg(any(test, not(target_os = "linux")))]
+fn login_service_instance_matches(
+    requested_socket: &Path,
+    store: PathBuf,
+    default_host: PathBuf,
+    build_host: Option<&std::ffi::OsStr>,
+    service_config: PathBuf,
+) -> Result<bool> {
+    if !configured_instance_matches(
+        requested_socket,
+        store.clone(),
+        [default_host, service_config.clone()],
+    )? {
+        return Ok(false);
+    }
+    let Some(build_host) = build_host else {
+        return Ok(true);
+    };
+    // An empty override disables the host layer for the build.
+    if build_host.is_empty() {
+        return configured_instance_matches(requested_socket, store, [service_config]);
+    }
+    // The service's working directory is unknown, so a relative path names
+    // no file in particular.
+    let Some(build_host) = build_host
+        .to_str()
+        .map(crate::config::shellexpand)
+        .filter(|path| path.is_absolute())
+    else {
+        return Ok(false);
+    };
+    // A build ignores a host file it cannot read or parse, and so does a
+    // service that is given one; either way the answer is unverified.
+    Ok(
+        configured_instance_matches(requested_socket, store, [build_host, service_config])
+            .unwrap_or(false),
+    )
 }
 
 /// Where a daemon started for this instance writes the error that stops it
@@ -740,7 +796,21 @@ fn configured_instance_matches(
             }
         }
     }
-    let socket = runtime.unwrap_or(store).join("daemon.sock");
+    let socket = match runtime {
+        // This probe does not know the login service's working directory.
+        // Resolving a relative store in the caller's cwd can identify a different daemon.
+        #[cfg(unix)]
+        None if !store.is_absolute() => return Ok(false),
+        #[cfg(unix)]
+        None => match kache_config::config::unix_ipc::shared_store_socket(&store) {
+            Ok(Some(socket)) => socket,
+            Ok(None) => crate::config::default_daemon_socket(&store, &store, None),
+            Err(_) => return Ok(false),
+        },
+        other => {
+            crate::config::default_daemon_socket(&store, other.as_deref().unwrap_or(&store), None)
+        }
+    };
     Ok(canonical_or_original(requested_socket) == canonical_or_original(&socket))
 }
 
@@ -876,6 +946,7 @@ fn start_scheduled_task(
 
 /// Bound the manager client process, preserving a capped diagnostic on failure.
 /// Killing a timed-out client does not undo a manager operation already accepted.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 fn command_output_until(
     command: &mut std::process::Command,
     deadline: std::time::Instant,
@@ -1364,26 +1435,131 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn private_host_and_xdg_overrides_do_not_prove_non_linux_ownership() {
+    fn a_private_xdg_override_does_not_prove_non_linux_ownership() {
         use std::ffi::OsStr;
         let home = Path::new("/home/alice");
         let normal = home.join(".config");
-        assert!(!unknown_non_linux_environment(home, None, None));
+        assert!(!unknown_non_linux_environment(home, None));
         assert!(!unknown_non_linux_environment(
             home,
-            Some(normal.as_os_str()),
-            Some(OsStr::new(""))
+            Some(normal.as_os_str())
         ));
         assert!(unknown_non_linux_environment(
             home,
-            Some(OsStr::new("/private/config")),
-            None
+            Some(OsStr::new("/private/config"))
         ));
-        assert!(unknown_non_linux_environment(
-            home,
-            None,
-            Some(OsStr::new("/private/host.toml"))
+    }
+
+    /// The service's own files for `login_service_instance_matches`: a
+    /// default host file and a user config that pins the runtime directory,
+    /// so the socket is the same on every platform.
+    struct ServiceFiles {
+        root: tempfile::TempDir,
+        store: PathBuf,
+        default_host: PathBuf,
+        service_config: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl ServiceFiles {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let store = root.path().join("store");
+            let runtime = root.path().join("runtime");
+            let service_config = root.path().join("home/.config/kache/config.toml");
+            std::fs::create_dir_all(service_config.parent().unwrap()).unwrap();
+            std::fs::write(
+                &service_config,
+                format!("[cache]\nruntime_dir = {:?}\n", runtime.to_str().unwrap()),
+            )
+            .unwrap();
+            Self {
+                default_host: root.path().join("etc/kache/config.toml"),
+                socket: runtime.join("daemon.sock"),
+                store,
+                service_config,
+                root,
+            }
+        }
+
+        fn build_host(&self, text: &str) -> PathBuf {
+            let path = self.root.path().join("build-host.toml");
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn matches(&self, socket: &Path, build_host: Option<&std::ffi::OsStr>) -> bool {
+            login_service_instance_matches(
+                socket,
+                self.store.clone(),
+                self.default_host.clone(),
+                build_host,
+                self.service_config.clone(),
+            )
+            .unwrap()
+        }
+    }
+
+    /// A build can point `KACHE_HOST_CONFIG` at a file that moves neither the
+    /// store nor the runtime directory, such as the user's own config. The
+    /// socket it asks for is still the service's, so the service starts the
+    /// daemon, not the build.
+    #[test]
+    fn a_host_override_that_keeps_the_instance_leaves_it_to_the_login_service() {
+        let files = ServiceFiles::new();
+        let host = files.build_host("[cache]\nlocal_max_size = \"1GiB\"\n");
+        assert!(files.matches(&files.socket, None));
+        assert!(files.matches(&files.socket, Some(std::ffi::OsStr::new(""))));
+        assert!(files.matches(&files.socket, Some(host.as_os_str())));
+        // The user config itself as the host file, the same instance again.
+        assert!(files.matches(&files.socket, Some(files.service_config.as_os_str())));
+    }
+
+    /// A host file that moves the runtime directory names another instance
+    /// if the service never sees it, and the service's if it does. Kache
+    /// cannot tell which, so the build starts its daemon itself.
+    #[test]
+    fn a_host_override_that_moves_the_instance_is_not_the_login_services() {
+        let files = ServiceFiles::new();
+        let moved = files.root.path().join("moved");
+        let host = files.build_host(&format!(
+            "[cache]\nruntime_dir = {:?}\n",
+            moved.to_str().unwrap()
         ));
+        // The user config sets its own runtime directory over either host
+        // file, so the instance is the service's whichever one it reads.
+        assert!(files.matches(&files.socket, Some(host.as_os_str())));
+        // Without one in the user config, the host file decides.
+        let runtime = files.socket.parent().unwrap().to_str().unwrap();
+        std::fs::create_dir_all(files.default_host.parent().unwrap()).unwrap();
+        std::fs::write(
+            &files.default_host,
+            format!("[cache]\nruntime_dir = {runtime:?}\n"),
+        )
+        .unwrap();
+        std::fs::write(&files.service_config, "").unwrap();
+        assert!(files.matches(&files.socket, None));
+        assert!(!files.matches(&files.socket, Some(std::ffi::OsStr::new(""))));
+        assert!(!files.matches(&files.socket, Some(host.as_os_str())));
+        assert!(!files.matches(&moved.join("daemon.sock"), Some(host.as_os_str())));
+    }
+
+    #[test]
+    fn a_host_override_kache_cannot_read_from_the_service_is_not_the_login_services() {
+        let files = ServiceFiles::new();
+        let relative = std::ffi::OsStr::new("kache/host.toml");
+        assert!(!files.matches(&files.socket, Some(relative)));
+        let malformed = files.build_host("malformed = [");
+        assert!(!files.matches(&files.socket, Some(malformed.as_os_str())));
+        let missing = files.root.path().join("missing.toml");
+        assert!(files.matches(&files.socket, Some(missing.as_os_str())));
+    }
+
+    #[test]
+    fn another_requested_socket_is_not_the_login_services() {
+        let files = ServiceFiles::new();
+        let other = files.root.path().join("other/daemon.sock");
+        assert!(!files.matches(&other, None));
     }
 
     fn write_service_file(path: &Path, exe: &Path) {
@@ -1524,18 +1700,66 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_store_cannot_identify_the_login_service() {
+        let relative = Path::new(".");
+        let guessed = kache_config::config::unix_ipc::shared_store_socket(relative)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| crate::config::default_daemon_socket(relative, relative, None));
+        assert!(!configured_instance_matches(&guessed, relative.to_owned(), []).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_service_matches_the_shared_store_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let store = fixture.path().join("shared");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let socket = kache_config::config::unix_ipc::shared_store_socket(&store);
+        let store_socket = crate::config::default_daemon_socket(&store, &store, None);
+        if let Ok(Some(socket)) = socket {
+            assert!(configured_instance_matches(&socket, store.clone(), []).unwrap());
+        }
+        let blocked = fixture.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(
+            !configured_instance_matches(Path::new("/dev/null/d.sock"), blocked.join("store"), [])
+                .unwrap()
+        );
+        assert!(!configured_instance_matches(&store_socket, store.clone(), []).unwrap());
+        let file = fixture.path().join("explicit.toml");
+        std::fs::write(
+            &file,
+            format!("[cache]\nruntime_dir = {:?}\n", store.to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(configured_instance_matches(&store_socket, store, [file]).unwrap());
+    }
+
     #[test]
     fn login_service_configuration_distinguishes_missing_from_unreadable() {
         let root = tempfile::tempdir().unwrap();
         let store = root.path().join("cache");
         let file = root.path().join("config.toml");
         assert!(
-            configured_instance_matches(&store.join("daemon.sock"), store.clone(), [file.clone()])
-                .unwrap()
+            configured_instance_matches(
+                &crate::config::default_daemon_socket(&store, &store, None),
+                store.clone(),
+                [file.clone()]
+            )
+            .unwrap()
         );
         std::fs::create_dir(&file).unwrap();
-        let error =
-            configured_instance_matches(&store.join("daemon.sock"), store, [file]).unwrap_err();
+        let error = configured_instance_matches(
+            &crate::config::default_daemon_socket(&store, &store, None),
+            store,
+            [file],
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1576,7 +1800,7 @@ mod tests {
         // The user's own instance stays the service's.
         assert!(
             configured_instance_matches(
-                &service_store.join("daemon.sock"),
+                &crate::config::default_daemon_socket(&service_store, &service_store, None),
                 service_store,
                 [home.join(".config/kache/config.toml")]
             )
@@ -1596,7 +1820,12 @@ mod tests {
         );
         std::fs::write(&file, text).unwrap();
         assert!(
-            configured_instance_matches(&store.join("daemon.sock"), store.clone(), []).unwrap()
+            configured_instance_matches(
+                &crate::config::default_daemon_socket(&store, &store, None),
+                store.clone(),
+                []
+            )
+            .unwrap()
         );
         assert!(
             !configured_instance_matches(&configured.join("daemon.sock"), store.clone(), [])
@@ -1611,11 +1840,22 @@ mod tests {
             .unwrap()
         );
         assert!(
-            !configured_instance_matches(&store.join("daemon.sock"), store.clone(), [file.clone()])
-                .unwrap()
+            !configured_instance_matches(
+                &crate::config::default_daemon_socket(&store, &store, None),
+                store.clone(),
+                [file.clone()]
+            )
+            .unwrap()
         );
         std::fs::write(&file, "malformed = [").unwrap();
-        assert!(configured_instance_matches(&store.join("daemon.sock"), store, [file]).is_err());
+        assert!(
+            configured_instance_matches(
+                &crate::config::default_daemon_socket(&store, &store, None),
+                store,
+                [file]
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -1934,6 +2174,14 @@ WantedBy=default.target
     #[test]
     fn test_unit_name_constant() {
         assert_eq!(UNIT_NAME, "kache.service");
+    }
+
+    #[test]
+    fn launchd_restarts_only_its_own_config_reload() {
+        assert!(finish_launchd_reload(true, Some("ninja.kunobi.kache")).is_err());
+        assert!(finish_launchd_reload(false, Some(LABEL)).is_ok());
+        assert!(finish_launchd_reload(true, None).is_ok());
+        assert!(finish_launchd_reload(true, Some("another.job")).is_ok());
     }
 
     #[test]

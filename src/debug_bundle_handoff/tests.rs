@@ -400,6 +400,7 @@ fn request(config: &Config, staging: &Path) -> PublishRustcDebugRequest {
         profile: "dev".to_string(),
         rustc_identity: Some("1.95.0 (fixture)".to_string()),
         unit: Some("1234".to_string()),
+        package: None,
         stdout: String::new(),
         stderr: "warning: w\n".to_string(),
         compile_time_ms: 9,
@@ -856,6 +857,27 @@ fn a_hyphenated_bin_and_an_example_are_linked_where_cargo_links_them() {
 
 #[cfg(unix)]
 #[test]
+fn per_unit_bundles_are_linked_from_the_profile_only_for_the_matching_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("debug");
+    let unit = "build/my-bin/0123456789abcdef/out";
+    let installed = executable_at(&profile.join(unit), "my_bin", UUID);
+    executable_at(&profile, "my_bin", OTHER_UUID);
+    assert_eq!(uplift_bundle_link(&installed, &UUID).unwrap(), None);
+    executable_at(&profile, "my-bin", UUID);
+    let link = profile.join("my-bin.dSYM");
+    assert_eq!(
+        uplift_bundle_link(&installed, &UUID).unwrap(),
+        Some(link.clone())
+    );
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        Path::new(unit).join("my_bin.dSYM")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn only_an_uplifted_copy_of_the_same_link_is_linked() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("release");
@@ -971,6 +993,7 @@ fn entry_fields(cache_key: &str) -> EntryFields<'_> {
         profile: "dev",
         rustc_identity: Some("1.95.0 (fixture)"),
         unit: Some("1234"),
+        package: Some("demo@1.2.3"),
         stdout: "",
         stderr: "",
         compile_time_ms: 9,
@@ -1228,6 +1251,7 @@ fn a_processed_job_stores_one_entry_and_removes_its_directory() {
     let store = Store::open(&config).unwrap();
 
     let job = accepted_job_with_event(&fixture, &config);
+    assert_eq!(job.request.package.as_deref(), Some("demo@1.2.3"));
     let job_dir = job.dir.clone();
     assert_eq!(
         process_job(&daemon, &config, &store, job, &fake_dsymutil, NO_TIMEOUT),
@@ -1627,6 +1651,11 @@ async fn only_a_job_marked_for_the_remote_queues_its_upload() {
         .await
         .unwrap();
         assert_eq!(outcome, JobOutcome::Stored);
+        // Intake queues the intent asynchronously after publication.
+        assert_eq!(
+            daemon.upload_intake().drain(Duration::from_secs(30)).await,
+            0
+        );
         match uploads.try_recv() {
             Ok(queued) => {
                 assert!(marked, "a local-only entry was queued");
@@ -1679,6 +1708,7 @@ fn put_entry(store: &Store, dir: &Path, cache_key: &str) {
             "",
             1,
             None,
+            crate::store::PutSource::Owned,
         )
         .unwrap();
 }

@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::events::{self, BuildEvent};
 use crate::term::{self, Align};
-use crate::tui_sessions::{self, Analysis, Cause, Session};
+use crate::tui_sessions::{self, Analysis, Cause, SALT_OR_EXTRA_INPUTS, Session};
 use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
@@ -38,9 +38,32 @@ pub(crate) fn latest_builds<'a>(sessions: &'a [Session], root: Option<&str>) -> 
     Some(Builds { latest, earlier })
 }
 
-/// What would remove a cause, in one line.
-pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
+/// The final key proves the output matched a checkout path. It cannot
+/// tell us whether other inputs also changed.
+pub(crate) fn checkout_hint<'a>(events: impl Iterator<Item = &'a BuildEvent>) -> Option<String> {
+    let crates: std::collections::BTreeSet<_> = events
+        .filter(|event| {
+            matches!(
+                event.result,
+                events::EventResult::Miss | events::EventResult::Dup
+            )
+        })
+        .filter(|event| kache_format::is_checkout_key(&event.cache_key))
+        .map(|event| event.crate_name.as_str())
+        .collect();
+    (!crates.is_empty()).then(|| format!(
+        "{}: the output contains a checkout path. Kache uses a separate local key that other checkouts cannot reuse.",
+        crates.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// What would remove a cause, in one line. `recording` says that other misses
+/// of the build recorded their details, so `explain_miss` is on already.
+pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
     match cause {
+        Cause::StoreDeclined(_) => {
+            "`kache explain <crate>` shows why this compile was left out of the cache".to_string()
+        }
         Cause::StoreFailed(_) => {
             "the result could not be written; check free space and run `kache doctor`".to_string()
         }
@@ -56,15 +79,38 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
             "every crate built on {root} recompiled after it changed; an edit low in the dependency graph rebuilds the most"
         ),
         Cause::OwnInputs(groups) => {
-            let changed: Vec<&str> = groups.iter().map(|group| input_words(group)).collect();
-            format!(
-                "{}; `kache explain <crate>` names the exact input",
-                changed.join(", ")
-            )
+            let changed = changed_inputs(groups);
+            // Nothing more is recorded about an input outside every group.
+            if *groups == [SALT_OR_EXTRA_INPUTS] {
+                changed
+            } else {
+                format!("{changed}; `kache explain <crate>` names the exact input")
+            }
         }
         Cause::OtherCheckout { groups, .. } => checkout_fix(groups),
+        Cause::OtherFileName { .. } => FILE_NAME_FIX.to_string(),
         Cause::NoHistory => {
             "no earlier compile was retained; later builds can reuse a stored result".to_string()
+        }
+        Cause::NewUnit => {
+            "a dependency, feature, profile, version, rustflags or Cargo command change gives every crate built on it a new unit; later builds of the same unit reuse the result"
+                .to_string()
+        }
+        Cause::CcInputs => {
+            "Kache does not record which input changed: it can be the source, a header, a flag, the compiler, `KACHE_KEY_SALT` or a variable named in `KACHE_KEY_ENV_VARS`. To find it, compare the `[key:...]` lines of two builds run with `KACHE_LOG=trace`"
+                .to_string()
+        }
+        Cause::CcInconclusive => {
+            "no earlier compile is certain to be of the same object by the same Kache version. If one is, the source, a header, a flag, the compiler, `KACHE_KEY_SALT` or a variable named in `KACHE_KEY_ENV_VARS` can differ. To find it, compare the `[key:...]` lines of two builds run with `KACHE_LOG=trace`"
+                .to_string()
+        }
+        Cause::NoRecordedDiff => {
+            "the recorded details do not say what changed; `kache explain <crate>` shows its key, its stored entries and its recent compiles"
+                .to_string()
+        }
+        Cause::Unexplained if recording => {
+            "`explain_miss` is on, but these compiles recorded no details: they ran before it was turned on, or are build scripts or rustdoc, for which Kache records none"
+                .to_string()
         }
         Cause::Unexplained => {
             "`kache config set cache.explain_miss true` records details for future builds; earlier details cannot be reconstructed"
@@ -73,12 +119,28 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
     }
 }
 
+/// [`fix`] for one cause of this build. Turning on `explain_miss` cannot help
+/// when no rustc compile lacks its details.
+fn group_fix(cause: &Cause, max_size: u64, analysis: &Analysis) -> String {
+    let recording = analysis.cascade_recorded;
+    match (cause, recording, analysis.unrecorded_rustc) {
+        (Cause::Unexplained, false, 0) => {
+            "Kache records no miss details for build scripts or rustdoc".to_string()
+        }
+        _ => fix(cause, max_size, recording),
+    }
+}
+
+/// What another file-name hash means, and what can remove it.
+pub(crate) const FILE_NAME_FIX: &str = "the rustflags or `cargo rustc` arguments differ, for this crate or one it is built on; if they hold a path, such as `-L <checkout>/...`, use one that is the same in both builds";
+
 /// What would let a second checkout reuse what another one built, from the
 /// key input groups that differ between them.
 ///
 /// A group says only that something in it differs. The exact input, which
 /// `kache explain <crate>` names, decides the fix: a path into the checkout
-/// that kache did not map wants `KACHE_BASE_DIR`; a C or C++ library a build
+/// that kache has no mapping for wants `KACHE_BASE_DIR`, which adds nothing for
+/// the workspace and target directory kache already maps; a C or C++ library a build
 /// script generated with the checkout's path or a timestamp in it wants prefix
 /// maps and reproducible timestamps; a flag, variable or file that really
 /// differs wants nothing from kache. So the advice leads with that command and
@@ -91,7 +153,7 @@ fn checkout_fix(groups: &[String]) -> String {
         .any(|g| has(g))
     {
         advice.push(
-            "a path into this checkout that kache did not map: set `KACHE_BASE_DIR` to the checkout root"
+            "a path into this checkout but outside the workspace and the target directory, which kache already maps: set `KACHE_BASE_DIR` to the checkout root"
                 .to_string(),
         );
     }
@@ -125,19 +187,33 @@ fn checkout_fix(groups: &[String]) -> String {
     message
 }
 
+/// What changed, in words, for the key input groups that differ.
+pub(crate) fn changed_inputs(groups: &[String]) -> String {
+    let changed: Vec<&str> = groups.iter().map(|group| input_words(group)).collect();
+    changed.join(", ")
+}
+
 /// A cache-key input group in words.
 fn input_words(group: &str) -> &str {
     match group {
         "sources" => "its source files changed",
         "args" => "compiler flags, profile, features or target changed",
         "diagnostics" => "the requested diagnostic presentation changed",
+        "diagnostic_width" => "the terminal width its warnings were rendered for changed",
+        "diagnostic_presentation" => {
+            "the terminal width, or the diagnostic or lint flags its messages were rendered with, changed"
+        }
         "env_deps" => "an environment variable it reads changed",
         "env_cfg" => "an environment variable in its build configuration changed",
         "externs" => "a dependency it links against changed",
+        "package_metadata" => "a field of its Cargo.toml changed",
         "link" => "its linker or link inputs changed",
         "remap" => "its path remapping changed",
         "crate" => "its name, edition or crate type changed",
         "build_script_inputs" => "a file or variable its build script declared changed",
+        SALT_OR_EXTRA_INPUTS => {
+            "every input group both compiles recorded matches; it can be the key salt (`KACHE_KEY_SALT`), an extra input (`extra_inputs`), a variable named in `KACHE_KEY_ENV_VARS` or, if only one recorded it, the terminal width"
+        }
         other => other,
     }
 }
@@ -156,7 +232,7 @@ pub(crate) fn render(
     ))];
     lines.push(format!(
         "Recorded build: {}",
-        latest.last_activity.to_rfc3339()
+        kache_protocol::time::rfc3339(latest.last_activity)
     ));
     lines.push(format!(
         "Recorded with Kache {}. Installed: {}.",
@@ -166,7 +242,7 @@ pub(crate) fn render(
     lines.push(String::new());
 
     let misses = analysis.misses_total;
-    let unexplained = tui_sessions::unexplained_misses(events, &latest.events);
+    let unrecorded = tui_sessions::unrecorded_misses(events, &latest.events);
     let mut rows = vec![(
         "Misses",
         term::count(misses as u64),
@@ -180,14 +256,16 @@ pub(crate) fn render(
             },
         ),
     )];
-    if unexplained > 0 {
+    if unrecorded > 0 {
         rows.push((
             "Details missing",
-            term::percent(percent(unexplained, misses)),
+            term::percent(percent(unrecorded, misses)),
             String::new(),
         ));
     }
     lines.extend(term::named_sections(&[("Builds", rows)]));
+
+    lines.extend(checkout_hint(latest.events.iter().map(|&i| &events[i])));
 
     let mut causes = analysis.causes.clone();
     tui_sessions::sort_costliest_first(&mut causes);
@@ -214,7 +292,7 @@ pub(crate) fn render(
         lines.push(term::heading("What would help"));
         let mut seen = Vec::new();
         for group in &causes {
-            let fix = fix(&group.cause, max_size);
+            let fix = group_fix(&group.cause, max_size, analysis);
             if !seen.contains(&fix) {
                 lines.push(format!("  - {}: {fix}", group.cause.describe()));
                 seen.push(fix);
@@ -373,7 +451,15 @@ pub fn run(config: &Config, root: Option<&Path>, json: bool) -> Result<()> {
         println!("{NO_BUILD}");
         return Ok(());
     };
-    let analysis = tui_sessions::analyze_session(&events, builds.latest, &sessions);
+    let mut analysis = tui_sessions::analyze_session(&events, builds.latest, &sessions);
+    // A build whose only misses are of a kind that never records details says
+    // nothing about the setting; the config and the build's hits do.
+    analysis.cascade_recorded |= config.explain_miss
+        || builds
+            .latest
+            .events
+            .iter()
+            .any(|&index| events[index].key_externs_recorded);
     if json {
         let body = json_body(&builds, &analysis, &events, config.max_size);
         return crate::machine::emit("explain", body, Vec::new());
@@ -388,10 +474,7 @@ const NO_BUILD: &str = "no recorded build to explain";
 
 /// List all recorded bypasses in the selected scope, without a top-N limit.
 pub fn run_all(config: &Config, root: Option<&Path>, json: bool) -> Result<()> {
-    let mut events = events::read_events_since(
-        &config.event_log_path(),
-        chrono::DateTime::<chrono::Utc>::MIN_UTC,
-    )?;
+    let mut events = events::read_events_since(&config.event_log_path(), jiff::Timestamp::MIN)?;
     let root = root.map(crate::report::normalize_filter_root);
     if let Some(root) = &root {
         events.retain(|event| event.root == *root);
@@ -566,6 +649,8 @@ pub(crate) struct Body {
     pub misses: usize,
     pub earlier_misses: Option<usize>,
     pub unexplained: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_hint: Option<String>,
     pub causes: Vec<CauseBody>,
     pub not_cached: Vec<NotCached>,
     pub keeps_missing: Vec<KeepsMissing>,
@@ -586,7 +671,7 @@ pub(crate) fn json_body(
     });
     Body {
         root: builds.latest.root.clone(),
-        recorded_at: builds.latest.last_activity.to_rfc3339(),
+        recorded_at: kache_protocol::time::rfc3339(builds.latest.last_activity),
         recorded_versions: recorded_versions(builds.latest, events),
         installed_version: crate::VERSION,
         misses: analysis.misses_total,
@@ -594,11 +679,12 @@ pub(crate) fn json_body(
             .earlier
             .map(|earlier| tui_sessions::miss_count(events, &earlier.events)),
         unexplained: tui_sessions::unexplained_misses(events, &builds.latest.events),
+        checkout_hint: checkout_hint(builds.latest.events.iter().map(|&i| &events[i])),
         causes: causes
             .iter()
             .map(|group| CauseBody {
                 why: group.cause.describe(),
-                fix: fix(&group.cause, max_size),
+                fix: group_fix(&group.cause, max_size, analysis),
                 failure: group.cause.is_failure(),
                 count: group.count,
                 compile_ms: group.compile_ms,
@@ -638,7 +724,7 @@ mod tests {
         let mut event = BuildEvent::new_for_test(name, result);
         event.root = "/w".to_string();
         event.session_id = session.to_string();
-        event.ts = chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap();
+        event.ts = jiff::Timestamp::from_second(1_700_000_000 + secs).unwrap();
         event.cache_key = key.to_string();
         event.compile_time_ms = 1_000;
         event
@@ -671,27 +757,56 @@ mod tests {
     #[test]
     fn every_cause_says_what_would_help() {
         let max = 5 << 30;
-        assert!(fix(&Cause::StoreFailed("x".into()), max).contains("kache doctor"));
-        assert!(fix(&Cause::LookupRejected("x".into()), max).contains("--verify"));
-        assert!(fix(&Cause::Evicted, max).contains("larger than 5.0 GiB"));
+        assert!(
+            fix(&Cause::StoreDeclined("x".into()), max, false).contains("kache explain <crate>")
+        );
+        assert!(fix(&Cause::StoreFailed("x".into()), max, false).contains("kache doctor"));
+        assert!(fix(&Cause::LookupRejected("x".into()), max, false).contains("--verify"));
+        assert!(fix(&Cause::Evicted, max, false).contains("larger than 5.0 GiB"));
         assert!(
             fix(
                 &Cause::Downstream {
                     root: "serde".into(),
                     complete: true
                 },
-                max
+                max,
+                false
             )
             .starts_with("every crate built on serde")
         );
         assert_eq!(
             fix(
                 &Cause::OwnInputs(vec!["sources".into(), "env_deps".into()]),
-                max
+                max,
+                false
             ),
             "its source files changed, an environment variable it reads changed; `kache explain <crate>` names the exact input"
         );
-        assert!(fix(&Cause::NoHistory, max).starts_with("no earlier compile was retained"));
+        let salt = fix(
+            &Cause::OwnInputs(vec!["salt_or_extra_inputs".into()]),
+            max,
+            false,
+        );
+        assert!(salt.contains("the key salt (`KACHE_KEY_SALT`)"), "{salt}");
+        assert!(!salt.contains("names the exact input"), "{salt}");
+        assert!(!salt.contains("likely"), "{salt}");
+        assert!(fix(&Cause::NoHistory, max, false).starts_with("no earlier compile was retained"));
+        let file_name = fix(
+            &Cause::OtherFileName {
+                baseline_root: Some("/a".into()),
+                other_groups: Vec::new(),
+            },
+            max,
+            false,
+        );
+        assert!(
+            file_name.starts_with("the rustflags or `cargo rustc` arguments differ"),
+            "{file_name}"
+        );
+        assert!(!file_name.contains("probably"), "{file_name}");
+        assert!(fix(&Cause::NewUnit, max, false).starts_with(
+            "a dependency, feature, profile, version, rustflags or Cargo command change gives every crate"
+        ));
         let checkout = |groups: &[&str]| {
             fix(
                 &Cause::OtherCheckout {
@@ -699,6 +814,7 @@ mod tests {
                     baseline_root: "/a".into(),
                 },
                 max,
+                false,
             )
         };
         // Wording: which advice each differing group earns. Whether a base
@@ -712,6 +828,10 @@ mod tests {
         );
         assert!(env.contains("if it is a path into this checkout"), "{env}");
         assert!(env.contains("KACHE_BASE_DIR"), "{env}");
+        assert!(
+            env.contains("outside the workspace and the target directory"),
+            "{env}"
+        );
         assert!(!env.contains("-ffile-prefix-map"), "{env}");
         for group in ["sources", "link"] {
             let text = checkout(&[group]);
@@ -734,20 +854,70 @@ mod tests {
             "{edition}"
         );
         assert!(!edition.contains("KACHE_BASE_DIR"), "{edition}");
-        assert!(fix(&Cause::Unexplained, max).contains("explain_miss"));
+        let recorded_fix = fix(&Cause::NoRecordedDiff, max, false);
+        assert!(recorded_fix.contains("recorded details"), "{recorded_fix}");
+        assert!(!recorded_fix.contains("explain_miss"), "{recorded_fix}");
+        assert!(fix(&Cause::Unexplained, max, false).contains("config set cache.explain_miss"));
+        let cc = fix(&Cause::CcInputs, max, false);
+        assert!(cc.contains("it can be the source"), "{cc}");
+        assert!(cc.contains("`KACHE_KEY_SALT`"), "{cc}");
+        let unsure = fix(&Cause::CcInconclusive, max, false);
+        assert!(unsure.contains("`KACHE_LOG=trace`"), "{unsure}");
+        assert!(unsure.contains("a flag, the compiler"), "{unsure}");
+        for text in [
+            recorded_fix,
+            cc,
+            unsure,
+            fix(&Cause::Unexplained, max, true),
+        ] {
+            assert!(!text.contains("config set"), "already on: {text}");
+        }
         for (group, words) in [
             ("args", "flags"),
             ("diagnostics", "diagnostic presentation"),
+            ("diagnostic_width", "terminal width"),
+            ("diagnostic_presentation", "terminal width, or"),
             ("env_cfg", "build configuration"),
             ("externs", "dependency"),
             ("link", "linker"),
             ("remap", "remapping"),
             ("crate", "edition"),
             ("build_script_inputs", "build script declared"),
+            ("package_metadata", "Cargo.toml"),
         ] {
             assert!(input_words(group).contains(words), "{group}");
         }
         assert_eq!(input_words("outcome_lints"), "outcome_lints");
+    }
+
+    #[test]
+    fn checkout_hint_uses_only_valid_keys_on_this_builds_misses() {
+        let key = format!("checkout-{}", "a".repeat(64));
+        let mut events = vec![
+            ev("older", EventResult::Miss, "before", 0, &key),
+            ev("hit", EventResult::LocalHit, "now", 10, &key),
+            ev("shared", EventResult::Miss, "now", 11, &"b".repeat(64)),
+            ev("broken", EventResult::Miss, "now", 12, "checkout-short"),
+            ev("unknown", EventResult::Miss, "now", 13, ""),
+        ];
+        assert_eq!(checkout_hint(events[1..].iter()), None);
+        events.push(ev("lib", EventResult::Miss, "now", 14, &key));
+        events.push(ev("app", EventResult::Dup, "now", 15, &key));
+        let all = sessions(&events);
+        let builds = latest_builds(&all, None).unwrap();
+        let analysis = tui_sessions::analyze_session(&events, builds.latest, &all);
+        let hint = "app, lib: the output contains a checkout path. Kache uses a separate local key that other checkouts cannot reuse.";
+        assert!(
+            render(&builds, &analysis, &events, 0)
+                .iter()
+                .any(|line| line == hint)
+        );
+        assert_eq!(
+            json_body(&builds, &analysis, &events, 0)
+                .checkout_hint
+                .as_deref(),
+            Some(hint)
+        );
     }
 
     #[test]
@@ -1078,11 +1248,9 @@ mod tests {
         let mut bypass = ev("build_script_run", EventResult::Passthrough, "s2", 22, "");
         let sql_error = "build-script cache bypassed: no such column: prediction_json in SELECT schema, prediction_json, last_used FROM input_predictions WHERE identity = ?1 at offset 15";
         bypass.passthrough_reason = format!("refused|{sql_error}");
-        let events = vec![
-            ev("a", EventResult::Miss, "s1", 1, "old"),
-            ev("a", EventResult::Miss, "s2", 21, "new"),
-            bypass,
-        ];
+        let mut missed = ev("a", EventResult::Miss, "s2", 21, "new");
+        missed.key_fields.insert("args".into(), "digest".into());
+        let events = vec![ev("a", EventResult::Miss, "s1", 1, "old"), missed, bypass];
         let (lines, body) = report(&events);
         let text = lines.join("\n");
         assert!(
@@ -1114,6 +1282,70 @@ mod tests {
             ),
             "refused: build-script cache bypassed: no such column: other in SELECT other"
         );
+    }
+
+    /// The advice to turn on `explain_miss` is for builds that ran without it.
+    #[test]
+    fn a_build_that_recorded_its_details_gets_no_advice_to_record_them() {
+        let recorded = |session: &str, secs: i64| {
+            let mut e = ev("a", EventResult::Dup, session, secs, "k");
+            e.key_externs_recorded = true;
+            e
+        };
+        let mut events = vec![recorded("s1", 1), recorded("s2", 21)];
+        let (lines, body) = report(&events);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("no input change found in recorded details"),
+            "{text}"
+        );
+        assert!(!text.contains("Details missing"), "{text}");
+        assert!(!text.contains("explain_miss"), "{text}");
+        assert_eq!(body.unexplained, 1);
+
+        // A kind of compile that never records details, in the same build.
+        events.insert(1, ev("docs", EventResult::Miss, "s1", 2, "d1"));
+        events.push(ev("docs", EventResult::Miss, "s2", 22, "d2"));
+        let (lines, _) = report(&events);
+        let text = lines.join("\n");
+        assert!(text.contains("Details missing"), "{text}");
+        assert!(text.contains("`explain_miss` is on"), "{text}");
+        assert!(!text.contains("config set"), "{text}");
+    }
+
+    #[test]
+    fn a_build_with_only_build_script_misses_gets_no_advice_to_record_them() {
+        let name = crate::build_script::CRATE_NAME;
+        let (lines, body) = report(&[
+            ev(name, EventResult::Miss, "s1", 1, "old"),
+            ev(name, EventResult::Miss, "s2", 21, "new"),
+        ]);
+        let text = lines.join("\n");
+        let expected = "Kache records no miss details for build scripts or rustdoc";
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("explain_miss"), "{text}");
+        assert_eq!(body.causes[0].fix, expected);
+    }
+
+    #[test]
+    fn recorded_details_without_diff_never_suggest_enabling_explain_miss() {
+        let mut before = ev("a", EventResult::Miss, "s1", 1, "old");
+        before.unit_id = "u1".into();
+        let mut after = ev("a", EventResult::Miss, "s2", 21, "new");
+        after.unit_id = "u1".into();
+        after.key_externs_recorded = true;
+        let (lines, body) = report(&[before, after]);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("no input change found in recorded details"),
+            "{text}"
+        );
+        assert!(!text.contains("miss details were not recorded"), "{text}");
+        assert!(
+            !text.contains("kache config set cache.explain_miss true"),
+            "{text}"
+        );
+        assert_eq!(body.unexplained, 1);
     }
 
     #[test]

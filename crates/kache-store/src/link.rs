@@ -1086,7 +1086,7 @@ fn bucket_marker(base: &Path, bucket: &str) -> std::path::PathBuf {
 /// asking the volume directly, rather than inferring "no CoW" from one failed
 /// clone of one file (#508).
 #[cfg(windows)]
-fn windows_volume_supports_block_clone(path: &Path) -> Option<bool> {
+pub fn windows_volume_supports_block_clone(path: &Path) -> Option<bool> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
     use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
@@ -1145,10 +1145,9 @@ fn writable_mode(permissions: &fs::Permissions) -> u32 {
     }
 }
 
-/// Grant owner write access on an independent restore, retaining other bits.
-/// Call only after the target is known to have its own inode.
-fn set_owner_write_permission(path: &Path) -> Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
+/// `permissions` plus owner write access, retaining every other bit. On Unix
+/// `set_readonly(false)` would grant write to group and other as well.
+pub(crate) fn owner_writable(mut permissions: fs::Permissions) -> fs::Permissions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1156,6 +1155,13 @@ fn set_owner_write_permission(path: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     permissions.set_readonly(false);
+    permissions
+}
+
+/// Grant owner write access on an independent restore, retaining other bits.
+/// Call only after the target is known to have its own inode.
+fn set_owner_write_permission(path: &Path) -> Result<()> {
+    let permissions = owner_writable(fs::metadata(path)?.permissions());
     if let Some(result) = crate::workspace::dispatch(crate::workspace::Operation::Permissions(
         path,
         writable_mode(&permissions),
@@ -1179,6 +1185,10 @@ fn set_executable_permissions(path: &Path) -> Result<()> {
 }
 
 /// Clone a file using the shared filesystem implementation.
+///
+/// An error does not mean the volume lacks reflinks: ReFS cannot clone a file
+/// smaller than one cluster. Before blaming the filesystem on Windows, ask
+/// `windows_volume_supports_block_clone`.
 pub fn try_reflink(src: &Path, dst: &Path) -> Result<()> {
     if let Some(result) = crate::workspace::dispatch(crate::workspace::Operation::Reflink(src, dst))
     {
@@ -1882,17 +1892,39 @@ pub fn rewrite_depinfo_content(content: &str, project_dir: &Path, mode: DepInfoM
     rewrite_depinfo_content_with_sentinel(content, project_dir, DEPINFO_ROOT_SENTINEL, mode)
 }
 
+/// `path` as `text` starts with it, when the two differ only in ASCII case
+/// and in which of `/` and `\` separates each part. Cargo joins a
+/// `build.build-dir` written with `/` to its own `\` layout, so what it
+/// records can mix both.
+pub fn windows_path_spelling<'a>(text: &'a str, path: &str) -> Option<&'a str> {
+    let is_separator = |byte: u8| matches!(byte, b'/' | b'\\');
+    let spelled = text.get(..path.len())?;
+    spelled
+        .bytes()
+        .zip(path.bytes())
+        .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (is_separator(a) && is_separator(b)))
+        .then_some(spelled)
+}
+
 /// Move dep-info's Make rule paths between target roots. Keep recorded env
 /// values: an artifact may embed one, so changing it must still rebuild.
 /// Existing cache sentinels are refused rather than interpreted as paths.
 /// The primary rule must name outputs under the donor, including its aliases.
+/// On Windows the donor also matches in the spelling that rule gives it.
 pub fn rebase_depinfo_content(content: &str, from: &Path, to: &Path) -> Option<String> {
     if content.contains(DEPINFO_ROOT_SENTINEL) {
         return None;
     }
-    let from_prefixes = depinfo_prefixes_for_path(from, DepInfoMode::Relativize, cfg!(windows));
+    let mut from_prefixes = depinfo_prefixes_for_path(from, DepInfoMode::Relativize, cfg!(windows));
     let to_prefixes = depinfo_prefixes_for_path(to, DepInfoMode::Expand, cfg!(windows));
     let (outputs, _) = content.lines().next()?.split_once(": ")?;
+    if cfg!(windows) {
+        let spelled = from_prefixes
+            .iter()
+            .find_map(|prefix| windows_path_spelling(outputs, &escape_depinfo_make_path(prefix)))
+            .map(str::to_owned);
+        from_prefixes.extend(spelled);
+    }
     let outputs = rewrite_depinfo_content_with_prefixes_and_sentinel(
         outputs,
         &from_prefixes,
@@ -2292,6 +2324,24 @@ fn rewrite_depinfo_content_with_prefixes_and_sentinel(
     )
 }
 
+fn depinfo_needs_rewrite(
+    content: &str,
+    prefixes: &[String],
+    sentinel: &str,
+    mode: DepInfoMode,
+    restore_on_windows: bool,
+) -> bool {
+    // Escaping can hide a prefix, and even a different root's separators
+    // may need normalization. Windows stores also match ASCII case aliases.
+    content.contains('\\')
+        || match mode {
+            DepInfoMode::Relativize => {
+                cfg!(windows) || prefixes.iter().any(|p| content.contains(p))
+            }
+            DepInfoMode::Expand => restore_on_windows || content.contains(sentinel),
+        }
+}
+
 /// `restore_on_windows` chooses the separator written back after a sentinel.
 /// It is not the prefix-spelling flag: a test can restore a Windows dep-info
 /// on any host. Store always uses `/` after the sentinel.
@@ -2302,6 +2352,9 @@ fn rewrite_depinfo_content_with_prefixes_for_restore(
     mode: DepInfoMode,
     restore_on_windows: bool,
 ) -> String {
+    if !depinfo_needs_rewrite(content, prefixes, sentinel, mode, restore_on_windows) {
+        return content.to_owned();
+    }
     let restore = DepInfoSeparatorMode::Restore {
         windows: restore_on_windows,
     };
@@ -4194,6 +4247,54 @@ mod tests {
                 to.join("generated.rs").display()
             ))
         );
+    }
+
+    #[test]
+    fn a_windows_path_is_spelled_with_either_separator_and_case() {
+        let path = r"D:\build\2e\774";
+        for text in [
+            r"D:\build\2e\774",
+            "D:/build/2e/774",
+            r"D:/build/2e\774",
+            r"d:/Build/2E\774",
+        ] {
+            assert_eq!(windows_path_spelling(text, path), Some(text));
+            let longer = format!(r"{text}\debug");
+            assert_eq!(windows_path_spelling(&longer, path), Some(text));
+        }
+        for text in [
+            "",
+            r"D:\build\2e",
+            r"E:\build\2e\774",
+            "D:/build/2ex774",
+            r"D:\build\2e\7\4",
+            r"at D:\build\2e\774",
+        ] {
+            assert_eq!(windows_path_spelling(text, path), None, "{text}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebasing_depinfo_accepts_the_separators_cargo_mixes() {
+        let from = Path::new(r"D:\my build\2e\774\debug");
+        let to = Path::new(r"D:\my build\e5\469\debug");
+        let input = concat!(
+            r"D:/my\ build/2e\774\debug\build\dep/0123\out\libdep.rlib: ",
+            r"C:\registry\lib.rs D:/my\ build/2e\774\debug\build\dep/4567\out/gen.rs",
+            "\n",
+        );
+        let expected = concat!(
+            r"D:\my\ build\e5\469\debug\build\dep\0123\out\libdep.rlib: ",
+            r"C:\registry\lib.rs D:\my\ build\e5\469\debug\build\dep\4567\out\gen.rs",
+            "\n",
+        );
+        assert_eq!(
+            rebase_depinfo_content(input, from, to).as_deref(),
+            Some(expected)
+        );
+        let other = Path::new(r"D:\my build\2e\775\debug");
+        assert_eq!(rebase_depinfo_content(input, other, to), None);
     }
 
     #[test]
@@ -6221,6 +6322,53 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
                 "env={env_value} {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn depinfo_skips_absent_roots_only_when_separators_are_stable() {
+        let needs_rewrite = |text, mode| {
+            depinfo_needs_rewrite(
+                text,
+                &["/src/".into(), "/alias/".into()],
+                "__kache_cwd__/",
+                mode,
+                false,
+            )
+        };
+        let plain = "out: /other/lib.rs\n";
+        assert_eq!(needs_rewrite(plain, DepInfoMode::Relativize), cfg!(windows));
+        assert!(!needs_rewrite(plain, DepInfoMode::Expand));
+        assert!(needs_rewrite(
+            "out: /alias/lib.rs\n",
+            DepInfoMode::Relativize
+        ));
+        assert!(needs_rewrite(
+            "out: __kache_cwd__/lib.rs\n",
+            DepInfoMode::Expand
+        ));
+    }
+
+    #[test]
+    fn depinfo_absent_root_still_normalizes_other_sentinels() {
+        let rewrite = |text, mode, windows| {
+            rewrite_depinfo_content_with_prefixes_for_restore(
+                text,
+                &["/absent/".to_string()],
+                "__kache_absent__/",
+                mode,
+                windows,
+            )
+        };
+        for mode in [DepInfoMode::Relativize, DepInfoMode::Expand] {
+            assert_eq!(
+                rewrite("out: __kache_cwd__/src\\lib.rs\n", mode, false),
+                "out: __kache_cwd__/src/lib.rs\n"
+            );
+        }
+        assert_eq!(
+            rewrite("out: __kache_cwd__/src/lib.rs\n", DepInfoMode::Expand, true),
+            "out: __kache_cwd__/src\\lib.rs\n"
+        );
     }
 
     #[test]

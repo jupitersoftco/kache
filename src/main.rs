@@ -25,13 +25,17 @@ mod demand;
 mod disk_recovery;
 mod events;
 mod explain;
+mod extern_digest;
 mod extra_inputs;
 mod fallback;
 mod fallback_planner;
 mod heartbeat;
+mod host_cpu;
 mod identity;
 mod incremental_policy;
 mod index_compact;
+#[cfg(target_os = "linux")]
+mod index_residency;
 #[cfg(unix)]
 mod init_completions;
 #[cfg(unix)]
@@ -42,9 +46,12 @@ mod key_inputs;
 use kache_store::link;
 mod cache_remote;
 mod embedded_checkout;
+mod env_values;
 mod link_probe;
 mod machine;
+mod macho_header;
 mod maintenance;
+mod memo_writer;
 mod miss_chain;
 mod native_archive;
 mod native_link_key;
@@ -53,6 +60,7 @@ mod opcounts;
 mod otel;
 mod out_dir_alias;
 mod path_normalizer;
+mod path_taint;
 mod pe_pdb;
 mod phase_trace;
 mod planner_auth;
@@ -78,6 +86,7 @@ mod service;
 mod shards;
 mod shim_diagnostics;
 mod since;
+mod sqlx_online;
 mod windows_manifest;
 // Both callers (`clean`'s classifier and `compute_link_stats`) are `cfg(unix)`,
 // because `nlink` is the signal they combine with. Windows ReFS block-cloning
@@ -107,7 +116,9 @@ use kache_ipc as transport;
 mod tree_stamp;
 mod tui;
 mod tui_sessions;
+mod unit_outdated;
 mod unit_prune;
+mod upload_intake;
 mod verify_compare;
 mod volume_gc;
 mod walk_flight;
@@ -174,11 +185,14 @@ enum KeyCommands {
         args: Vec<String>,
     },
 
-    /// Name the fields that differ between two key-input JSON documents
+    /// Compare two key-input documents or the recorded link inputs in two build traces
     Diff {
-        /// First document, from `kache key explain`
+        /// Compare one crate’s recorded link inputs in two trace files
+        #[arg(long, value_name = "CRATE")]
+        link_trace: Option<String>,
+        /// First key-input document or trace file
         file_a: PathBuf,
-        /// Second document, from `kache key explain`
+        /// Second key-input document or trace file
         file_b: PathBuf,
     },
 }
@@ -211,6 +225,7 @@ enum BenchPhase {
     Cold,
     WarmSameTree,
     Warm,
+    FreshRunner,
     Pull,
 }
 
@@ -220,6 +235,7 @@ impl BenchPhase {
             BenchPhase::Cold => "cold",
             BenchPhase::WarmSameTree => "warm-same-tree",
             BenchPhase::Warm => "warm",
+            BenchPhase::FreshRunner => "fresh-runner",
             BenchPhase::Pull => "pull",
         }
     }
@@ -246,7 +262,11 @@ enum DaemonCommands {
     /// Run the daemon server in the foreground
     Run,
     /// Start the daemon in the background and wait until it is ready
-    Start,
+    Start {
+        /// Internal Windows frontend bootstrap. Compile locally if startup is already owned.
+        #[arg(long, hide = true)]
+        if_idle: bool,
+    },
     /// Stop a running daemon
     Stop,
     /// Restart the daemon, through its login service when one is installed
@@ -314,7 +334,7 @@ fn command_supports_json(command: &Option<Commands>) -> bool {
             None | Some(DaemonCommands::Status) => true,
             Some(
                 DaemonCommands::Run
-                | DaemonCommands::Start
+                | DaemonCommands::Start { .. }
                 | DaemonCommands::Stop
                 | DaemonCommands::Restart
                 | DaemonCommands::Install
@@ -650,8 +670,16 @@ fn run_main() -> Result<()> {
     let entry = kache_client::engine_entry(std::env::args_os().collect(), VERSION)?;
     // Windows frontends already try the daemon, bootstrap it, then retry before
     // forwarding here. A local fallback must not repeat that startup budget.
+    // A daemon that took the invocation and gave it back is not asked again.
+    let handed_back = std::env::var_os(kache_ipc::execution::HANDED_BACK_ENV).is_some();
+    // SAFETY: no thread has been spawned yet. The marker belongs to this
+    // invocation only, never to the compiler and build scripts it runs.
+    unsafe { std::env::remove_var(kache_ipc::execution::HANDED_BACK_ENV) };
+    // SAFETY: as above. A frontend waiting out a binary swap set it for this
+    // engine only (see `kache_client::SWAP_ENV`).
+    unsafe { std::env::remove_var(kache_client::SWAP_ENV) };
     let daemon_attempted =
-        frontend_completed_daemon_attempt(cfg!(windows), entry.frontend.is_some());
+        frontend_completed_daemon_attempt(cfg!(windows), entry.frontend.is_some(), handed_back);
     opcounts::mark_process_start_at(entry.started_at);
     if let Some(frontend) = entry.frontend {
         platform::set_frontend_image(frontend)?;
@@ -675,6 +703,11 @@ fn run_main() -> Result<()> {
         init_logging(LogMode::Cli);
         return cargo_proxy::run_shim(&raw_args[0], raw_args[1..].to_vec());
     }
+    // A test runner or a local compiler wrapper stops waiting, and starts
+    // nothing, once the build that started it exits. The cargo shim above is
+    // not watched: it is the top-level build, and its parent (a shell or IDE)
+    // may exit while the build is still wanted (`nohup cargo build &`).
+    invocation::process::watch_parent();
     if let Some(args) = test_runner_args(&raw_args) {
         init_logging(LogMode::Wrapper);
         std::process::exit(test_runner::run(args));
@@ -752,6 +785,10 @@ fn run_main() -> Result<()> {
             "compiler wrapper arguments contain non-UTF-8 bytes and cannot be cached safely"
         );
     }
+
+    // CLI commands, the daemon above all, may outlive the process that
+    // started them. Every route that returned above stays watched.
+    invocation::process::forget_parent();
 
     // CLI mode: parse subcommands
     let matches = match Cli::command().try_get_matches_from(&raw_args) {
@@ -845,7 +882,8 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         _ => {}
     }
 
-    let (config, config_provenance) = config::Config::load_with_provenance()?;
+    let config_invocation = invocation::InvocationEnv::capture();
+    let (config, config_provenance) = config::Config::load_with_provenance_for(&config_invocation)?;
     // Doctor reports this as a failing check, and the editor refuses to open.
     if !matches!(
         cli.command,
@@ -995,6 +1033,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             all,
             workspace,
             allow_partial,
+            prefer_manifest,
         }) => cli::sync(
             &config,
             manifest_path.as_deref(),
@@ -1004,6 +1043,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             all,
             workspace,
             allow_partial,
+            prefer_manifest,
         ),
         Some(Commands::SaveManifest {
             manifest_key,
@@ -1015,10 +1055,20 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         }) => service::status(json),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Run),
-        }) => daemon::run_server(&config, &config_provenance, readiness),
+        }) => {
+            debug_assert!(
+                !invocation::process::watching(),
+                "the daemon must not watch its parent: CLI mode calls forget_parent() before dispatching commands"
+            );
+            daemon::run_server(&config, &config_provenance, &config_invocation, readiness)
+        }
         Some(Commands::Daemon {
-            command: Some(DaemonCommands::Start),
-        }) => match daemon::start(&config) {
+            command: Some(DaemonCommands::Start { if_idle }),
+        }) => match if if_idle {
+            daemon::start_for_compiler(&config)
+        } else {
+            daemon::start(&config)
+        } {
             Ok(outcome) => {
                 eprintln!("{}", daemon_start_message(&outcome));
                 if !outcome.is_ready() {
@@ -1168,7 +1218,28 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
                     &mut stdout,
                 )
             }
-            KeyCommands::Diff { file_a, file_b } => {
+            KeyCommands::Diff {
+                file_a,
+                file_b,
+                link_trace: Some(crate_name),
+            } => {
+                let changed = key_inputs::link_trace::compare(
+                    &crate_name,
+                    &file_a,
+                    &file_b,
+                    json,
+                    std::io::stdout().lock(),
+                )?;
+                if changed {
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+            KeyCommands::Diff {
+                file_a,
+                file_b,
+                link_trace: None,
+            } => {
                 let fields = key_inputs::diff_files(&file_a, &file_b)?;
                 if json {
                     serde_json::to_writer(std::io::stdout(), &fields)?;
@@ -1598,7 +1669,7 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
                 if cfg!(test) || config.disabled {
                     Ok(false)
                 } else {
-                    daemon::start(&config).map(|outcome| outcome.is_ready())
+                    daemon::start_for_wrapper(&config).map(|outcome| outcome.is_ready())
                 }
             },
         )? {
@@ -1614,8 +1685,8 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
     std::process::exit(exit);
 }
 
-fn frontend_completed_daemon_attempt(windows: bool, forwarded: bool) -> bool {
-    windows && forwarded
+fn frontend_completed_daemon_attempt(windows: bool, forwarded: bool, handed_back: bool) -> bool {
+    (windows && forwarded) || handed_back
 }
 
 /// A frontend's unsuccessful handoff permits local execution, not another
@@ -1632,7 +1703,9 @@ fn try_wrapper_daemon(
     }
     match execute()? {
         kache_ipc::execution::Attempt::Complete(exit) => return Ok(Some(exit)),
-        kache_ipc::execution::Attempt::LocalOnly => return Ok(None),
+        kache_ipc::execution::Attempt::LocalOnly | kache_ipc::execution::Attempt::HandedBack => {
+            return Ok(None);
+        }
         kache_ipc::execution::Attempt::Recoverable => {}
     }
     match start() {
@@ -1713,6 +1786,17 @@ fn run_compiler_invocation_with_config(
     result
 }
 
+/// The wait scope a compiler invocation runs in: the configured limit and
+/// recovery flag, or none when the scheduler is off.
+fn scheduler_wait_scope(config: &config::Config) -> Option<scheduler::InvocationWaitScope> {
+    config.scheduler.then(|| {
+        scheduler::InvocationWaitScope::enter(
+            config.scheduler_wait_limit(),
+            config.scheduler_recovery,
+        )
+    })
+}
+
 fn run_compiler_invocation_inner(
     args: &[String],
     context: invocation::InvocationContext,
@@ -1740,6 +1824,10 @@ fn run_compiler_invocation_inner(
     let _heartbeat = heartbeat::InvocationHeartbeatScope::enter();
     let _restore_policy = link::InvocationLinkScope::enter();
     let _accounting = opcounts::InvocationScope::enter(started_at);
+    #[cfg(unix)]
+    let mise_shim = args
+        .first()
+        .is_some_and(|compiler| compiler::shim::prepare_mise_path(compiler, &mut env));
     // Re-entrancy guard. If a child compiler kache spawns is itself a
     // kache wrapper — e.g. `cc` on PATH shadowed by `kache cc` — the
     // nested invocation must run the real compiler directly instead of
@@ -1773,7 +1861,7 @@ fn run_compiler_invocation_inner(
     }
     let _pressure =
         scheduler::pressure::InvocationPressureScope::enter(config.scheduler_memory_pressure);
-    let _scheduler_wait = config.scheduler.then(scheduler::InvocationWaitScope::enter);
+    let _scheduler_wait = scheduler_wait_scope(&config);
     let _priority = scheduler::InvocationPriorityScope::enter(priority);
 
     if config.disabled {
@@ -1781,6 +1869,12 @@ fn run_compiler_invocation_inner(
         // per-crate force list is a managed-cache policy and is inactive here;
         // only the explicit global preservation mode may retain incremental.
         return run_compiler_directly_for(&config, args, config.preserve_incremental, &env);
+    }
+
+    // mise can select a different compiler without changing the shim on disk.
+    #[cfg(unix)]
+    if mise_shim {
+        return wrapper::run_mise_compiler_for(&config, args, &env);
     }
 
     // Compiler-family probe (`kache -E <file>` from the `cc` Rust
@@ -1820,17 +1914,16 @@ fn run_compiler_invocation_inner(
     };
     let exit_code = match wrapper_target(adapter) {
         Some(WrapperTarget::Rustc) => {
-            // Cargo's first call for a target directory it has not built:
-            // let the daemon copy registry units in before Cargo looks.
-            target_seed::before_probe_for(&config, args, &env);
-            // Started here so the trace also covers the OUT_DIR alias check.
-            let trace = phase_trace::start_for("rustc", args, &env);
-            let exit = match out_dir_alias::apply_for(&config, args, &mut env) {
-                Some(exit) => exit,
-                None => wrapper::run_for(&config, args, &env)?,
-            };
-            drop(trace);
-            exit
+            target_seed::with_probe_seed(&config, args, &mut env, |env| {
+                // Started here so the trace also covers the OUT_DIR alias check.
+                let trace = phase_trace::start_for("rustc", args, env);
+                let exit = match out_dir_alias::apply_for(&config, args, env) {
+                    Some(exit) => Ok(exit),
+                    None => wrapper::run_for(&config, args, env),
+                };
+                drop(trace);
+                exit
+            })?
         }
         Some(WrapperTarget::Rustdoc) => compiler::rustdoc::run_for(&config, args, &env)?,
         Some(WrapperTarget::Cc) => wrapper::run_cc_for(&config, args, &env)?,
@@ -1961,7 +2054,11 @@ fn daemon_start_message(outcome: &daemon::Ensured) -> String {
         }
         daemon::Ensured::AlreadyRunning(None) => "daemon already running".to_string(),
         daemon::Ensured::Started => "daemon started".to_string(),
+        daemon::Ensured::StartingElsewhere => "another process is starting the daemon".to_string(),
         daemon::Ensured::TimedOut => "daemon did not start within timeout".to_string(),
+        daemon::Ensured::Paused => {
+            "daemon did not start a moment ago; not trying again yet".to_string()
+        }
     }
 }
 
@@ -1977,19 +2074,53 @@ fn daemon_restart_message(was_running: bool, ready: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduler_wait_scope_follows_the_config() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = crate::test_support::test_config(dir.path().to_path_buf());
+        {
+            let _scope = scheduler_wait_scope(&defaults).expect("the scheduler is on by default");
+            let wait = scheduler::BudgetWait::start(Duration::MAX);
+            assert_eq!(wait.timeout, Duration::from_secs(1800));
+            assert!(wait.may_overcommit());
+        }
+        let open = config::Config {
+            scheduler_wait_timeout_secs: 0,
+            scheduler_recovery: false,
+            ..defaults.clone()
+        };
+        {
+            let _scope = scheduler_wait_scope(&open).unwrap();
+            let wait = scheduler::BudgetWait::start(Duration::MAX);
+            assert_eq!(wait.timeout, Duration::MAX);
+            assert!(!wait.may_overcommit());
+        }
+        let off = config::Config {
+            scheduler: false,
+            ..defaults
+        };
+        assert!(scheduler_wait_scope(&off).is_none());
+        assert!(!scheduler::BudgetWait::start(Duration::MAX).scoped());
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn frontend_provenance_keeps_each_platforms_startup_policy() {
-        for (windows, forwarded, expected_attempts, expected_starts) in [
-            (true, true, 0, 0),
-            (true, false, 2, 1),
-            (false, true, 2, 1),
-            (false, false, 2, 1),
+        for (windows, forwarded, handed_back, expected_attempts, expected_starts) in [
+            (true, true, false, 0, 0),
+            (true, false, false, 2, 1),
+            (false, true, false, 2, 1),
+            (false, false, false, 2, 1),
+            // A frontend whose daemon gave the invocation back.
+            (false, true, true, 0, 0),
+            (true, false, true, 0, 0),
         ] {
             let mut attempts = 0;
             let mut starts = 0;
             let result = try_wrapper_daemon(
-                frontend_completed_daemon_attempt(windows, forwarded),
+                frontend_completed_daemon_attempt(windows, forwarded, handed_back),
                 || {
                     attempts += 1;
                     Ok(kache_ipc::execution::Attempt::Recoverable)
@@ -2071,18 +2202,23 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn local_only_handoff_does_not_start_or_retry_the_daemon() {
-        let mut attempts = 0;
-        let result = try_wrapper_daemon(
-            false,
-            || {
-                attempts += 1;
-                Ok(kache_ipc::execution::Attempt::LocalOnly)
-            },
-            || panic!("startup cannot change this invocation's security context"),
-        )
-        .unwrap();
-        assert_eq!(result, None);
-        assert_eq!(attempts, 1);
+        for attempt in [
+            kache_ipc::execution::Attempt::LocalOnly,
+            kache_ipc::execution::Attempt::HandedBack,
+        ] {
+            let mut attempts = 0;
+            let result = try_wrapper_daemon(
+                false,
+                || {
+                    attempts += 1;
+                    Ok(attempt)
+                },
+                || panic!("startup cannot change {attempt:?}"),
+            )
+            .unwrap();
+            assert_eq!(result, None);
+            assert_eq!(attempts, 1);
+        }
     }
 
     #[cfg(any(unix, windows))]
@@ -2885,6 +3021,7 @@ mod tests {
             ("cold", BenchPhase::Cold),
             ("warm-same-tree", BenchPhase::WarmSameTree),
             ("warm", BenchPhase::Warm),
+            ("fresh-runner", BenchPhase::FreshRunner),
             ("pull", BenchPhase::Pull),
         ] {
             let write =
@@ -2988,6 +3125,7 @@ mod tests {
                 all: false,
                 workspace: false,
                 allow_partial: false,
+                prefer_manifest: false,
             })),
             Some(general)
         );
@@ -3042,6 +3180,12 @@ mod tests {
         assert!(daemon::Ensured::Started.is_ready());
         assert!(daemon::Ensured::AlreadyRunning(None).is_ready());
         assert!(!daemon::Ensured::TimedOut.is_ready());
+        assert_eq!(
+            daemon_start_message(&daemon::Ensured::Paused),
+            "daemon did not start a moment ago; not trying again yet"
+        );
+        assert!(!daemon::Ensured::Paused.is_ready());
+        assert!(!daemon::Ensured::StartingElsewhere.is_ready());
 
         assert_eq!(daemon_restart_message(true, true), "daemon restarted");
         assert_eq!(
@@ -3306,6 +3450,29 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn sync_manifest_is_opt_in_for_scoped_pulls() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["kache", "sync"].into_iter().chain(extra.iter().copied()))
+        };
+        for (args, expected) in [
+            (&["--pull"][..], false),
+            (&["--pull", "--prefer-manifest"][..], true),
+        ] {
+            let Some(Commands::Sync {
+                prefer_manifest, ..
+            }) = parse(args).unwrap().command
+            else {
+                panic!("expected sync");
+            };
+            assert_eq!(prefer_manifest, expected);
+        }
+        assert!(parse(&["--prefer-manifest"]).is_err());
+        for flag in ["--all", "--workspace", "--push"] {
+            assert!(parse(&["--prefer-manifest", "--pull", flag]).is_err());
+        }
     }
 
     #[test]
